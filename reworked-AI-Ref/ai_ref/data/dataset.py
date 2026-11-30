@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -94,6 +95,33 @@ def augment_rgb_tube_consistent(rgb_float_01: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
+def _read_tube_index(pt_files: Sequence[Path]) -> Dict[Path, Tuple[int, str]]:
+    """Read `(class_id, play_id)` from `tubes_manifest.json` when available, falling back to `.pt`."""
+    manifest_cache: Dict[Path, Dict[str, Any]] = {}
+    out: Dict[Path, Tuple[int, str]] = {}
+
+    for p in pt_files:
+        parent = p.parent
+        if parent not in manifest_cache:
+            mfile = parent / "tubes_manifest.json"
+            if mfile.exists():
+                try:
+                    manifest_cache[parent] = json.loads(mfile.read_text(encoding="utf-8"))
+                except Exception:
+                    manifest_cache[parent] = {}
+            else:
+                manifest_cache[parent] = {}
+
+        entry = manifest_cache[parent].get(p.name)
+        if isinstance(entry, dict) and "class_id" in entry:
+            out[p] = (int(entry["class_id"]), str(entry.get("play_id") or p.stem))
+        else:
+            payload = torch.load(p, map_location="cpu", weights_only=False)
+            out[p] = (int(payload.get("class_id", 0)), str(payload.get("play_id") or p.stem))
+
+    return out
+
+
 class OnBallActionTubeDataset(Dataset):
     """Dataset of ball-centered `(3, T, H, W)` action tubes (or cached `512-D` embeddings)."""
 
@@ -109,12 +137,9 @@ class OnBallActionTubeDataset(Dataset):
         self.augment = augment
         self.cached_embeddings = cached_embeddings
 
-        self.labels: List[int] = []
-        self.play_ids: List[str] = []
-        for p in self.pt_files:
-            payload = torch.load(p, map_location="cpu", weights_only=False)
-            self.labels.append(int(payload.get("class_id", 0)))
-            self.play_ids.append(str(payload.get("play_id") or p.stem))
+        idx_map = _read_tube_index(self.pt_files)
+        self.labels: List[int] = [idx_map[p][0] for p in self.pt_files]
+        self.play_ids: List[str] = [idx_map[p][1] for p in self.pt_files]
 
     def __len__(self) -> int:
         return len(self.pt_files)
@@ -165,10 +190,10 @@ def stratified_train_val_split(
 ) -> Tuple[List[Path], List[Path]]:
     """Split `.pt` action tube files into stratified train and validation subsets."""
     rng = np.random.default_rng(seed)
+    idx_map = _read_tube_index(pt_files)
     by_class: Dict[int, List[Path]] = {c: [] for c in range(NUM_CLASSES)}
     for p in pt_files:
-        payload = torch.load(p, map_location="cpu", weights_only=False)
-        cid = int(payload.get("class_id", 0))
+        cid = idx_map[p][0]
         by_class.setdefault(cid, []).append(p)
 
     train_files: List[Path] = []

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -215,11 +216,11 @@ def scrape_l2m_onball_metadata(
     Scrape NBA L2M reports from scratch, keep strictly ON-BALL foul plays,
     and map them into the 3-class AI Referee schema.
     """
-    session = build_http_session()
+    session = build_http_session(pool_maxsize=16)
     urls = list(DEFAULT_L2M_INDEX_URLS if include_archive else DEFAULT_L2M_INDEX_URLS[:2])
     game_ids = discover_l2m_game_ids(session, index_urls=urls, max_games=max_games)
 
-    collected: List[Dict[str, Any]] = []
+    pending: List[Dict[str, Any]] = []
     seen_play_ids: Set[str] = set()
 
     for gid in game_ids:
@@ -255,18 +256,15 @@ def scrape_l2m_onball_metadata(
                 continue
             seen_play_ids.add(play_id)
 
-            mp4_url = _resolve_l2m_mp4_url(session, gid, video_ref) if resolve_videos else ""
-            if resolve_videos and not mp4_url:
-                continue
-
             period = str(entry.get("PeriodName") or entry.get("Period") or "Q4").strip()
             clock = str(entry.get("PCTime") or entry.get("Time") or "").strip()
             committing = html.unescape(str(entry.get("CP") or entry.get("CommittingPlayer") or "")).strip()
             disadvantaged = html.unescape(str(entry.get("DP") or entry.get("DisadvantagedPlayer") or "")).strip()
             rel_video = f"data/raw/{verdict.class_name}/{play_id}.mp4"
 
-            collected.append(
+            pending.append(
                 {
+                    "_video_ref": video_ref,
                     "play_id": play_id,
                     "source": "l2m",
                     "game_id": gid,
@@ -281,12 +279,36 @@ def scrape_l2m_onball_metadata(
                     "onball_reason": verdict.reason,
                     "class_id": verdict.class_id,
                     "class_name": verdict.class_name,
-                    "mp4_url": mp4_url,
+                    "mp4_url": "",
                     "video_path": rel_video,
                     "source_url": L2M_HTML_URL_TEMPLATE.format(game_id=gid),
                     "description": comment,
                 }
             )
+
+    collected: List[Dict[str, Any]] = []
+    if resolve_videos and pending:
+        def _resolve_row(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            mp4 = _resolve_l2m_mp4_url(session, str(item["game_id"]), str(item["_video_ref"]))
+            if not mp4:
+                return None
+            out = dict(item)
+            out.pop("_video_ref", None)
+            out["mp4_url"] = mp4
+            return out
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_resolve_row, r) for r in pending]
+            for fut in as_completed(futs):
+                res_row = fut.result()
+                if res_row is not None:
+                    collected.append(res_row)
+        collected.sort(key=lambda r: str(r["play_id"]))
+    else:
+        for item in pending:
+            out = dict(item)
+            out.pop("_video_ref", None)
+            collected.append(out)
 
     if output_csv is not None:
         write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, collected)

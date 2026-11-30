@@ -30,6 +30,7 @@ from ai_ref.scrapers.onball_filter import (  # noqa: E402
     classify_replay_onball_play,
 )
 from ai_ref.tracking.ball_tracker import BallCentricTracker  # noqa: E402
+from ai_ref.training.losses import MultiClassFocalLoss  # noqa: E402
 from ai_ref.training.trainer import train_ai_referee  # noqa: E402
 
 
@@ -109,6 +110,22 @@ class TestAIRefereePipeline(unittest.TestCase):
             "Out of bounds ruling stands; Milwaukee ball.",
         )
         self.assertFalse(r_oob.is_onball)
+
+        # Verbose HTML decision alias support
+        c_alias = classify_l2m_onball_play("Foul: Shooting", "Correct Non-Call", "Clean contest on jumper.")
+        self.assertTrue(c_alias.is_onball)
+        self.assertEqual(c_alias.class_id, 0)
+
+    def test_fp16_focal_loss_numerical_stability(self) -> None:
+        loss_fn = MultiClassFocalLoss(class_weights=torch.tensor([1.0, 0.9, 1.4]))
+        fp16_logits = torch.tensor([[12.0, -14.0, -8.0], [-9.0, 11.0, -6.0]], dtype=torch.float16, requires_grad=True)
+        targets = torch.tensor([2, 0], dtype=torch.long)
+        loss = loss_fn(fp16_logits, targets)
+        self.assertFalse(torch.isnan(loss).item())
+        self.assertFalse(torch.isinf(loss).item())
+        loss.backward()
+        self.assertIsNotNone(fp16_logits.grad)
+        self.assertFalse(torch.isnan(fp16_logits.grad).any().item())
 
     def test_cross_resolution_model_and_local_lite_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

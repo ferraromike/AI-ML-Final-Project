@@ -31,13 +31,15 @@ class MultiClassFocalLoss(nn.Module):
         self.label_smoothing = label_smoothing
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        num_classes = logits.shape[-1]
-        log_probs = F.log_softmax(logits, dim=-1)
+        # Compute focal log-softmax in FP32 to prevent FP16 AMP underflow/NaNs on T4 GPUs
+        logits_fp32 = logits.float()
+        num_classes = logits_fp32.shape[-1]
+        log_probs = F.log_softmax(logits_fp32, dim=-1)
         probs = torch.exp(log_probs)
 
         with torch.no_grad():
             smooth_targets = torch.full_like(
-                logits,
+                logits_fp32,
                 fill_value=self.label_smoothing / max(1, num_classes - 1),
             )
             smooth_targets.scatter_(1, targets.unsqueeze(1), 1.0 - self.label_smoothing)
@@ -46,6 +48,6 @@ class MultiClassFocalLoss(nn.Module):
         per_class_loss = -smooth_targets * focal_factor * log_probs
 
         if self.class_weights is not None:
-            per_class_loss = per_class_loss * self.class_weights.unsqueeze(0)
+            per_class_loss = per_class_loss * self.class_weights.float().unsqueeze(0)
 
         return per_class_loss.sum(dim=-1).mean()

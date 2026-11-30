@@ -75,7 +75,14 @@ def download_dataset_videos(
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = [pool.submit(_task, r) for r in targets]
-        for fut in as_completed(futures):
+        try:
+            from tqdm.auto import tqdm
+
+            iterator = tqdm(as_completed(futures), total=len(futures), desc="Downloading MP4 clips", unit="clip")
+        except ImportError:
+            iterator = as_completed(futures)
+
+        for fut in iterator:
             if fut.result():
                 downloaded += 1
 

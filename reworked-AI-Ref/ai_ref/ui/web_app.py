@@ -61,10 +61,12 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
     import gradio as gr
 
     def _run_gradio_inference(
-        video_file: Optional[str],
+        video_file: Any,
         profile_choice: str,
         sensitivity: float,
     ) -> Tuple[Optional[str], str, Dict[str, float], Dict[str, Any]]:
+        if isinstance(video_file, dict):
+            video_file = video_file.get("name") or video_file.get("video") or video_file.get("path")
         if not video_file:
             return None, "Please upload or drop a basketball video clip first.", {}, {}
 
@@ -295,13 +297,19 @@ def launch_web_app(
 ) -> None:
     """Launch Gradio Web UI if installed, or seamlessly fall back to built-in Tornado UI."""
     ensure_data_directories()
-    use_share = is_running_in_colab() if share is None else bool(share)
+    in_colab = is_running_in_colab()
+    use_share = in_colab if share is None else bool(share)
 
     try:
-        import gradio  # noqa: F401
+        import gradio as gr
 
+        try:
+            gr.close_all()
+        except Exception:
+            pass
         demo = build_gradio_interface(default_checkpoint=checkpoint_path)
-        demo.launch(server_name=host, server_port=port, share=use_share)
+        effective_port = None if in_colab else port
+        demo.launch(server_name=host, server_port=effective_port, share=use_share)
     except ImportError:
         logger.info("`gradio` package not detected; launching built-in Tornado Local Web UI instead.")
         _launch_tornado_fallback_server(host=host, port=port, default_checkpoint=checkpoint_path)

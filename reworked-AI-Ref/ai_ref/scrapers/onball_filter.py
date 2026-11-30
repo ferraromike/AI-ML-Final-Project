@@ -79,6 +79,20 @@ def _has_offball_exclusion(text: str) -> Optional[str]:
     return None
 
 
+_DECISION_ALIASES = {
+    "CC": "CC",
+    "CORRECT CALL": "CC",
+    "INC": "INC",
+    "INCORRECT NON-CALL": "INC",
+    "INCORRECT NON CALL": "INC",
+    "CNC": "CNC",
+    "CORRECT NON-CALL": "CNC",
+    "CORRECT NON CALL": "CNC",
+    "IC": "IC",
+    "INCORRECT CALL": "IC",
+}
+
+
 def classify_l2m_onball_play(
     call_type: str,
     review_decision: str,
@@ -93,7 +107,8 @@ def classify_l2m_onball_play(
     """
     ct = (call_type or "").strip()
     ct_up = ct.upper()
-    dec = (review_decision or "").strip().upper()
+    dec_raw = re.sub(r"\s+", " ", (review_decision or "").strip().upper())
+    dec = _DECISION_ALIASES.get(dec_raw, dec_raw)
     combined_text = f"{ct} {comment or ''}".strip()
 
     if "FOUL" not in ct_up:

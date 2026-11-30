@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("YOLO_VERBOSE", "False")
 
 import cv2
 import numpy as np
@@ -187,7 +190,15 @@ class BallCentricTracker:
 
             extra_kwargs: Dict[str, Any] = {}
             if self.profile.amp_fp16 and self.profile.device.startswith("cuda"):
-                extra_kwargs["half"] = True
+                try:
+                    from ultralytics.cfg import DEFAULT_CFG_DICT
+
+                    if "quantize" in DEFAULT_CFG_DICT:
+                        extra_kwargs["quantize"] = 16
+                    else:
+                        extra_kwargs["half"] = True
+                except Exception:
+                    extra_kwargs["quantize"] = 16
 
             results = yolo.predict(
                 frames_bgr,
@@ -644,27 +655,24 @@ class BallCentricTracker:
         target_indices = np.clip(target_indices, 0, len(track_result.frame_tracks) - 1)
         needed_set = set(int(x) for x in target_indices)
 
-        # Sequential decode between min and max target frame for reliable cross-codec seeking
-        min_f = int(target_indices.min())
+        # Frame-exact packet stepping: `cap.grab()` skips full RGB decoding on non-sampled frames
+        # and avoids FFmpeg keyframe seek drift across variable-GOP broadcast streams.
         max_f = int(target_indices.max())
         decoded_rgb: Dict[int, np.ndarray] = {}
 
         cap = cv2.VideoCapture(str(video_path))
-        if min_f > 8:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min_f - 2))
-            cur_f = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-        else:
-            cur_f = 0
-
+        cur_f = 0
         last_valid_rgb: Optional[np.ndarray] = None
         while cur_f <= max_f:
-            ok, frm_bgr = cap.read()
-            if not ok or frm_bgr is None:
+            grabbed = cap.grab()
+            if not grabbed:
                 break
             if cur_f in needed_set:
-                rgb = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
-                decoded_rgb[cur_f] = rgb
-                last_valid_rgb = rgb
+                ok, frm_bgr = cap.retrieve()
+                if ok and frm_bgr is not None:
+                    rgb = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
+                    decoded_rgb[cur_f] = rgb
+                    last_valid_rgb = rgb
             cur_f += 1
         cap.release()
 

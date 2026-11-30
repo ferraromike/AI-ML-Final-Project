@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -39,6 +40,19 @@ def get_isolated_test_stems(test_dir: Path = TEST_DIR) -> Set[str]:
     return stems
 
 
+def _update_tubes_manifest(out_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None:
+    """Persist lightweight JSON index so dataset loading avoids reading multi-MB tensors just for labels."""
+    manifest_path = out_dir / "tubes_manifest.json"
+    existing: Dict[str, Dict[str, Any]] = {}
+    if manifest_path.exists():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    existing.update(entries)
+    manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
 def generate_synthetic_demo_tubes(
     num_samples_per_class: int = 12,
     tube_frames: int = 16,
@@ -56,6 +70,7 @@ def generate_synthetic_demo_tubes(
     rng = np.random.default_rng(seed)
 
     created = 0
+    manifest_entries: Dict[str, Dict[str, Any]] = {}
     for class_id, class_name in ID_TO_CLASS.items():
         for idx in range(num_samples_per_class):
             play_id = f"synth_{class_name}_{idx:03d}"
@@ -113,9 +128,12 @@ def generate_synthetic_demo_tubes(
                 "peak_contact_score": 0.78 if class_id > 0 else 0.42,
                 "ball_detection_rate": 1.0,
             }
-            torch.save(payload, out_dir / f"{play_id}.pt")
+            fname = f"{play_id}.pt"
+            torch.save(payload, out_dir / fname)
+            manifest_entries[fname] = {"play_id": play_id, "class_id": int(class_id), "class_name": class_name}
             created += 1
 
+    _update_tubes_manifest(out_dir, manifest_entries)
     logger.info("Generated %d synthetic ball-centered tubes in %s", created, out_dir)
     return created
 
@@ -189,25 +207,40 @@ def preprocess_onball_videos(
     processed = 0
     skipped = 0
     failed = 0
+    manifest_entries: Dict[str, Dict[str, Any]] = {}
 
-    for row in candidates:
+    try:
+        from tqdm.auto import tqdm
+
+        pbar = tqdm(candidates, desc=f"Extracting ball tubes [{profile.name}]", unit="clip")
+        has_tqdm = True
+    except ImportError:
+        pbar = candidates
+        has_tqdm = False
+
+    for row in pbar:
         pid = str(row["play_id"])
-        dest_pt = out_dir / f"{pid}.pt"
+        fname = f"{pid}.pt"
+        dest_pt = out_dir / fname
         if dest_pt.exists() and not overwrite:
             skipped += 1
+            if has_tqdm:
+                pbar.set_postfix(ok=processed, skip=skipped, fail=failed)
             continue
 
         vpath: Path = row["_resolved_video"]
         try:
             track_res = tracker.analyze_video(vpath)
             if track_res.peak_contact_score < min_contact_score:
-                logger.info(
+                logger.debug(
                     "Skipping %s (peak on-ball contact %.3f < %.3f)",
                     pid,
                     track_res.peak_contact_score,
                     min_contact_score,
                 )
                 skipped += 1
+                if has_tqdm:
+                    pbar.set_postfix(ok=processed, skip=skipped, fail=failed)
                 continue
 
             rgb_tube = tracker.extract_ball_centered_tube(
@@ -219,12 +252,13 @@ def preprocess_onball_videos(
             )
 
             cls_id = int(row.get("class_id", 0))
+            cls_name = ID_TO_CLASS.get(cls_id, "no_foul")
             payload = {
                 "play_id": pid,
                 "source": str(row.get("source") or "unknown"),
                 "game_id": str(row.get("game_id") or ""),
                 "class_id": cls_id,
-                "class_name": ID_TO_CLASS.get(cls_id, "no_foul"),
+                "class_name": cls_name,
                 "player_committing": str(row.get("player_committing") or ""),
                 "player_disadvantaged": str(row.get("player_disadvantaged") or ""),
                 "raw_call_type": str(row.get("raw_call_type") or ""),
@@ -235,10 +269,17 @@ def preprocess_onball_videos(
                 "ball_detection_rate": float(track_res.ball_detection_rate),
             }
             torch.save(payload, dest_pt)
+            manifest_entries[fname] = {"play_id": pid, "class_id": cls_id, "class_name": cls_name}
             processed += 1
         except Exception as exc:
             logger.warning("Failed preprocessing %s (%s): %s", pid, vpath.name, exc)
             failed += 1
+
+        if has_tqdm:
+            pbar.set_postfix(ok=processed, skip=skipped, fail=failed)
+
+    if manifest_entries:
+        _update_tubes_manifest(out_dir, manifest_entries)
 
     summary = {"processed": processed, "skipped": skipped, "failed": failed, "synthetic": False}
     logger.info("Stage 2 Preprocessing complete: %s", summary)
