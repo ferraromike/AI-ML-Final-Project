@@ -1,0 +1,309 @@
+"""Fresh NBA Official Replay Archive Scraper strictly targeting on-ball foul challenges."""
+
+from __future__ import annotations
+
+import html
+import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from ai_ref.constants import REPLAY_METADATA_CSV, UNIFIED_METADATA_COLUMNS
+from ai_ref.scrapers.http_utils import (
+    OFFICIAL_NBA_HEADERS,
+    build_http_session,
+    decode_json_bom_safe,
+    normalize_game_id,
+    write_rows_to_csv,
+)
+from ai_ref.scrapers.onball_filter import classify_replay_onball_play
+
+try:
+    from bs4 import BeautifulSoup
+
+    HAS_BS4 = True
+except ImportError:
+    BeautifulSoup = None  # type: ignore[assignment]
+    HAS_BS4 = False
+
+logger = logging.getLogger("ai_ref.scrapers.replay")
+
+REPLAY_ARCHIVE_PORTAL = "https://official.nba.com/replay/archive/"
+REPLAY_FEED_ENDPOINT = "https://official.nba.com/wp-json/api/v1/query_replay_feed"
+REPLAY_RSS_FEED_URL = "https://official.nba.com/archive/feed/"
+
+DEFAULT_REPLAY_SEASONS: Tuple[str, ...] = (
+    "2026-27",
+    "2025-26",
+    "2024-25",
+    "2023-24",
+    "2022-23",
+    "2021-22",
+    "2020-21",
+    "2019-20",
+)
+
+
+def _derive_replay_mp4_from_thumb(thumb_url: str, quality: str = "hd") -> str:
+    """Convert an official replay thumbnail URL directly into its CDN MP4 stream URL."""
+    thumb = str(thumb_url or "").strip()
+    if "videos.nba.com/nba/official-replay/media/" not in thumb:
+        return ""
+    res = "1280x720" if quality == "hd" else "320x180"
+    candidate = re.sub(r"_(?:1280x720|320x180)\.\d+\.jpg$", f"_{res}.mp4", thumb, flags=re.I)
+    return candidate if candidate.lower().endswith(".mp4") else ""
+
+
+def _harvest_rss_foul_rulings(session: Any, max_pages: int = 20, workers: int = 4) -> Dict[str, str]:
+    """
+    Bulk-fetch verbatim Replay Center ruling descriptions via WordPress RSS search feeds
+    for 'Challenge of Called Foul' (~10x faster than scraping individual permalink pages).
+    """
+    cache: Dict[str, str] = {}
+    if max_pages <= 0:
+        return cache
+
+    def _fetch_page(page_num: int) -> List[Tuple[str, str, str]]:
+        try:
+            resp = session.get(
+                REPLAY_RSS_FEED_URL,
+                headers=OFFICIAL_NBA_HEADERS,
+                params={"s": "Challenge of Called Foul", "paged": page_num},
+                timeout=12,
+            )
+            if resp.status_code >= 400 or "<item>" not in resp.text:
+                return []
+            items: List[Tuple[str, str, str]] = []
+            for m in re.finditer(r"<item>(.*?)</item>", resp.text, flags=re.S | re.I):
+                blk = m.group(1)
+                link_m = re.search(r"<link>\s*(https?://[^\s<]+)\s*</link>", blk, flags=re.I)
+                guid_m = re.search(r"[?&]p=(\d+)", blk, flags=re.I)
+                desc_m = re.search(r"<description><!\[CDATA\[(.*?)\]\]></description>", blk, flags=re.S | re.I)
+                if desc_m:
+                    txt = re.sub(r"<[^>]+>", " ", desc_m.group(1))
+                    txt = re.sub(r"\s+", " ", html.unescape(txt)).strip()
+                    lnk = link_m.group(1).strip().rstrip("/") if link_m else ""
+                    aid = guid_m.group(1).strip() if guid_m else ""
+                    if txt and (lnk or aid):
+                        items.append((lnk, aid, txt))
+            return items
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=min(max(1, workers), 4)) as pool:
+        futs = [pool.submit(_fetch_page, p) for p in range(1, max_pages + 1)]
+        for fut in as_completed(futs):
+            for lnk, aid, txt in fut.result():
+                if lnk:
+                    cache[lnk] = txt
+                if aid:
+                    cache[f"id:{aid}"] = txt
+    return cache
+
+
+def _parse_permalink_page(raw_html: str, quality: str = "hd") -> Tuple[str, str]:
+    """Extract `(ruling_text, mp4_url)` from a single Replay Archive HTML permalink."""
+    ruling_text = ""
+    mp4_list: List[str] = []
+
+    if HAS_BS4 and BeautifulSoup is not None:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        details = soup.find("div", class_=lambda c: c and "trigger-details" in str(c))
+        if details is not None:
+            parts = []
+            for p_tag in details.find_all("p"):
+                cls_str = " ".join(p_tag.get("class") or [])
+                if "video-date" in cls_str or p_tag.find_parent("h2") is not None:
+                    continue
+                txt = re.sub(r"\s+", " ", p_tag.get_text(" ", strip=True)).strip()
+                if txt and "Game Box Score" not in txt:
+                    parts.append(txt)
+            ruling_text = " ".join(parts).strip()
+
+        for src in soup.find_all("source"):
+            s_url = str(src.get("src") or "").strip()
+            if ".mp4" in s_url.lower():
+                mp4_list.append(s_url)
+
+    if not ruling_text:
+        m = re.search(
+            r'<div[^>]*class=["\'][^"\']*trigger-details[^"\']*["\'][^>]*>(.*?)</div>',
+            raw_html,
+            flags=re.S | re.I,
+        )
+        if m:
+            txt = re.sub(r"<[^>]+>", " ", m.group(1))
+            ruling_text = re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+    if not mp4_list:
+        mp4_list = re.findall(r"https?://[^\s'\"<>]+\.mp4(?:\?[^\s'\"<>]*)?", raw_html, flags=re.I)
+
+    chosen_mp4 = ""
+    target_token = "320x180" if quality == "sd" else "1280x720"
+    for u in mp4_list:
+        clean_u = u.replace("\\/", "/").strip()
+        if target_token in clean_u:
+            chosen_mp4 = clean_u
+            break
+    if not chosen_mp4 and mp4_list:
+        chosen_mp4 = mp4_list[0].replace("\\/", "/").strip()
+
+    return ruling_text, chosen_mp4
+
+
+def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0) -> List[Dict[str, Any]]:
+    """Query `/wp-json/api/v1/query_replay_feed` for Coach's Challenge plays in `season`."""
+    entries: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    offset = 0
+
+    for _ in range(12):
+        try:
+            resp = session.get(
+                REPLAY_FEED_ENDPOINT,
+                headers=OFFICIAL_NBA_HEADERS,
+                params={"offset": offset, "season": season, "trigger": "coachs-challenge", "outcome": 0},
+                timeout=20,
+            )
+            if resp.status_code >= 400:
+                break
+            batch = decode_json_bom_safe(resp.content)
+        except Exception as exc:
+            logger.debug("Replay feed query failed for season=%s offset=%d: %s", season, offset, exc)
+            break
+
+        if not isinstance(batch, list) or not batch:
+            break
+
+        added = 0
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("id") or item.get("opsreporting_video_id") or item.get("permalink") or "")
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            row = dict(item)
+            row["_season"] = season
+            entries.append(row)
+            added += 1
+            if 0 < max_items <= len(entries):
+                return entries
+
+        if added == 0 or len(batch) < 1000:
+            break
+        offset += len(batch)
+        time.sleep(0.15)
+
+    return entries
+
+
+def scrape_replay_onball_metadata(
+    seasons: Sequence[str] = ("2026-27", "2025-26"),
+    max_inspect: int = 300,
+    quality: str = "hd",
+    rss_pages: int = 15,
+    workers: int = 6,
+    output_csv: Optional[Path] = REPLAY_METADATA_CSV,
+) -> List[Dict[str, Any]]:
+    """
+    Scrape NBA Official Replay Archive from scratch, keep strictly ON-BALL foul challenges,
+    and map them into the 3-class AI Referee schema.
+    """
+    session = build_http_session(pool_maxsize=max(8, workers * 2))
+    rss_cache = _harvest_rss_foul_rulings(session, max_pages=rss_pages, workers=min(4, workers))
+
+    raw_feed: List[Dict[str, Any]] = []
+    for season in seasons:
+        rem = (max_inspect - len(raw_feed)) if max_inspect > 0 else 0
+        if max_inspect > 0 and rem <= 0:
+            break
+        raw_feed.extend(_query_season_foul_challenges(session, season=season, max_items=rem))
+
+    # Pre-filter likely non-foul titles before HTTP permalink inspection
+    candidates: List[Dict[str, Any]] = []
+    for item in raw_feed:
+        title = str(item.get("title") or "")
+        if re.search(r"\bgoaltending\b|\bbasket\s+interference\b|\bflagrant\b", title, re.I):
+            continue
+        candidates.append(item)
+
+    def _resolve_candidate(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        permalink = str(entry.get("permalink") or "").strip()
+        if not permalink:
+            return None
+        norm_link = permalink.rstrip("/")
+        aid = str(entry.get("id") or "").strip()
+        ruling_text = rss_cache.get(norm_link) or (rss_cache.get(f"id:{aid}") if aid else "") or ""
+        mp4_url = _derive_replay_mp4_from_thumb(str(entry.get("thumbnail_url") or ""), quality=quality)
+
+        if not ruling_text or not mp4_url:
+            try:
+                resp = session.get(permalink, headers=OFFICIAL_NBA_HEADERS, timeout=12)
+                if resp.status_code < 400:
+                    p_ruling, p_mp4 = _parse_permalink_page(resp.text, quality=quality)
+                    ruling_text = ruling_text or p_ruling
+                    mp4_url = mp4_url or p_mp4
+            except Exception:
+                return None
+
+        if not ruling_text or not mp4_url:
+            return None
+
+        title = html.unescape(str(entry.get("title") or "").strip())
+        trigger = str(entry.get("trigger") or "").strip("[] ")
+        verdict = classify_replay_onball_play(title, trigger, ruling_text, mp4_url=mp4_url)
+        if not verdict.is_onball or verdict.class_id is None or verdict.class_name is None:
+            return None
+
+        gid = normalize_game_id(entry.get("game_id"))
+        ops_id = re.sub(r"\D", "", str(entry.get("opsreporting_video_id") or entry.get("id") or "0"))
+        play_id = f"rep_{gid}_{ops_id}"
+        rel_video = f"data/raw/{verdict.class_name}/{play_id}.mp4"
+
+        # Extract clock & period hint from ruling text if present (e.g. '1:24 4th Quarter')
+        clock_m = re.match(r"^([\d:.]+)\s+(\d+(?:st|nd|rd|th)\s+Quarter|OT\d*)", ruling_text, flags=re.I)
+        clock_str = clock_m.group(1) if clock_m else ""
+        period_str = clock_m.group(2) if clock_m else ""
+        resolution = "OVERTURNED" if "overturned" in verdict.reason else "STANDS"
+
+        return {
+            "play_id": play_id,
+            "source": "replay_archive",
+            "game_id": gid,
+            "season": str(entry.get("_season") or entry.get("season") or ""),
+            "game_date": str(entry.get("game_date") or entry.get("date") or ""),
+            "period": period_str,
+            "clock": clock_str,
+            "player_committing": "",
+            "player_disadvantaged": "",
+            "raw_call_type": title,
+            "review_decision": resolution,
+            "onball_reason": verdict.reason,
+            "class_id": verdict.class_id,
+            "class_name": verdict.class_name,
+            "mp4_url": mp4_url,
+            "video_path": rel_video,
+            "source_url": permalink,
+            "description": ruling_text,
+        }
+
+    collected: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = [pool.submit(_resolve_candidate, item) for item in candidates]
+        for fut in as_completed(futures):
+            row = fut.result()
+            if row and row["play_id"] not in seen_ids:
+                seen_ids.add(row["play_id"])
+                collected.append(row)
+
+    collected.sort(key=lambda r: (str(r.get("season", "")), str(r.get("play_id", ""))), reverse=True)
+
+    if output_csv is not None:
+        write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, collected)
+        logger.info("Saved %d on-ball Replay Archive plays -> %s", len(collected), output_csv)
+
+    return collected

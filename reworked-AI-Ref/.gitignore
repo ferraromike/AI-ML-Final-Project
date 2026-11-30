@@ -1,0 +1,39 @@
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Model checkpoints & binary weights
+*.pt
+*.pth
+*.onnx
+weights/*.pt
+weights/*.pth
+!weights/README.md
+
+# Scraped videos, extracted tubes, and rendered outputs
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+data/raw/
+data/tubes/
+data/processed/
+data/annotated/
+data/test/*
+!data/README.md
+!data/test/README.md
+!data/test/.gitkeep
+
+# Gradio / Web UI runtime cache
+.gradio/
+flagged/
+tmp_uploads/
+
+# OS & Notebook checkpoints
+.DS_Store
+.ipynb_checkpoints/
