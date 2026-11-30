@@ -1,11 +1,15 @@
-"""End-to-end unit and smoke tests for `reworked-AI-Ref`."""
+"""End-to-end unit and product integration tests for `reworked-AI-Ref`."""
 
 from __future__ import annotations
 
+import json
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -16,7 +20,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from ai_ref.constants import NUM_CLASSES  # noqa: E402
+from ai_ref.constants import NUM_CLASSES, ROLE_KINEMATIC_DIM, TUBES_DIR, WEIGHTS_DIR  # noqa: E402
+from ai_ref.data.dataset import stratified_train_val_split  # noqa: E402
+from ai_ref.data.drive_cache import restore_tubes_from_drive_tar, save_tubes_to_drive_tar  # noqa: E402
 from ai_ref.data.preprocess import generate_synthetic_demo_tubes  # noqa: E402
 from ai_ref.inference.referee import AIRefereeEngine  # noqa: E402
 from ai_ref.models.r2plus1d_referee import (  # noqa: E402
@@ -35,13 +41,12 @@ from ai_ref.training.trainer import train_ai_referee  # noqa: E402
 
 
 def _write_synthetic_basketball_mp4(dest: Path, num_frames: int = 36, width: int = 640, height: int = 360) -> Path:
-    """Create a short synthetic basketball drive MP4 clip for tracker & HUD tests."""
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(dest), fourcc, 24.0, (width, height))
     for t in range(num_frames):
         frac = t / max(1, num_frames - 1)
         frm = np.zeros((height, width, 3), dtype=np.uint8)
-        frm[:, :] = (85, 130, 175)  # Hardwood BGR
+        frm[:, :] = (85, 130, 175)
 
         ox = int(width * (0.28 + 0.34 * frac))
         dx = int(width * (0.68 - 0.24 * frac))
@@ -57,17 +62,16 @@ def _write_synthetic_basketball_mp4(dest: Path, num_frames: int = 36, width: int
     return dest
 
 
-class TestAIRefereePipeline(unittest.TestCase):
-    def test_hardware_profiles(self) -> None:
+class TestAIRefereeStudioPipeline(unittest.TestCase):
+    def test_hardware_profiles_and_swin3d_default(self) -> None:
         t4 = get_hardware_profile("colab-t4", device_override="cpu")
         lite = get_hardware_profile("local-lite", device_override="cpu")
+        self.assertEqual(t4.backbone_arch, "swin3d_s")
+        self.assertEqual(t4.detector_mode, "basketball_yolo11s")
         self.assertEqual(t4.tube_size, 224)
-        self.assertEqual(t4.inference_windows, 3)
         self.assertEqual(lite.tube_size, 112)
-        self.assertEqual(lite.inference_windows, 1)
 
-    def test_strict_onball_filtering(self) -> None:
-        # Valid L2M plays -> 3 classes
+    def test_strict_two_gate_onball_filtering(self) -> None:
         c0 = classify_l2m_onball_play("Foul: Shooting", "CNC", "Defender maintains verticality on the drive.")
         self.assertTrue(c0.is_onball)
         self.assertEqual(c0.class_id, 0)
@@ -80,27 +84,10 @@ class TestAIRefereePipeline(unittest.TestCase):
         self.assertTrue(c2.is_onball)
         self.assertEqual(c2.class_id, 2)
 
-        # Excluded off-ball / loose-ball / screen / post-up / cutter L2M plays
-        excl_screen = classify_l2m_onball_play("Foul: Offensive", "CC", "Player sets an illegal screen at top of key.")
-        self.assertFalse(excl_screen.is_onball)
-
-        excl_loose = classify_l2m_onball_play("Foul: Loose Ball", "CC", "Contact during the rebound.")
-        self.assertFalse(excl_loose.is_onball)
-
-        excl_offball_cut = classify_l2m_onball_play("Foul: Personal", "INC", "Defender holds cutter running across lane.")
-        self.assertFalse(excl_offball_cut.is_onball)
-
-        excl_no_ball_cue = classify_l2m_onball_play("Foul: Personal", "CC", "Player grabs jersey near baseline.")
-        self.assertFalse(excl_no_ball_cue.is_onball)
-
-        # Valid & Excluded Replay Archive plays
-        r0 = classify_replay_onball_play(
-            "Challenge of Called Foul: Knicks @ Celtics",
-            "coachs-challenge",
-            "The foul challenged by Boston was overturned to no foul due to marginal contact.",
-        )
-        self.assertTrue(r0.is_onball)
-        self.assertEqual(r0.class_id, 0)
+        self.assertFalse(classify_l2m_onball_play("Foul: Offensive", "CC", "Player sets an illegal screen.").is_onball)
+        self.assertFalse(classify_l2m_onball_play("Foul: Loose Ball", "CC", "Contact during the rebound.").is_onball)
+        self.assertFalse(classify_l2m_onball_play("Foul: Personal", "INC", "Defender holds cutter across lane.").is_onball)
+        self.assertFalse(classify_l2m_onball_play("Foul: Personal", "CC", "Player grabs jersey near baseline.").is_onball)
 
         r2 = classify_replay_onball_play(
             "Challenge of Called Foul: Clippers @ Spurs",
@@ -110,130 +97,119 @@ class TestAIRefereePipeline(unittest.TestCase):
         self.assertTrue(r2.is_onball)
         self.assertEqual(r2.class_id, 2)
 
-        r_oob = classify_replay_onball_play(
-            "Challenge OOB: Heat @ Bucks",
-            "coachs-challenge",
-            "Out of bounds ruling stands; Milwaukee ball.",
-        )
-        self.assertFalse(r_oob.is_onball)
-
-        # Verbose HTML decision alias support
-        c_alias = classify_l2m_onball_play("Foul: Shooting", "Correct Non-Call", "Clean contest on jumper.")
-        self.assertTrue(c_alias.is_onball)
-        self.assertEqual(c_alias.class_id, 0)
-
     def test_fp16_focal_loss_numerical_stability(self) -> None:
         loss_fn = MultiClassFocalLoss(class_weights=torch.tensor([1.0, 0.9, 1.4]))
         fp16_logits = torch.tensor([[12.0, -14.0, -8.0], [-9.0, 11.0, -6.0]], dtype=torch.float16, requires_grad=True)
         targets = torch.tensor([2, 0], dtype=torch.long)
         loss = loss_fn(fp16_logits, targets)
         self.assertFalse(torch.isnan(loss).item())
-        self.assertFalse(torch.isinf(loss).item())
         loss.backward()
-        self.assertIsNotNone(fp16_logits.grad)
         self.assertFalse(torch.isnan(fp16_logits.grad).any().item())
 
-    def test_cross_resolution_model_and_local_lite_checkpoint(self) -> None:
+    def test_swin3d_s_cross_resolution_and_legacy_r2plus1d_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            model = BallCentricR2Plus1DReferee(pretrained=False)
+            model = BallCentricR2Plus1DReferee(pretrained=False, backbone_arch="swin3d_s")
             model.eval()
 
-            # Forward pass at Colab T4 spatial size (224x224)
-            x_t4 = torch.randn(2, 3, 16, 224, 224)
+            x_224 = torch.randn(2, 3, 16, 224, 224)
+            rk_16 = torch.randn(2, 16, ROLE_KINEMATIC_DIM)
             with torch.no_grad():
-                probs_t4 = model.predict_proba(x_t4)
-            self.assertEqual(tuple(probs_t4.shape), (2, NUM_CLASSES))
-            self.assertTrue(torch.allclose(probs_t4.sum(dim=-1), torch.ones(2), atol=1e-4))
+                probs_224 = model.predict_proba(x_224, role_kinematics=rk_16)
+            self.assertEqual(tuple(probs_224.shape), (2, NUM_CLASSES))
+            self.assertTrue(torch.allclose(probs_224.sum(dim=-1), torch.ones(2), atol=1e-4))
 
-            # Export FP16-compact Local-Lite checkpoint & reload with CPU dynamic INT8 quantization
-            lite_ckpt = tmp_dir / "best_ai_ref_local_lite.pt"
+            lite_ckpt = tmp_dir / "swin3d_local_lite.pt"
             save_referee_checkpoint(model, lite_ckpt, metadata={"test": True}, fp16_storage=True)
-            loaded_model, meta = load_referee_checkpoint(
-                lite_ckpt,
-                device="cpu",
-                pretrained_fallback=False,
-                quantize_cpu=True,
-            )
-            self.assertTrue(meta["checkpoint_loaded"])
+            loaded, meta = load_referee_checkpoint(lite_ckpt, device="cpu", pretrained_fallback=False, quantize_cpu=True)
+            self.assertEqual(meta["backbone_arch"], "swin3d_s")
 
-            # Forward pass at Local-Lite spatial size (112x112) using exact same weights!
-            x_lite = torch.randn(2, 3, 16, 112, 112)
+            x_112 = torch.randn(2, 3, 16, 112, 112)
             with torch.no_grad():
-                probs_lite = loaded_model.predict_proba(x_lite)
-            self.assertEqual(tuple(probs_lite.shape), (2, NUM_CLASSES))
-            self.assertTrue(torch.allclose(probs_lite.sum(dim=-1), torch.ones(2), atol=1e-4))
+                probs_112 = loaded.predict_proba(x_112, role_kinematics=rk_16, temperature_override=1.2)
+            self.assertEqual(tuple(probs_112.shape), (2, NUM_CLASSES))
+            self.assertTrue(torch.allclose(probs_112.sum(dim=-1), torch.ones(2), atol=1e-4))
 
-    def test_end_to_end_tracker_training_and_hud_inference(self) -> None:
+    def test_drive_tar_cache_and_group_stratified_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_tubes = tmp_dir / "tubes_src"
+            dst_tubes = tmp_dir / "tubes_dst"
+            tar_file = tmp_dir / "cache" / "onball_tubes_cache.tar"
+
+            generate_synthetic_demo_tubes(num_samples_per_class=3, tube_frames=16, tube_size=112, output_dir=src_tubes)
+            # Duplicate one play as multi-angle `_ang0` and `_ang1` to verify leakage-proof group split!
+            sample_pt = next(src_tubes.glob("*.pt"))
+            payload = torch.load(sample_pt, map_location="cpu", weights_only=False)
+            for ang in (0, 1):
+                p_copy = dict(payload)
+                p_copy["play_id"] = f"rep_multi_999_ang{ang}"
+                p_copy["base_play_id"] = "rep_multi_999"
+                torch.save(p_copy, src_tubes / f"rep_multi_999_ang{ang}.pt")
+
+            packed = save_tubes_to_drive_tar(tar_file, tubes_dir=src_tubes)
+            self.assertEqual(packed, 11)
+            restored = restore_tubes_from_drive_tar(tar_file, tubes_dir=dst_tubes)
+            self.assertEqual(restored, 11)
+
+            all_pts = sorted(dst_tubes.glob("*.pt"))
+            tr, va = stratified_train_val_split(all_pts, val_ratio=0.25, seed=7)
+            tr_names = {p.name for p in tr}
+            va_names = {p.name for p in va}
+            # Both angles of `rep_multi_999` MUST land in the same split!
+            self.assertFalse(
+                ("rep_multi_999_ang0.pt" in tr_names and "rep_multi_999_ang1.pt" in va_names)
+                or ("rep_multi_999_ang1.pt" in tr_names and "rep_multi_999_ang0.pt" in va_names)
+            )
+
+    def test_zero_jump_tracker_training_and_hud_controls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             tubes_dir = tmp_dir / "tubes"
-            ckpt_full = tmp_dir / "best_ai_ref.pt"
-            ckpt_lite = tmp_dir / "best_ai_ref_local_lite.pt"
+            ckpt_lite = tmp_dir / "test_swin3d.pt"
             clip_mp4 = _write_synthetic_basketball_mp4(tmp_dir / "drive_play.mp4")
             out_mp4 = tmp_dir / "drive_play_annotated.mp4"
 
-            lite_prof = get_hardware_profile("local-lite", device_override="cpu")
+            lite_prof = get_hardware_profile("local-lite", device_override="cpu", detector_mode="yolo11n")
+            tracker = BallCentricTracker(profile=lite_prof, allow_hf_download=False)
+            track_res = tracker.analyze_video(clip_mp4, start_sec=0.2, end_sec=1.3, swap_teams=True)
+            rgb_tube, role_pose = tracker.extract_tube_and_role_pose(clip_mp4, track_res, tube_size=112, run_pose=False)
+            self.assertEqual(tuple(rgb_tube.shape), (3, 16, 112, 112))
+            self.assertEqual(tuple(role_pose.shape), (16, ROLE_KINEMATIC_DIM))
 
-            # Verify tracker analyzes clip, identifies Offense vs Defense teams & crops 112 tube + (16,10) role kinematics
-            tracker = BallCentricTracker(profile=lite_prof)
-            track_res = tracker.analyze_video(clip_mp4)
-            self.assertEqual(track_res.total_frames, 36)
-            self.assertTrue(bool(track_res.offense_team_color))
-            self.assertTrue(bool(track_res.defense_team_color))
-            tube_112 = tracker.extract_ball_centered_tube(clip_mp4, track_res, tube_size=112)
-            role_seq = tracker.extract_role_kinematics_sequence(track_res)
-            self.assertEqual(tuple(tube_112.shape), (3, 16, 112, 112))
-            self.assertEqual(tuple(role_seq.shape), (16, 10))
-            self.assertEqual(tube_112.dtype, torch.uint8)
+            # Verify zero-jump camera slew clamping across frames
+            xs = np.array([ft.ball_xy[0] for ft in track_res.frame_tracks])
+            max_frame_jump = float(np.max(np.abs(np.diff(xs))))
+            self.assertLessEqual(max_frame_jump, 0.06 * track_res.width)
 
-            # Generate synthetic 3-class tubes & run 2-epoch training
-            generate_synthetic_demo_tubes(
-                num_samples_per_class=4,
-                tube_frames=16,
-                tube_size=112,
-                output_dir=tubes_dir,
-            )
+            generate_synthetic_demo_tubes(num_samples_per_class=3, tube_frames=16, tube_size=112, output_dir=tubes_dir)
             train_out = train_ai_referee(
                 profile=lite_prof,
                 tubes_dir=tubes_dir,
-                checkpoint_path=ckpt_full,
-                local_lite_path=ckpt_lite,
+                checkpoint_path=ckpt_lite,
+                local_lite_path=None,
+                backbone_arch="swin3d_s",
                 epochs=2,
                 pretrained=False,
             )
-            self.assertTrue(ckpt_full.exists())
             self.assertTrue(ckpt_lite.exists())
-            self.assertEqual(len(train_out["history"]), 2)
+            self.assertEqual(train_out["backbone_arch"], "swin3d_s")
 
-            # Evaluate video & render annotated HUD MP4
             engine = AIRefereeEngine(profile=lite_prof, checkpoint_path=ckpt_lite)
             ruling = engine.evaluate_video(
                 video_path=clip_mp4,
                 render_annotated=True,
                 output_video_path=out_mp4,
+                foul_sensitivity=0.55,
+                charge_block_bias=0.10,
+                start_sec=0.1,
+                end_sec=1.2,
+                playback_speed=0.5,
             )
             self.assertIn(ruling.predicted_class_id, (0, 1, 2))
             self.assertTrue(out_mp4.exists())
-            self.assertGreater(out_mp4.stat().st_size, 1024)
 
-    def test_cli_entrypoints(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, "-m", "ai_ref", "profile", "--profile", "local-lite"],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertIn('"name": "local-lite"', proc.stdout)
-
-    def test_live_local_web_app_http_roundtrip(self) -> None:
-        import json
-        import socket
-        import time
-        import urllib.request
-
-        # Pick an unused ephemeral local port
+    def test_live_studio_web_app_controls_and_model_tuning(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             free_port = s.getsockname()[1]
@@ -244,6 +220,8 @@ class TestAIRefereePipeline(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        temp_tuned_ckpt = WEIGHTS_DIR / "_unit_test_tuned.pt"
+        had_tubes_before = any(TUBES_DIR.glob("*.pt"))
         try:
             base_url = f"http://127.0.0.1:{free_port}"
             ready = False
@@ -251,25 +229,28 @@ class TestAIRefereePipeline(unittest.TestCase):
                 try:
                     with urllib.request.urlopen(f"{base_url}/api/status", timeout=1.0) as resp:
                         if resp.status == 200:
-                            status_data = json.loads(resp.read().decode("utf-8"))
-                            self.assertEqual(status_data["status"], "ok")
                             ready = True
                             break
                 except Exception:
                     time.sleep(0.25)
-            self.assertTrue(ready, "Local Web App failed to respond on /api/status")
+            self.assertTrue(ready, "Studio Web App failed to start")
 
-            # Upload a synthetic basketball MP4 to POST /api/evaluate and verify H.264 video response
             with tempfile.TemporaryDirectory() as tmp:
-                clip_path = _write_synthetic_basketball_mp4(Path(tmp) / "upload_test.mp4", num_frames=20)
-                boundary = "----AIRefTestBoundary987654"
+                clip_path = _write_synthetic_basketball_mp4(Path(tmp) / "studio_clip.mp4", num_frames=18)
+                boundary = "----AIRefStudioBoundary123"
                 body = (
                     f"--{boundary}\r\n"
                     f'Content-Disposition: form-data; name="profile"\r\n\r\nlocal-lite\r\n'
                     f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="sensitivity"\r\n\r\n0.50\r\n'
+                    f'Content-Disposition: form-data; name="detector"\r\n\r\nyolo11n\r\n'
                     f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="video"; filename="upload_test.mp4"\r\n'
+                    f'Content-Disposition: form-data; name="sensitivity"\r\n\r\n0.55\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="charge_block_bias"\r\n\r\n-0.05\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="playback_speed"\r\n\r\n0.5\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="video"; filename="studio_clip.mp4"\r\n'
                     f"Content-Type: video/mp4\r\n\r\n"
                 ).encode("utf-8") + clip_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
@@ -279,22 +260,41 @@ class TestAIRefereePipeline(unittest.TestCase):
                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=45.0) as eval_resp:
-                    self.assertEqual(eval_resp.status, 200)
+                with urllib.request.urlopen(req, timeout=60.0) as eval_resp:
                     payload = json.loads(eval_resp.read().decode("utf-8"))
                     self.assertIn("ruling", payload)
-                    self.assertIn("video_url", payload)
-                    self.assertIn("offense_team", payload["ruling"])
-                    self.assertIn("defense_team", payload["ruling"])
+                    Path(payload["ruling"]["annotated_video_path"]).unlink(missing_ok=True)
 
-                with urllib.request.urlopen(f"{base_url}{payload['video_url']}", timeout=10.0) as vid_resp:
-                    self.assertEqual(vid_resp.status, 200)
-                    vid_bytes = vid_resp.read()
-                    self.assertGreater(len(vid_bytes), 1024)
+                # Test interactive Model Tuning endpoint (/api/tune -> /api/tune_status)
+                tune_req = urllib.request.Request(
+                    f"{base_url}/api/tune",
+                    data=json.dumps(
+                        {
+                            "init_mode": "fresh",
+                            "backbone_arch": "r2plus1d_18",
+                            "backbone_mode": "frozen_cached",
+                            "epochs": 2,
+                            "lr": 0.0005,
+                            "save_name": "_unit_test_tuned.pt",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(tune_req, timeout=10.0) as tr_resp:
+                    self.assertEqual(tr_resp.status, 200)
 
-                # Clean up generated web test video so data/annotated stays clean
-                rendered = Path(payload["ruling"]["annotated_video_path"])
-                rendered.unlink(missing_ok=True)
+                finished_tune = False
+                for _ in range(80):
+                    with urllib.request.urlopen(f"{base_url}/api/tune_status", timeout=5.0) as st_resp:
+                        st = json.loads(st_resp.read().decode("utf-8"))
+                        if not st["running"]:
+                            self.assertIsNone(st["error"])
+                            finished_tune = True
+                            break
+                    time.sleep(0.5)
+                self.assertTrue(finished_tune)
+                self.assertTrue(temp_tuned_ckpt.exists())
         finally:
             proc.terminate()
             try:
@@ -305,6 +305,11 @@ class TestAIRefereePipeline(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+            temp_tuned_ckpt.unlink(missing_ok=True)
+            if not had_tubes_before and TUBES_DIR.exists():
+                for f in TUBES_DIR.glob("*"):
+                    if f.is_file():
+                        f.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

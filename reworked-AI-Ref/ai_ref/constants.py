@@ -1,4 +1,4 @@
-"""Canonical constants, 3-class referee taxonomy, and path helpers for AI Referee."""
+"""Canonical constants, 3-class referee taxonomy, 16-D Role+Pose schema, and path helpers."""
 
 from __future__ import annotations
 
@@ -18,10 +18,16 @@ WEIGHTS_DIR: Path = PROJECT_ROOT / "weights"
 
 DEFAULT_CHECKPOINT_PATH: Path = WEIGHTS_DIR / "best_ai_ref.pt"
 LOCAL_LITE_CHECKPOINT_PATH: Path = WEIGHTS_DIR / "best_ai_ref_local_lite.pt"
-EMBEDDING_CACHE_PATH: Path = TUBES_DIR / "r2plus1d_embeddings_cache.pt"
+EMBEDDING_CACHE_PATH: Path = TUBES_DIR / "backbone_embeddings_cache.pt"
 UNIFIED_METADATA_CSV: Path = METADATA_DIR / "onball_plays.csv"
 L2M_METADATA_CSV: Path = METADATA_DIR / "l2m_onball.csv"
 REPLAY_METADATA_CSV: Path = METADATA_DIR / "replay_onball.csv"
+
+# Fine-tuned Basketball Broadcast YOLOv11s Detector (12 basketball classes: ball_vis_*, player-in-possession, referee, rim)
+BASKETBALL_YOLO_HF_URL: str = (
+    "https://huggingface.co/boris-gans/basketball-yolo11s-detect/resolve/main/best.pt"
+)
+BASKETBALL_YOLO_FILENAME: str = "basketball_yolo11s.pt"
 
 # ---------------------------------------------------------------------------
 # 3-Class On-Ball AI Referee Taxonomy
@@ -55,8 +61,8 @@ CLASS_BGR_COLORS: Dict[int, Tuple[int, int, int]] = {
     2: (30, 155, 255),   # Vivid amber-orange (offensive foul / charge)
 }
 
-OFFENSE_PLAYER_BGR: Tuple[int, int, int] = (0, 205, 255)   # Bright gold for Offense (ball-handler)
-DEFENSE_PLAYER_BGR: Tuple[int, int, int] = (255, 195, 45)  # Crisp cyan-blue for Defense (primary defender)
+OFFENSE_PLAYER_BGR: Tuple[int, int, int] = (0, 205, 255)   # Gold for Offense (ball-handler)
+DEFENSE_PLAYER_BGR: Tuple[int, int, int] = (255, 195, 45)  # Cyan-blue for Defense (primary contester)
 
 # Hex colors for Web UI & Matplotlib charts
 CLASS_HEX_COLORS: Dict[int, str] = {
@@ -66,17 +72,24 @@ CLASS_HEX_COLORS: Dict[int, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Pretrained Kinetics-400 R(2+1)D-18 + Offense/Defense Role Kinematics
+# Pretrained Video Backbone Specifications (Swin3D-S & R(2+1)D-18)
 # ---------------------------------------------------------------------------
+SWIN3D_MEAN: Tuple[float, float, float] = (0.485, 0.456, 0.406)
+SWIN3D_STD: Tuple[float, float, float] = (0.229, 0.224, 0.225)
 KINETICS_MEAN: Tuple[float, float, float] = (0.43216, 0.394666, 0.37645)
 KINETICS_STD: Tuple[float, float, float] = (0.22803, 0.22145, 0.216989)
+
 VIDEO_CHANNELS: int = 3
 DEFAULT_TUBE_FRAMES: int = 16
 COLAB_T4_TUBE_SIZE: int = 224
 LOCAL_LITE_TUBE_SIZE: int = 112
-VIDEO_EMBEDDING_DIM: int = 512
 
+SWIN3D_S_EMBEDDING_DIM: int = 768
+VIDEO_EMBEDDING_DIM: int = 512  # Legacy R(2+1)D-18 visual dim
+
+# 16-D Offense/Defense Role + YOLOv11-Pose 2-Player Contact Feature Vector
 ROLE_KINEMATIC_FEATURES: Tuple[str, ...] = (
+    # [0..9] Offense vs. Defense Role & Trajectory Physics
     "offense_ball_dist",
     "defense_ball_dist",
     "handler_defender_iou",
@@ -87,13 +100,29 @@ ROLE_KINEMATIC_FEATURES: Tuple[str, ...] = (
     "defender_stationary_score",
     "offense_into_defense_alignment",
     "vertical_contest_diff",
+    # [10..15] YOLOv11-Pose 2-Player Skeletal Contact Mechanics
+    "def_wrist_to_off_arm_dist",
+    "def_wrist_to_ball_dist",
+    "torso_hip_penetration",
+    "defender_verticality_cos",
+    "offense_elbow_push_ext",
+    "lower_body_landing_intrusion",
 )
 ROLE_KINEMATIC_DIM: int = len(ROLE_KINEMATIC_FEATURES)
-ROLE_EMBEDDING_DIM: int = 128
+LEGACY_ROLE_KINEMATIC_DIM: int = 10
+ROLE_EMBEDDING_DIM: int = 192
 
-# COCO Class IDs used by Ultralytics YOLO
+# COCO Class IDs used when running fallback COCO YOLO
 COCO_PERSON_CLASS_ID: int = 0
 COCO_SPORTS_BALL_CLASS_ID: int = 32
+
+# Basketball-Fine-Tuned YOLO11s (`boris-gans/basketball-yolo11s-detect`) Class IDs
+BBALL_BALL_CLASS_IDS: Tuple[int, ...] = (0, 1, 2, 3)  # ball-in-basket, ball_vis_full, ball_vis_partial, ball_vis_visible
+BBALL_PLAYER_CLASS_IDS: Tuple[int, ...] = (5, 6, 7, 8, 9)
+BBALL_OFFENSE_ACTION_CLASS_IDS: Tuple[int, ...] = (6, 7, 8)  # player-in-possession, jump-shot, layup-dunk
+BBALL_DEFENSE_BLOCK_CLASS_IDS: Tuple[int, ...] = (9,)        # player-shot-block
+BBALL_REFEREE_CLASS_ID: int = 10
+BBALL_RIM_CLASS_ID: int = 11
 
 # ---------------------------------------------------------------------------
 # Unified On-Ball Dataset Schema (Replay Archive + L2M Reports)
@@ -131,6 +160,19 @@ def resolve_path(path_arg: str | Path, base_dir: Path = PROJECT_ROOT) -> Path:
     if cand.parts and cand.parts[0] == PROJECT_ROOT.name:
         return (PROJECT_ROOT.parent / cand).resolve()
     return (base_dir / cand).resolve()
+
+
+def list_available_checkpoints() -> list[Path]:
+    """Return all `.pt` model checkpoints inside `weights/` (excluding YOLO detector weights)."""
+    if not WEIGHTS_DIR.exists():
+        return []
+    skip_prefixes = ("yolo", "basketball_yolo")
+    found = [
+        p
+        for p in sorted(WEIGHTS_DIR.glob("*.pt"))
+        if not any(p.name.lower().startswith(pref) for pref in skip_prefixes)
+    ]
+    return found
 
 
 def ensure_data_directories() -> None:

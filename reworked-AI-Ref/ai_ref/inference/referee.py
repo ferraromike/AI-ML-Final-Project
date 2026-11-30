@@ -1,4 +1,4 @@
-"""End-to-End AI Referee Video Inference Engine, Offense/Defense Disambiguation & HUD Renderer."""
+"""End-to-End AI Referee Video Inference Engine with User Controls, TTA & Ball-Spotlight HUD."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from ai_ref.constants import (
     LOCAL_LITE_CHECKPOINT_PATH,
     OFFENSE_PLAYER_BGR,
     TEST_DIR,
+    WEIGHTS_DIR,
     ensure_data_directories,
     resolve_path,
 )
@@ -47,6 +48,8 @@ class RefereeRuling:
     annotated_video_path: Optional[str]
     profile_used: str
     device_used: str
+    backbone_arch: str
+    detector_used: str
     checkpoint_loaded: bool
     checkpoint_name: str
     offense_team: str
@@ -67,12 +70,20 @@ class RefereeRuling:
         return asdict(self)
 
 
-def select_default_checkpoint(profile: HardwareProfile, custom_ckpt: Optional[Path] = None) -> Optional[Path]:
-    """Select the best available trained `.pt` checkpoint in `weights/`."""
-    if custom_ckpt is not None:
-        resolved = resolve_path(custom_ckpt)
+def select_default_checkpoint(profile: HardwareProfile, custom_ckpt: Optional[Path | str] = None) -> Optional[Path]:
+    """Select an explicit checkpoint or the best available `.pt` file inside `weights/`."""
+    if custom_ckpt is not None and str(custom_ckpt).strip() not in ("", "auto", "default"):
+        cand_arg = str(custom_ckpt).strip()
+        direct = Path(cand_arg)
+        if direct.exists():
+            return direct.resolve()
+        in_weights = WEIGHTS_DIR / Path(cand_arg).name
+        if in_weights.exists():
+            return in_weights.resolve()
+        resolved = resolve_path(cand_arg)
         if resolved.exists():
             return resolved
+
     candidates = (
         [LOCAL_LITE_CHECKPOINT_PATH, DEFAULT_CHECKPOINT_PATH]
         if profile.name == "local-lite"
@@ -90,10 +101,6 @@ def _open_browser_compatible_writer(
     width: int,
     height: int,
 ) -> tuple[cv2.VideoWriter, bool]:
-    """
-    Open an H.264 (`avc1`) VideoWriter natively when supported (e.g. macOS AVFoundation) so
-    browsers play the rendered MP4 without requiring external `ffmpeg`. Falls back to `mp4v`.
-    """
     even_w = width if width % 2 == 0 else width - 1
     even_h = height if height % 2 == 0 else height - 1
 
@@ -117,7 +124,6 @@ def _open_browser_compatible_writer(
 
 
 def _remux_h264_for_browsers(mp4_path: Path) -> None:
-    """If written with `mp4v` and `ffmpeg` is available (e.g. Colab/Linux), remux to H.264."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin or not mp4_path.exists():
         return
@@ -152,16 +158,13 @@ def _remux_h264_for_browsers(mp4_path: Path) -> None:
 
 class AIRefereeEngine:
     """
-    Ball-Focused On-Ball Referee Engine:
-      1. Continuously locks onto the basketball.
-      2. Disambiguates Offense Team (ball-handler) vs. Defense Team (primary defender).
-      3. Classifies into `no_foul`, `defensive_foul`, or `offensive_foul` via R(2+1)D-18 + Role Kinematics.
+    Zero-Jump Ball-Focused Referee Engine (`Basketball-YOLO11s` + `Swin3D-S` / `R(2+1)D-18` + `YOLOv11-Pose`).
     """
 
     def __init__(
         self,
         profile: Optional[HardwareProfile] = None,
-        checkpoint_path: Optional[Path] = None,
+        checkpoint_path: Optional[Path | str] = None,
     ) -> None:
         self.profile = profile or get_hardware_profile("auto")
         self.tracker = BallCentricTracker(profile=self.profile)
@@ -169,9 +172,11 @@ class AIRefereeEngine:
         self.model, self.model_meta = load_referee_checkpoint(
             checkpoint_path=self.checkpoint_file,
             device=self.profile.device,
+            default_backbone_arch=self.profile.backbone_arch,
             pretrained_fallback=True,
             quantize_cpu=self.profile.quantize_cpu,
         )
+        self.backbone_arch = str(self.model_meta.get("backbone_arch") or self.profile.backbone_arch)
         self._exec_device = "cpu" if self.model_meta.get("quantized_cpu_int8") else self.profile.device
 
     @torch.no_grad()
@@ -181,6 +186,15 @@ class AIRefereeEngine:
         render_annotated: bool = True,
         output_video_path: Optional[str | Path] = None,
         foul_sensitivity: float = 0.50,
+        charge_block_bias: float = 0.0,
+        temperature_override: Optional[float] = None,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        swap_teams: bool = False,
+        show_ball_spotlight: bool = True,
+        show_player_boxes: bool = True,
+        show_hud: bool = True,
+        playback_speed: float = 1.0,
     ) -> RefereeRuling:
         ensure_data_directories()
         t0 = time.perf_counter()
@@ -188,44 +202,72 @@ class AIRefereeEngine:
         if not vpath.exists():
             raise FileNotFoundError(f"Video clip not found: {vpath}")
 
-        track_res = self.tracker.analyze_video(vpath)
+        track_res = self.tracker.analyze_video(
+            vpath,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            swap_teams=swap_teams,
+        )
         centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
 
         tubes_norm: List[torch.Tensor] = []
         roles_seq: List[torch.Tensor] = []
         win_weights: List[float] = []
+        use_tta = self.profile.name == "colab-t4"
 
         for c_idx in centers:
-            raw_tube = self.tracker.extract_ball_centered_tube(
+            raw_tube, role_kin = self.tracker.extract_tube_and_role_pose(
                 vpath,
                 track_res,
                 center_frame=c_idx,
                 tube_frames=self.profile.tube_frames,
                 tube_size=self.profile.tube_size,
+                run_pose=True,
             )
-            role_kin = self.tracker.extract_role_kinematics_sequence(
-                track_res,
-                center_frame=c_idx,
-                tube_frames=self.profile.tube_frames,
+            norm_t = normalize_rgb_tube(
+                raw_tube,
+                target_size=self.profile.tube_size,
+                backbone_arch=self.backbone_arch,
             )
-            tubes_norm.append(normalize_rgb_tube(raw_tube, target_size=self.profile.tube_size))
-            roles_seq.append(role_kin)
             c_score = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)].contact_score
-            win_weights.append(max(0.15, float(c_score)))
+            w_val = max(0.15, float(c_score))
+
+            tubes_norm.append(norm_t)
+            roles_seq.append(role_kin)
+            win_weights.append(w_val)
+
+            if use_tta:
+                # Horizontal-flip Test-Time Augmentation for lower variance on Colab GPUs
+                tubes_norm.append(torch.flip(norm_t, dims=[-1]))
+                roles_seq.append(role_kin)
+                win_weights.append(w_val * 0.85)
 
         batch_tubes = torch.stack(tubes_norm, dim=0).to(self._exec_device)
         batch_roles = torch.stack(roles_seq, dim=0).to(self._exec_device)
         use_amp = bool(self.profile.amp_fp16 and self._exec_device.startswith("cuda"))
+        amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
 
-        with torch.amp.autocast(device_type="cuda" if use_amp else "cpu", enabled=use_amp):
-            probs_batch = self.model.predict_proba(batch_tubes, role_kinematics=batch_roles).float().cpu().numpy()
+        with torch.amp.autocast(
+            device_type="cuda" if use_amp else "cpu",
+            dtype=amp_dtype if use_amp else torch.float32,
+            enabled=use_amp,
+        ):
+            probs_batch = (
+                self.model.predict_proba(
+                    batch_tubes,
+                    role_kinematics=batch_roles,
+                    temperature_override=temperature_override,
+                )
+                .float()
+                .cpu()
+                .numpy()
+            )
 
         weights_arr = np.array(win_weights, dtype=np.float64)
         weights_arr = weights_arr / weights_arr.sum()
         avg_probs = (probs_batch * weights_arr[:, None]).sum(axis=0)
 
-        # Apply subtle Rule-12 Offense/Defense kinematic prior around peak contact (especially helpful
-        # when running legacy visual-only checkpoints that lacked explicit role_encoder training!)
+        # Rule-12 Offense/Defense kinematic prior + user Charge/Block bias slider
         peak_kin = np.array(
             track_res.frame_tracks[min(track_res.peak_frame_idx, len(track_res.frame_tracks) - 1)].role_kinematics,
             dtype=np.float64,
@@ -233,20 +275,24 @@ class AIRefereeEngine:
         off_speed, def_speed = float(peak_kin[4]), float(peak_kin[5])
         def_stationary, off_into_def = float(peak_kin[7]), float(peak_kin[8])
 
-        prior_weight = 0.08 if self.model_meta.get("use_role_kinematics") else 0.18
+        prior_weight = 0.06 if self.model_meta.get("use_role_kinematics") else 0.16
         if def_stationary >= 0.72 and off_into_def >= 0.50 and off_speed >= 0.30:
-            # Set/stationary defender taking direct chest contact from driving ball-handler -> Charge cue
             avg_probs[2] += prior_weight
         elif def_speed >= 0.32 and def_stationary <= 0.48:
-            # Moving/lunging defender initiating contact -> Defensive foul cue
             avg_probs[1] += prior_weight * 0.75
+
+        if abs(charge_block_bias) > 1e-4:
+            # Positive bias shifts probability mass toward Offensive Foul (Charge); negative toward Defensive Foul
+            shift = float(np.clip(charge_block_bias, -0.40, 0.40)) * float(avg_probs[1] + avg_probs[2]) * 0.5
+            avg_probs[2] = max(1e-4, avg_probs[2] + shift)
+            avg_probs[1] = max(1e-4, avg_probs[1] - shift)
 
         avg_probs = np.clip(avg_probs, 1e-5, None)
         avg_probs = avg_probs / float(avg_probs.sum())
 
         foul_prob_total = float(avg_probs[1] + avg_probs[2])
-        foul_threshold = float(np.clip(1.0 - foul_sensitivity, 0.20, 0.80))
-        if foul_prob_total >= foul_threshold and max(avg_probs[1], avg_probs[2]) >= 0.24:
+        foul_threshold = float(np.clip(1.0 - foul_sensitivity, 0.18, 0.82))
+        if foul_prob_total >= foul_threshold and max(avg_probs[1], avg_probs[2]) >= 0.22:
             pred_id = 1 if avg_probs[1] >= avg_probs[2] else 2
         else:
             pred_id = int(np.argmax(avg_probs))
@@ -270,17 +316,25 @@ class AIRefereeEngine:
                 predicted_class_id=pred_id,
                 probabilities=probs_dict,
                 whistle_frame_idx=whistle_frame,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                show_ball_spotlight=show_ball_spotlight,
+                show_player_boxes=show_player_boxes,
+                show_hud=show_hud,
+                playback_speed=playback_speed,
             )
             annotated_str = str(dest_mp4)
 
         elapsed = round(time.perf_counter() - t0, 3)
-        ckpt_name = self.checkpoint_file.name if self.checkpoint_file is not None else "kinetics400_baseline"
+        ckpt_name = self.checkpoint_file.name if self.checkpoint_file is not None else f"{self.backbone_arch}_baseline"
 
         return RefereeRuling(
             video_path=str(vpath),
             annotated_video_path=annotated_str,
             profile_used=self.profile.name,
             device_used=self.profile.device_label,
+            backbone_arch=self.backbone_arch,
+            detector_used=self.profile.yolo_model_name,
             checkpoint_loaded=bool(self.model_meta.get("checkpoint_loaded", False)),
             checkpoint_name=ckpt_name,
             offense_team=f"{track_res.offense_team_color} Jersey",
@@ -306,23 +360,26 @@ class AIRefereeEngine:
         predicted_class_id: int,
         probabilities: Dict[str, float],
         whistle_frame_idx: int,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        show_ball_spotlight: bool = True,
+        show_player_boxes: bool = True,
+        show_hud: bool = True,
+        playback_speed: float = 1.0,
     ) -> Path:
-        """
-        Render browser-playable H.264 annotated MP4 featuring:
-          1. High-visibility Basketball Focus Reticle + 18-frame trajectory comet tail
-          2. Individual OFFENSE (Gold) and DEFENSE (Cyan) player tags around the ball
-          3. Tight On-Ball Foul Watch Zone (Green -> Red/Amber at whistle)
-          4. Broadcast AI Referee HUD displaying Team Roles & 3-Class Probabilities
-        """
         dest_video.parent.mkdir(parents=True, exist_ok=True)
         cap = cv2.VideoCapture(str(source_video))
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open source video for rendering: {source_video}")
 
         fps = track_result.fps
+        out_fps = max(8.0, fps * float(np.clip(playback_speed, 0.25, 2.0)))
         even_w = track_result.width if track_result.width % 2 == 0 else track_result.width - 1
         even_h = track_result.height if track_result.height % 2 == 0 else track_result.height - 1
-        writer, is_native_h264 = _open_browser_compatible_writer(dest_video, fps, even_w, even_h)
+        writer, is_native_h264 = _open_browser_compatible_writer(dest_video, out_fps, even_w, even_h)
+
+        start_f = max(0, int(round(start_sec * fps))) if start_sec > 0.0 else 0
+        end_f = int(round(end_sec * fps)) if (end_sec > start_sec and end_sec > 0.0) else track_result.total_frames
 
         scale = max(0.55, min(1.35, even_w / 1280.0))
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -335,6 +392,11 @@ class AIRefereeEngine:
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
+            if f_idx < start_f:
+                f_idx += 1
+                continue
+            if f_idx >= end_f:
+                break
             if frame.shape[1] != even_w or frame.shape[0] != even_h:
                 frame = frame[:even_h, :even_w]
 
@@ -342,178 +404,185 @@ class AIRefereeEngine:
             is_foul_active = (predicted_class_id != 0) and (f_idx >= max(0, whistle_frame_idx - 2))
             active_cls = predicted_class_id if is_foul_active else 0
             box_color = CLASS_BGR_COLORS[active_cls]
+            bx_i, by_i = int(round(ft.ball_xy[0])), int(round(ft.ball_xy[1]))
 
-            # 1. Draw Offense (Ball-Handler) & Defense (On-Ball Contesting) player boxes
-            if ft.offense_box is not None:
-                ox1, oy1, ox2, oy2 = ft.offense_box
-                cv2.rectangle(frame, (ox1, oy1), (ox2, oy2), OFFENSE_PLAYER_BGR, max(1, int(round(2 * scale))))
-                cv2.putText(
-                    frame,
-                    f"OFFENSE ({track_result.offense_team_color})",
-                    (ox1, max(18, oy1 - 6)),
-                    font,
-                    0.44 * scale,
-                    OFFENSE_PLAYER_BGR,
-                    max(1, int(round(1.5 * scale))),
-                    cv2.LINE_AA,
-                )
+            # 1. Subtle Ball-Focus Spotlight (dims far off-ball clutter slightly while highlighting the ball!)
+            if show_ball_spotlight:
+                spot_r = int(round(1.18 * track_result.median_player_height))
+                dark = (frame * 0.78).astype(np.uint8)
+                mask = np.zeros((even_h, even_w), dtype=np.uint8)
+                cv2.circle(mask, (bx_i, by_i), spot_r, 255, -1)
+                frame = np.where(mask[:, :, None] > 0, frame, dark)
 
-            if ft.defense_box is not None:
-                dx1, dy1, dx2, dy2 = ft.defense_box
-                cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), DEFENSE_PLAYER_BGR, max(1, int(round(2 * scale))))
-                cv2.putText(
-                    frame,
-                    f"DEFENSE ({track_result.defense_team_color})",
-                    (dx1, min(even_h - 8, dy2 + int(16 * scale))),
-                    font,
-                    0.44 * scale,
-                    DEFENSE_PLAYER_BGR,
-                    max(1, int(round(1.5 * scale))),
-                    cv2.LINE_AA,
-                )
+                t_start = max(start_f, f_idx - trail_len)
+                for k in range(t_start + 1, min(f_idx + 1, n_tracked)):
+                    p_prev = tracks[k - 1].ball_xy
+                    p_curr = tracks[k].ball_xy
+                    if np.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]) < 0.14 * even_w:
+                        alpha_k = (k - t_start) / float(max(1, trail_len))
+                        thickness = max(1, int(round(4 * alpha_k * scale)))
+                        cv2.line(
+                            frame,
+                            (int(round(p_prev[0])), int(round(p_prev[1]))),
+                            (int(round(p_curr[0])), int(round(p_curr[1]))),
+                            (25, 175, 255),
+                            thickness,
+                            cv2.LINE_AA,
+                        )
 
-            # 2. Draw smooth basketball comet trajectory tail
-            t_start = max(0, f_idx - trail_len)
-            for k in range(t_start + 1, min(f_idx + 1, n_tracked)):
-                p_prev = tracks[k - 1].ball_xy
-                p_curr = tracks[k].ball_xy
-                if np.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]) < 0.16 * even_w:
-                    alpha_k = (k - t_start) / float(max(1, trail_len))
-                    thickness = max(1, int(round(4 * alpha_k * scale)))
-                    cv2.line(
+                b_rad = max(10, int(round(ft.ball_radius * 1.35)))
+                cv2.circle(frame, (bx_i, by_i), b_rad, (0, 225, 255), max(2, int(round(2.5 * scale))), cv2.LINE_AA)
+                cv2.circle(frame, (bx_i, by_i), 3, (255, 255, 255), -1, cv2.LINE_AA)
+
+            # 2. Persistent Offense & Defense Player Boxes + Smooth Ball-Centered Watch Box
+            if show_player_boxes:
+                if ft.offense_box is not None:
+                    ox1, oy1, ox2, oy2 = ft.offense_box
+                    cv2.rectangle(frame, (ox1, oy1), (ox2, oy2), OFFENSE_PLAYER_BGR, max(1, int(round(2 * scale))))
+                    cv2.putText(
                         frame,
-                        (int(round(p_prev[0])), int(round(p_prev[1]))),
-                        (int(round(p_curr[0])), int(round(p_curr[1]))),
-                        (25, 165, 255),
-                        thickness,
+                        f"OFFENSE ({track_result.offense_team_color})",
+                        (ox1, max(18, oy1 - 6)),
+                        font,
+                        0.44 * scale,
+                        OFFENSE_PLAYER_BGR,
+                        max(1, int(round(1.5 * scale))),
                         cv2.LINE_AA,
                     )
 
-            # 3. Draw high-visibility BALL FOCUS Reticle + crosshairs
-            bx_i, by_i = int(round(ft.ball_xy[0])), int(round(ft.ball_xy[1]))
-            b_rad = max(9, int(round(ft.ball_radius * 1.30)))
-            cv2.circle(frame, (bx_i, by_i), b_rad, (0, 220, 255), max(2, int(round(2.5 * scale))), cv2.LINE_AA)
-            cv2.circle(frame, (bx_i, by_i), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                if ft.defense_box is not None:
+                    dx1, dy1, dx2, dy2 = ft.defense_box
+                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), DEFENSE_PLAYER_BGR, max(1, int(round(2 * scale))))
+                    cv2.putText(
+                        frame,
+                        f"DEFENSE ({track_result.defense_team_color})",
+                        (dx1, min(even_h - 8, dy2 + int(16 * scale))),
+                        font,
+                        0.44 * scale,
+                        DEFENSE_PLAYER_BGR,
+                        max(1, int(round(1.5 * scale))),
+                        cv2.LINE_AA,
+                    )
 
-            # 4. Draw Tight On-Ball Watch Zone
-            ix1, iy1, ix2, iy2 = ft.interaction_box
-            box_thick = max(2, int(round((4 if is_foul_active else 2) * scale)))
-            cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick)
+                ix1, iy1, ix2, iy2 = ft.interaction_box
+                box_thick = max(2, int(round((4 if is_foul_active else 2) * scale)))
+                cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick)
 
-            badge_txt = CLASS_SHORT_BADGES[active_cls]
-            (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.52 * scale, max(1, int(round(2 * scale))))
-            by_top = max(th + 10, iy1)
-            cv2.rectangle(frame, (ix1, by_top - th - 10), (ix1 + tw + 14, by_top), box_color, -1)
-            cv2.putText(
-                frame,
-                badge_txt,
-                (ix1 + 7, by_top - 6),
-                font,
-                0.52 * scale,
-                (255, 255, 255),
-                max(1, int(round(2 * scale))),
-                cv2.LINE_AA,
-            )
-
-            # 5. Draw Top-Left Broadcast AI Referee HUD Panel
-            hud_x, hud_y = int(16 * scale), int(16 * scale)
-            hud_w = int(455 * scale)
-            hud_h = int(225 * scale)
-            overlay = frame.copy()
-            cv2.rectangle(overlay, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (16, 18, 24), -1)
-            cv2.addWeighted(overlay, 0.80, frame, 0.20, 0, frame)
-            cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), box_color, 2)
-
-            prof_tag = f"AI REFEREE [{self.profile.name.upper()}] | BALL-FOCUSED ON-BALL"
-            cv2.putText(
-                frame,
-                prof_tag,
-                (hud_x + int(12 * scale), hud_y + int(22 * scale)),
-                font,
-                0.45 * scale,
-                (190, 205, 225),
-                1,
-                cv2.LINE_AA,
-            )
-
-            teams_line = f"OFFENSE: {track_result.offense_team_color}  |  DEFENSE: {track_result.defense_team_color}"
-            cv2.putText(
-                frame,
-                teams_line[:52],
-                (hud_x + int(12 * scale), hud_y + int(43 * scale)),
-                font,
-                0.45 * scale,
-                (130, 220, 255),
-                1,
-                cv2.LINE_AA,
-            )
-
-            ruling_headline = (
-                CLASS_DISPLAY_NAMES[predicted_class_id]
-                if (predicted_class_id == 0 or is_foul_active)
-                else f"WATCHING BALL CONTEST (Peak @ {whistle_frame_idx / fps:.2f}s)"
-            )
-            cv2.putText(
-                frame,
-                ruling_headline[:46],
-                (hud_x + int(12 * scale), hud_y + int(68 * scale)),
-                font,
-                0.51 * scale,
-                CLASS_BGR_COLORS[predicted_class_id if is_foul_active else 0],
-                max(1, int(round(2 * scale))),
-                cv2.LINE_AA,
-            )
-
-            bar_labels = [
-                ("No Foul", probabilities.get("no_foul", 0.0), CLASS_BGR_COLORS[0]),
-                ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1]),
-                ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2]),
-            ]
-            for row_i, (lbl, p_val, b_col) in enumerate(bar_labels):
-                ry = hud_y + int((96 + row_i * 28) * scale)
+                badge_txt = CLASS_SHORT_BADGES[active_cls]
+                (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.50 * scale, max(1, int(round(2 * scale))))
+                by_top = max(th + 10, iy1)
+                cv2.rectangle(frame, (ix1, by_top - th - 10), (ix1 + tw + 14, by_top), box_color, -1)
                 cv2.putText(
                     frame,
-                    f"{lbl:<8} {p_val * 100:5.1f}%",
-                    (hud_x + int(12 * scale), ry),
+                    badge_txt,
+                    (ix1 + 7, by_top - 6),
                     font,
-                    0.46 * scale,
-                    (235, 235, 240),
+                    0.50 * scale,
+                    (255, 255, 255),
+                    max(1, int(round(2 * scale))),
+                    cv2.LINE_AA,
+                )
+
+            # 3. Broadcast AI Referee HUD
+            if show_hud:
+                hud_x, hud_y = int(16 * scale), int(16 * scale)
+                hud_w = int(465 * scale)
+                hud_h = int(225 * scale)
+                overlay = frame.copy()
+                cv2.rectangle(overlay, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (16, 18, 24), -1)
+                cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
+                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), box_color, 2)
+
+                prof_tag = f"AI REFEREE [{self.backbone_arch.upper()} | {self.profile.name.upper()}]"
+                cv2.putText(
+                    frame,
+                    prof_tag,
+                    (hud_x + int(12 * scale), hud_y + int(22 * scale)),
+                    font,
+                    0.45 * scale,
+                    (190, 205, 225),
                     1,
                     cv2.LINE_AA,
                 )
-                bx_start = hud_x + int(162 * scale)
-                bx_max_w = int(265 * scale)
-                cv2.rectangle(
+
+                teams_line = f"OFFENSE: {track_result.offense_team_color}  |  DEFENSE: {track_result.defense_team_color}"
+                cv2.putText(
                     frame,
-                    (bx_start, ry - int(11 * scale)),
-                    (bx_start + bx_max_w, ry + int(3 * scale)),
-                    (55, 60, 72),
-                    -1,
+                    teams_line[:52],
+                    (hud_x + int(12 * scale), hud_y + int(43 * scale)),
+                    font,
+                    0.45 * scale,
+                    (130, 220, 255),
+                    1,
+                    cv2.LINE_AA,
                 )
-                fill_w = int(round(bx_max_w * float(np.clip(p_val, 0.0, 1.0))))
-                if fill_w > 0:
+
+                ruling_headline = (
+                    CLASS_DISPLAY_NAMES[predicted_class_id]
+                    if (predicted_class_id == 0 or is_foul_active)
+                    else f"BALL FOCUS LOCKED (Peak @ {whistle_frame_idx / fps:.2f}s)"
+                )
+                cv2.putText(
+                    frame,
+                    ruling_headline[:46],
+                    (hud_x + int(12 * scale), hud_y + int(68 * scale)),
+                    font,
+                    0.51 * scale,
+                    CLASS_BGR_COLORS[predicted_class_id if is_foul_active else 0],
+                    max(1, int(round(2 * scale))),
+                    cv2.LINE_AA,
+                )
+
+                bar_labels = [
+                    ("No Foul", probabilities.get("no_foul", 0.0), CLASS_BGR_COLORS[0]),
+                    ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1]),
+                    ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2]),
+                ]
+                for row_i, (lbl, p_val, b_col) in enumerate(bar_labels):
+                    ry = hud_y + int((96 + row_i * 28) * scale)
+                    cv2.putText(
+                        frame,
+                        f"{lbl:<8} {p_val * 100:5.1f}%",
+                        (hud_x + int(12 * scale), ry),
+                        font,
+                        0.46 * scale,
+                        (235, 235, 240),
+                        1,
+                        cv2.LINE_AA,
+                    )
+                    bx_start = hud_x + int(162 * scale)
+                    bx_max_w = int(270 * scale)
                     cv2.rectangle(
                         frame,
                         (bx_start, ry - int(11 * scale)),
-                        (bx_start + fill_w, ry + int(3 * scale)),
-                        b_col,
+                        (bx_start + bx_max_w, ry + int(3 * scale)),
+                        (55, 60, 72),
                         -1,
                     )
+                    fill_w = int(round(bx_max_w * float(np.clip(p_val, 0.0, 1.0))))
+                    if fill_w > 0:
+                        cv2.rectangle(
+                            frame,
+                            (bx_start, ry - int(11 * scale)),
+                            (bx_start + fill_w, ry + int(3 * scale)),
+                            b_col,
+                            -1,
+                        )
 
-            telem_txt = (
-                f"Ball Lock: {ft.ball_source.upper()} | Contact: {ft.contact_score:.2f} | "
-                f"t={ft.timestamp_sec:.2f}s"
-            )
-            cv2.putText(
-                frame,
-                telem_txt,
-                (hud_x + int(12 * scale), hud_y + int(206 * scale)),
-                font,
-                0.43 * scale,
-                (175, 190, 205),
-                1,
-                cv2.LINE_AA,
-            )
+                telem_txt = (
+                    f"Ball: {ft.ball_source.upper()} | Contact: {ft.contact_score:.2f} | "
+                    f"t={ft.timestamp_sec:.2f}s"
+                )
+                cv2.putText(
+                    frame,
+                    telem_txt,
+                    (hud_x + int(12 * scale), hud_y + int(206 * scale)),
+                    font,
+                    0.43 * scale,
+                    (175, 190, 205),
+                    1,
+                    cv2.LINE_AA,
+                )
 
             writer.write(frame)
             f_idx += 1
@@ -522,7 +591,7 @@ class AIRefereeEngine:
         writer.release()
         if not is_native_h264:
             _remux_h264_for_browsers(dest_video)
-        logger.info("Rendered annotated AI Referee video -> %s (native_h264=%s)", dest_video, is_native_h264)
+        logger.info("Rendered annotated AI Referee video -> %s", dest_video)
         return dest_video
 
 
