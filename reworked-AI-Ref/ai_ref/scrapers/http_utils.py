@@ -22,6 +22,8 @@ except ImportError:
     HAS_REQUESTS = False
 
 logger = logging.getLogger("ai_ref.scrapers.http")
+logging.getLogger("urllib3").setLevel(logging.ERROR)
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
 OFFICIAL_NBA_HEADERS: Dict[str, str] = {
     "User-Agent": (
@@ -32,18 +34,6 @@ OFFICIAL_NBA_HEADERS: Dict[str, str] = {
     "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://official.nba.com/",
-    "Connection": "keep-alive",
-}
-
-STATS_NBA_HEADERS: Dict[str, str] = {
-    "Host": "stats.nba.com",
-    "User-Agent": OFFICIAL_NBA_HEADERS["User-Agent"],
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "x-nba-stats-origin": "stats",
-    "x-nba-stats-token": "true",
-    "Origin": "https://www.nba.com",
-    "Referer": "https://www.nba.com/",
     "Connection": "keep-alive",
 }
 

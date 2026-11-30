@@ -212,7 +212,7 @@ def scrape_replay_onball_metadata(
     Scrape NBA Official Replay Archive from scratch, keep strictly ON-BALL foul challenges,
     and map them into the 3-class AI Referee schema.
     """
-    session = build_http_session(pool_maxsize=max(8, workers * 2))
+    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(10, workers * 2))
     rss_cache = _harvest_rss_foul_rulings(session, max_pages=rss_pages, workers=min(4, workers))
 
     raw_feed: List[Dict[str, Any]] = []
@@ -241,7 +241,7 @@ def scrape_replay_onball_metadata(
 
         if not ruling_text or not mp4_url:
             try:
-                resp = session.get(permalink, headers=OFFICIAL_NBA_HEADERS, timeout=12)
+                resp = session.get(permalink, headers=OFFICIAL_NBA_HEADERS, timeout=8)
                 if resp.status_code < 400:
                     p_ruling, p_mp4 = _parse_permalink_page(resp.text, quality=quality)
                     ruling_text = ruling_text or p_ruling
@@ -294,7 +294,14 @@ def scrape_replay_onball_metadata(
     seen_ids: Set[str] = set()
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = [pool.submit(_resolve_candidate, item) for item in candidates]
-        for fut in as_completed(futures):
+        try:
+            from tqdm.auto import tqdm
+
+            iterator = tqdm(as_completed(futures), total=len(futures), desc="Inspecting Replay Archive", unit="play")
+        except ImportError:
+            iterator = as_completed(futures)
+
+        for fut in iterator:
             row = fut.result()
             if row and row["play_id"] not in seen_ids:
                 seen_ids.add(row["play_id"])

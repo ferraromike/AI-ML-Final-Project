@@ -109,10 +109,13 @@ def build_unified_onball_dataset(
     ensure_data_directories()
 
     logger.info("Scraping NBA Last Two Minute (L2M) reports for on-ball plays...")
+    l2m_cap = max(80, max_download_clips) if max_download_clips > 0 else 0
     l2m_rows = scrape_l2m_onball_metadata(
         max_games=l2m_max_games,
         include_archive=l2m_include_archive,
         resolve_videos=True,
+        max_resolved_clips=l2m_cap,
+        workers=workers,
     )
 
     logger.info("Scraping NBA Official Replay Archive for on-ball foul challenges...")
