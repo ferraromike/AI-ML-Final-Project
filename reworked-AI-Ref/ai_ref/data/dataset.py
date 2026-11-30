@@ -152,12 +152,15 @@ class OnBallActionTubeDataset(Dataset):
         backbone_arch: str = "swin3d_s",
         augment: bool = False,
         cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
+        cache_in_ram: bool = False,
     ) -> None:
         self.pt_files: List[Path] = list(pt_files)
         self.target_size = target_size
         self.backbone_arch = backbone_arch
         self.augment = augment
         self.cached_embeddings = cached_embeddings
+        self.cache_in_ram = cache_in_ram
+        self._ram_cache: Dict[int, Dict[str, Any]] = {}
 
         idx_map = _read_tube_index(self.pt_files)
         self.labels: List[int] = [idx_map[p][0] for p in self.pt_files]
@@ -171,7 +174,15 @@ class OnBallActionTubeDataset(Dataset):
         play_id = self.play_ids[idx]
         label = self.labels[idx]
 
-        payload = torch.load(pt_path, map_location="cpu", weights_only=False)
+        if self.cache_in_ram and idx in self._ram_cache:
+            payload = self._ram_cache[idx]
+        else:
+            payload = torch.load(pt_path, map_location="cpu", weights_only=False)
+            if self.cache_in_ram:
+                self._ram_cache[idx] = {
+                    "rgb_tube": payload["rgb_tube"],
+                    "role_kinematics": payload.get("role_kinematics"),
+                }
         role_tensor = harmonize_role_kinematics(payload.get("role_kinematics"))
         if self.augment:
             role_tensor = role_tensor + 0.02 * torch.randn_like(role_tensor)
@@ -267,6 +278,7 @@ def build_dataloaders(
     backbone_arch: str = "swin3d_s",
     num_workers: int = 0,
     cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
+    cache_in_ram: bool = False,
 ) -> Tuple[DataLoader, DataLoader, torch.Tensor]:
     train_ds = OnBallActionTubeDataset(
         train_files,
@@ -274,6 +286,7 @@ def build_dataloaders(
         backbone_arch=backbone_arch,
         augment=(cached_embeddings is None),
         cached_embeddings=cached_embeddings,
+        cache_in_ram=cache_in_ram,
     )
     val_ds = OnBallActionTubeDataset(
         val_files,
@@ -281,6 +294,7 @@ def build_dataloaders(
         backbone_arch=backbone_arch,
         augment=False,
         cached_embeddings=cached_embeddings,
+        cache_in_ram=cache_in_ram,
     )
 
     class_weights = compute_class_weights(train_ds.labels)
@@ -289,12 +303,14 @@ def build_dataloaders(
     sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
 
     pin = torch.cuda.is_available()
+    use_persist = num_workers > 0
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         sampler=sampler,
         num_workers=num_workers,
         pin_memory=pin,
+        persistent_workers=use_persist,
     )
     val_loader = DataLoader(
         val_ds,
@@ -302,5 +318,6 @@ def build_dataloaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin,
+        persistent_workers=use_persist,
     )
     return train_loader, val_loader, class_weights

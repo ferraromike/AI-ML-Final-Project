@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from ai_ref.constants import NUM_CLASSES, ROLE_KINEMATIC_DIM, TUBES_DIR, WEIGHTS_DIR  # noqa: E402
 from ai_ref.data.dataset import stratified_train_val_split  # noqa: E402
 from ai_ref.data.drive_cache import restore_tubes_from_drive_tar, save_tubes_to_drive_tar  # noqa: E402
-from ai_ref.data.preprocess import generate_synthetic_demo_tubes  # noqa: E402
+from ai_ref.data.preprocess import generate_synthetic_demo_tubes, preprocess_onball_videos  # noqa: E402
 from ai_ref.inference.referee import AIRefereeEngine  # noqa: E402
 from ai_ref.models.r2plus1d_referee import (  # noqa: E402
     BallCentricR2Plus1DReferee,
@@ -208,6 +208,53 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
             )
             self.assertIn(ruling.predicted_class_id, (0, 1, 2))
             self.assertTrue(out_mp4.exists())
+
+    def test_super_batched_multi_clip_preprocessing(self) -> None:
+        import csv
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_dir = tmp_dir / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            tubes_dir = tmp_dir / "tubes"
+            meta_csv = tmp_dir / "meta.csv"
+
+            rows = []
+            for i in range(4):
+                mp4_p = _write_synthetic_basketball_mp4(raw_dir / f"rep_play_{i:03d}.mp4", num_frames=30)
+                rows.append(
+                    {
+                        "play_id": f"rep_play_{i:03d}",
+                        "source": "replay_archive",
+                        "class_id": i % 3,
+                        "class_name": ["no_foul", "defensive_foul", "offensive_foul"][i % 3],
+                        "video_path": str(mp4_p),
+                    }
+                )
+            with open(meta_csv, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            base_prof = get_hardware_profile("colab-t4", device_override="cpu", detector_mode="yolo11n")
+            # Force chunk=2 & scan_fps=12.8 to exercise double-buffered prefetch + direct RAM cropping + Pose super-batch!
+            sb_prof = replace(base_prof, preprocess_chunk_clips=2, yolo_batch_size=32, pose_batch_size=32, scan_fps=12.8)
+            summary = preprocess_onball_videos(
+                profile=sb_prof,
+                metadata_csv=meta_csv,
+                output_dir=tubes_dir,
+                angles_per_replay=2,
+                min_contact_score=0.05,
+                allow_hf_download=False,
+            )
+            self.assertEqual(summary["processed_clips"], 4)
+            self.assertGreaterEqual(summary["processed_tubes"], 4)
+            pt_list = list(tubes_dir.glob("*.pt"))
+            self.assertGreaterEqual(len(pt_list), 4)
+            sample_payload = torch.load(pt_list[0], map_location="cpu", weights_only=False)
+            self.assertEqual(tuple(sample_payload["rgb_tube"].shape), (3, 16, 224, 224))
+            self.assertEqual(tuple(sample_payload["role_kinematics"].shape), (16, ROLE_KINEMATIC_DIM))
 
     def test_live_studio_web_app_controls_and_model_tuning(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

@@ -1,4 +1,4 @@
-"""Hardware profile auto-detection and GPU-tier scaling (`colab-t4` / L4 / A100 vs `local-lite`)."""
+"""Hardware profile auto-detection and High-RAM / GPU-VRAM Super-Batch scaling."""
 
 from __future__ import annotations
 
@@ -27,23 +27,46 @@ logger = logging.getLogger("ai_ref.profiles")
 ProfileName = Literal["auto", "colab-t4", "local-lite"]
 
 
+def detect_system_ram_gb() -> float:
+    """Detect total host system RAM in GiB (works on Linux/Colab, macOS, and Windows)."""
+    try:
+        import psutil
+
+        return round(psutil.virtual_memory().total / (1024**3), 1)
+    except Exception:
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return round((pages * page_size) / (1024**3), 1)
+    except Exception:
+        pass
+    return 12.0
+
+
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Execution configuration adapted to Colab GPUs (T4/L4/A100) or Local-Lite devices."""
+    """Execution configuration adapted to High-RAM Colab GPUs (T4/L4/A100) or Local-Lite devices."""
 
     name: str
     device: str
     device_label: str
+    sys_ram_gb: float
+    high_ram: bool
     is_colab: bool
     amp_fp16: bool
     amp_dtype_name: str  # 'bfloat16' | 'float16' | 'float32'
 
-    # Basketball Detector + Pose Tracker parameters
+    # Basketball Detector + Pose Super-Batching parameters
     detector_mode: str  # 'basketball_yolo11s' | 'yolo11n'
     yolo_model_name: str
     pose_model_name: str
     yolo_imgsz: int
-    yolo_batch_size: int
+    yolo_batch_size: int         # Per-pass GPU YOLO super-batch (e.g. 128 on T4, 256 on L4/A100)
+    pose_batch_size: int         # Per-pass GPU Pose super-batch (e.g. 256 crops at once)
+    preprocess_chunk_clips: int  # Clips decoded & batched together per super-step
+    decode_workers: int          # Parallel CPU OpenCV video decoder threads
     scan_fps: float
     max_live_play_sec: float
 
@@ -68,11 +91,6 @@ class HardwareProfile:
         return asdict(self)
 
     def resolve_yolo_weights(self, allow_download: bool = True) -> str:
-        """
-        Resolve the primary detector `.pt` path. When `detector_mode == 'basketball_yolo11s'`,
-        automatically downloads the 19.2 MB basketball-fine-tuned `YOLO11s` checkpoint into
-        `weights/basketball_yolo11s.pt` on first run, falling back cleanly to `yolo11n.pt` if offline.
-        """
         WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
 
         if self.detector_mode == "basketball_yolo11s":
@@ -92,7 +110,6 @@ class HardwareProfile:
                 finally:
                     part_path.unlink(missing_ok=True)
 
-        # Fallback / explicit `yolo11n.pt` discovery
         fallback_name = "yolo11n.pt" if self.detector_mode == "basketball_yolo11s" else self.yolo_model_name
         for candidate_dir in (WEIGHTS_DIR, PROJECT_ROOT, PROJECT_ROOT.parent):
             cand = candidate_dir / fallback_name
@@ -102,7 +119,6 @@ class HardwareProfile:
         return str(WEIGHTS_DIR / fallback_name)
 
     def resolve_pose_weights(self) -> str:
-        """Resolve `yolo11s-pose.pt` / `yolo11n-pose.pt` for 2-player contact kinematics."""
         WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
         for name in (self.pose_model_name, "yolo11n-pose.pt"):
             for candidate_dir in (WEIGHTS_DIR, PROJECT_ROOT, PROJECT_ROOT.parent):
@@ -113,16 +129,12 @@ class HardwareProfile:
 
 
 def is_running_in_colab() -> bool:
-    """Detect whether Python is executing inside a Google Colab runtime."""
     if "google.colab" in sys.modules:
         return True
     return bool(os.environ.get("COLAB_GPU") or os.environ.get("COLAB_RELEASE_TAG"))
 
 
 def detect_compute_device(device_override: Optional[str] = None) -> tuple[str, str, float, int]:
-    """
-    Detect best PyTorch device and return `(device_str, human_label, vram_gb, cuda_major_cc)`.
-    """
     if device_override and device_override != "auto":
         dev = device_override.strip().lower()
         if dev.startswith("cuda") and torch.cuda.is_available():
@@ -151,14 +163,17 @@ def get_hardware_profile(
     backbone_arch: str = "swin3d_s",
 ) -> HardwareProfile:
     """
-    Build either the high-throughput `colab-t4` profile (auto-boosting batch size & BF16 if Colab
-    allocates an L4/A100!) or the universal `local-lite` profile (`112x112` on any local device).
+    Build `colab-t4` (automatically maximizing GPU VRAM super-batches & parallel CPU prefetch
+    on High-RAM T4 / L4 / A100 runtimes) or universal `local-lite`.
     """
     norm_profile = (profile or "auto").strip().lower()
     if norm_profile not in ("auto", "colab-t4", "local-lite"):
         raise ValueError(f"Unknown profile '{profile}'. Choose 'auto', 'colab-t4', or 'local-lite'.")
 
     device_str, device_label, vram_gb, cc_major = detect_compute_device(device_override)
+    sys_ram_gb = detect_system_ram_gb()
+    is_high_ram = sys_ram_gb >= 20.0
+    cpu_cores = max(2, os.cpu_count() or 4)
     in_colab = is_running_in_colab()
 
     if norm_profile == "auto":
@@ -172,13 +187,40 @@ def get_hardware_profile(
 
     if resolved_name == "colab-t4":
         amp_enabled = device_str.startswith("cuda")
-        # Ampere/Ada GPUs (L4 24GB, A100 40/80GB: cc >= 8) support native BF16 & double batch sizes!
-        high_vram_gpu = amp_enabled and vram_gb >= 20.0
+        high_vram_gpu = amp_enabled and vram_gb >= 20.0  # L4 (22.5GB) / A100 (40/80GB)
         amp_dtype_str = "bfloat16" if (amp_enabled and cc_major >= 8) else ("float16" if amp_enabled else "float32")
+
+        # Aggressive GPU VRAM Super-Batching for Stage 2 Cell 5!
+        # T4 (15GB VRAM): 128-frame FP16 YOLO super-batch (~7.5-9.0 GB VRAM) + 256-crop Pose super-batch
+        # L4/A100 (24-40GB): 224-frame YOLO super-batch + 384-crop Pose super-batch
+        if high_vram_gpu:
+            yolo_sb = 224
+            pose_sb = 384
+            chunk_clips = 32 if is_high_ram else 14
+            train_bs = 16
+            accum = 1
+        elif amp_enabled:
+            yolo_sb = 128 if is_high_ram else 96
+            pose_sb = 256 if is_high_ram else 192
+            chunk_clips = 24 if is_high_ram else 10
+            train_bs = 12 if is_high_ram else 8
+            accum = 2
+        else:
+            yolo_sb = 8
+            pose_sb = 32
+            chunk_clips = 4
+            train_bs = 2
+            accum = 2
+
+        dec_workers = min(8, cpu_cores) if is_high_ram else min(4, cpu_cores)
+        dl_workers = min(4, cpu_cores) if (amp_enabled and sys.platform.startswith("linux")) else 0
+
         return HardwareProfile(
             name="colab-t4",
             device=device_str,
             device_label=device_label,
+            sys_ram_gb=sys_ram_gb,
+            high_ram=is_high_ram,
             is_colab=in_colab,
             amp_fp16=amp_enabled,
             amp_dtype_name=amp_dtype_str,
@@ -186,8 +228,11 @@ def get_hardware_profile(
             yolo_model_name=yolo_fname,
             pose_model_name="yolo11s-pose.pt",
             yolo_imgsz=960,
-            yolo_batch_size=32 if high_vram_gpu else (16 if amp_enabled else 4),
-            scan_fps=12.0,
+            yolo_batch_size=yolo_sb,
+            pose_batch_size=pose_sb,
+            preprocess_chunk_clips=chunk_clips,
+            decode_workers=dec_workers,
+            scan_fps=12.8,  # >= 16 sampled frames per 1.25s window -> zero-reopen direct RAM cropping!
             max_live_play_sec=26.0,
             backbone_arch=backbone_arch,
             tube_frames=DEFAULT_TUBE_FRAMES,
@@ -195,19 +240,21 @@ def get_hardware_profile(
             inference_windows=3,
             quantize_cpu=False,
             backbone_mode="partial_finetune" if amp_enabled else "frozen_cached",
-            batch_size=16 if high_vram_gpu else (8 if amp_enabled else 2),
-            accum_steps=1 if high_vram_gpu else 2,
+            batch_size=train_bs,
+            accum_steps=accum,
             learning_rate=2.5e-4,
             backbone_lr_scale=0.15,
             epochs=18,
-            num_workers=4 if high_vram_gpu else (2 if (amp_enabled and sys.platform.startswith("linux")) else 0),
-            opencv_threads=4,
+            num_workers=dl_workers,
+            opencv_threads=2,  # Per-worker OpenCV threads kept small so 8 decode workers scale linearly!
         )
 
     return HardwareProfile(
         name="local-lite",
         device=device_str,
         device_label=device_label,
+        sys_ram_gb=sys_ram_gb,
+        high_ram=is_high_ram,
         is_colab=in_colab,
         amp_fp16=device_str.startswith("cuda"),
         amp_dtype_name="float16" if device_str.startswith("cuda") else "float32",
@@ -215,7 +262,10 @@ def get_hardware_profile(
         yolo_model_name=yolo_fname,
         pose_model_name="yolo11n-pose.pt",
         yolo_imgsz=640,
-        yolo_batch_size=6,
+        yolo_batch_size=8,
+        pose_batch_size=32,
+        preprocess_chunk_clips=4,
+        decode_workers=min(3, cpu_cores),
         scan_fps=6.0,
         max_live_play_sec=20.0,
         backbone_arch=backbone_arch,
@@ -235,7 +285,6 @@ def get_hardware_profile(
 
 
 def configure_runtime_environment(profile: HardwareProfile, seed: int = 42) -> None:
-    """Apply thread caps, TF32/cuDNN acceleration flags, and random seeds for the active profile."""
     os.environ.setdefault("OMP_NUM_THREADS", str(profile.opencv_threads))
     os.environ.setdefault("MKL_NUM_THREADS", str(profile.opencv_threads))
     try:
@@ -253,15 +302,14 @@ def configure_runtime_environment(profile: HardwareProfile, seed: int = 42) -> N
             torch.backends.cuda.matmul.allow_tf32 = True
 
     logger.info(
-        "Profile '%s' on %s | backbone=%s | detector=%s@%dpx (%.1f Hz) | tube=(3,%d,%d,%d) | AMP=%s",
+        "Profile '%s' on %s (RAM=%.1f GB, high_ram=%s) | YOLO_batch=%d Pose_batch=%d Chunk=%d clips (%d workers) | AMP=%s",
         profile.name,
         profile.device_label,
-        profile.backbone_arch,
-        profile.yolo_model_name,
-        profile.yolo_imgsz,
-        profile.scan_fps,
-        profile.tube_frames,
-        profile.tube_size,
-        profile.tube_size,
+        profile.sys_ram_gb,
+        profile.high_ram,
+        profile.yolo_batch_size,
+        profile.pose_batch_size,
+        profile.preprocess_chunk_clips,
+        profile.decode_workers,
         profile.amp_dtype_name,
     )

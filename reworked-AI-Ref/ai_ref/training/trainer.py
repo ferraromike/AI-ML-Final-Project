@@ -184,6 +184,10 @@ def train_ai_referee(
             cache_path=resolve_path(tubes_dir) / "backbone_embeddings_cache.pt",
         )
 
+    # Auto-cache uint8 tubes in RAM when High-RAM host has >= 3x dataset footprint available
+    est_dataset_gb = (len(pt_files) * 2.5) / 1024.0
+    use_ram_cache = bool(profile.high_ram and est_dataset_gb < 0.35 * profile.sys_ram_gb)
+
     train_loader, val_loader, class_weights = build_dataloaders(
         train_files=train_files,
         val_files=val_files,
@@ -192,6 +196,7 @@ def train_ai_referee(
         backbone_arch=b_arch,
         num_workers=profile.num_workers,
         cached_embeddings=cached_embs,
+        cache_in_ram=use_ram_cache,
     )
 
     device = profile.device
