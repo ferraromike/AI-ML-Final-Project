@@ -103,22 +103,22 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
         f"<div style='padding:16px 20px;border-radius:12px;border-left:6px solid {color};"
         f"background:#161a26;color:#f2f4f8;font-family:system-ui,sans-serif;'>"
         f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#9aa4b8;'>"
-        f"AI Referee Official Call &bull; {ruling_dict['profile_used'].upper()} ({ruling_dict['device_used']})"
+        f"AI Referee Ball-Box Call &bull; {ruling_dict['profile_used'].upper()} ({ruling_dict['device_used']})"
         f"</div>"
         f"<div style='font-size:22px;font-weight:700;color:{color};margin:6px 0;'>"
         f"{ruling_dict['predicted_display_call']} ({ruling_dict['confidence'] * 100:.1f}%)"
         f"</div>"
-        f"<div style='font-size:13px;color:#ffd166;margin-bottom:6px;'>"
-        f"Offense (Ball): <b>{ruling_dict.get('offense_team', 'Offense')}</b> &nbsp;|&nbsp; "
-        f"<span style='color:#64dfdf;'>Defense (Contest): <b>{ruling_dict.get('defense_team', 'Defense')}</b></span>"
+        f"<div style='font-size:13px;color:#64dfdf;margin-bottom:6px;'>"
+        f"Single Ball Watch Box: <b>{ruling_dict.get('ball_box_side', 0)}px</b> &nbsp;|&nbsp; "
+        f"<span style='color:#ffd166;'>Bodies Inside Ball Box @ Peak: <b>{ruling_dict.get('bodies_in_ball_box', 0)}</b></span>"
         f"</div>"
         f"<div style='font-size:13px;color:#cfd6e4;margin-bottom:8px;'>"
         f"No Foul: <b>{p_no:.1f}%</b> &bull; Defensive Foul: <b>{p_def:.1f}%</b> &bull; Offensive Foul: <b>{p_off:.1f}%</b>"
         f"</div>"
         f"<div style='font-size:12px;color:#b8c2d6;'>"
-        f"Peak On-Ball Contact @ <b>{ruling_dict['whistle_timestamp_sec']:.2f}s</b> "
+        f"In-Box Peak / Whistle @ <b>{ruling_dict['whistle_timestamp_sec']:.2f}s</b> "
         f"(Frame {ruling_dict['whistle_frame_idx']}) &bull; "
-        f"Contact: <b>{ruling_dict['peak_contact_score']:.2f}</b> &bull; "
+        f"In-Box Contact: <b>{ruling_dict['peak_contact_score']:.2f}</b> &bull; "
         f"Ball Lock: <b>{ruling_dict['ball_detection_rate'] * 100:.0f}%</b> &bull; "
         f"Latency: <b>{ruling_dict['latency_sec']:.2f}s</b><br/>"
         f"<span style='font-size:11px;color:#8892a6;'>{ckpt_note}</span>"
@@ -140,9 +140,9 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         sensitivity: float,
         cb_bias: float,
         temp_val: float,
-        swap_t: bool,
+        box_scale: float,
+        ball_box_on: bool,
         spot_on: bool,
-        boxes_on: bool,
         hud_on: bool,
         speed_val: float,
     ) -> Tuple[Optional[str], str, Dict[str, float], Dict[str, Any]]:
@@ -164,9 +164,9 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
             temperature_override=t_override,
             start_sec=float(start_s or 0.0),
             end_sec=float(end_s or 0.0),
-            swap_teams=bool(swap_t),
+            ball_box_scale=float(box_scale),
+            show_ball_box=bool(ball_box_on),
             show_ball_spotlight=bool(spot_on),
-            show_player_boxes=bool(boxes_on),
             show_hud=bool(hud_on),
             playback_speed=float(speed_val),
         )
@@ -178,7 +178,7 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         }
         return r_dict["annotated_video_path"], _format_ruling_markdown(r_dict), probs_pretty, r_dict
 
-    def _gradio_add_sample(video_file: Any, cls_choice: str, start_s: float, end_s: float, swap_t: bool) -> str:
+    def _gradio_add_sample(video_file: Any, cls_choice: str, start_s: float, end_s: float, box_scale: float) -> str:
         if isinstance(video_file, dict):
             video_file = video_file.get("name") or video_file.get("video") or video_file.get("path")
         if not video_file:
@@ -191,7 +191,7 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
             profile=prof,
             start_sec=float(start_s or 0.0),
             end_sec=float(end_s or 0.0),
-            swap_teams=bool(swap_t),
+            ball_box_scale=float(box_scale),
         )
         return f"Saved `{res['play_id']}` ({res['class_name']}). Dataset now has {res['stats']['total_tubes']} tubes: {res['stats']['by_class']}"
 
@@ -278,10 +278,16 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
                             step=0.10,
                             label="Temperature Override (0 = Calibrated Default)",
                         )
+                        box_scale_sl = gr.Slider(
+                            0.70,
+                            1.40,
+                            value=1.00,
+                            step=0.05,
+                            label="Ball Box Size Multiplier",
+                        )
                         with gr.Row():
-                            swap_cb = gr.Checkbox(False, label="Swap Offense/Defense")
-                            spot_cb = gr.Checkbox(True, label="Ball Spotlight")
-                            boxes_cb = gr.Checkbox(True, label="Player Boxes")
+                            ball_box_cb = gr.Checkbox(True, label="Show Ball Box")
+                            spot_cb = gr.Checkbox(True, label="Ball Spotlight & Trail")
                             hud_cb = gr.Checkbox(True, label="Referee HUD")
                         run_btn = gr.Button("Review Play with AI Referee", variant="primary")
 
@@ -338,9 +344,9 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
                 sens_sl,
                 bias_sl,
                 temp_sl,
-                swap_cb,
+                box_scale_sl,
+                ball_box_cb,
                 spot_cb,
-                boxes_cb,
                 hud_cb,
                 speed_dd,
             ],
@@ -348,7 +354,7 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         )
         add_btn.click(
             fn=_gradio_add_sample,
-            inputs=[video_in, lbl_dd, start_num, end_num, swap_cb],
+            inputs=[video_in, lbl_dd, start_num, end_num, box_scale_sl],
             outputs=[add_msg],
         )
         tune_btn.click(
@@ -456,12 +462,13 @@ _LOCAL_STUDIO_HTML = """<!DOCTYPE html>
           <label>Temperature Override (0 = Auto): <span id="tVal">0.00</span></label>
           <input type="range" id="tempOvr" min="0.00" max="2.50" step="0.10" value="0.00" oninput="document.getElementById('tVal').innerText=Number(this.value).toFixed(2)" />
 
-          <div class="sec-title">Annotation &amp; Replay Overlays</div>
+          <div class="sec-title">Ball Box &amp; Replay Overlays</div>
+          <label>Ball Box Size Multiplier: <span id="bbVal">1.00</span>x</label>
+          <input type="range" id="ballBoxScale" min="0.70" max="1.40" step="0.05" value="1.00" oninput="document.getElementById('bbVal').innerText=Number(this.value).toFixed(2)" />
           <div class="checks">
+            <label><input type="checkbox" id="ballBoxOn" checked /> Show Single Ball Box</label>
             <label><input type="checkbox" id="spotOn" checked /> Ball Spotlight &amp; Trail</label>
-            <label><input type="checkbox" id="boxesOn" checked /> Offense/Defense Boxes</label>
             <label><input type="checkbox" id="hudOn" checked /> Referee HUD Panel</label>
-            <label><input type="checkbox" id="swapTeams" /> Swap Offense/Defense</label>
           </div>
           <label>Playback Export Speed</label>
           <select id="playSpeed">
@@ -587,9 +594,9 @@ document.getElementById('refForm').addEventListener('submit', async (e) => {
   if (!fInput.files.length) return;
   const btn = document.getElementById('submitBtn');
   const banner = document.getElementById('banner');
-  btn.disabled = true; btn.innerText = 'Tracking Ball, Roles & Evaluating...';
+  btn.disabled = true; btn.innerText = 'Tracking Ball Box & Evaluating...';
   banner.className = 'status-box';
-  banner.innerText = 'Running Basketball-YOLO11s ball lock, YOLOv11-Pose kinematics, and 3D model inference...';
+  banner.innerText = 'Locking single Ball Box onto basketball & evaluating in-box foul contact...';
 
   const fd = new FormData();
   fd.append('video', fInput.files[0]);
@@ -601,9 +608,9 @@ document.getElementById('refForm').addEventListener('submit', async (e) => {
   fd.append('sensitivity', document.getElementById('sensitivity').value);
   fd.append('charge_block_bias', document.getElementById('cbBias').value);
   fd.append('temperature', document.getElementById('tempOvr').value);
-  fd.append('swap_teams', document.getElementById('swapTeams').checked ? '1' : '0');
+  fd.append('ball_box_scale', document.getElementById('ballBoxScale').value);
+  fd.append('ball_box_on', document.getElementById('ballBoxOn').checked ? '1' : '0');
   fd.append('spot_on', document.getElementById('spotOn').checked ? '1' : '0');
-  fd.append('boxes_on', document.getElementById('boxesOn').checked ? '1' : '0');
   fd.append('hud_on', document.getElementById('hudOn').checked ? '1' : '0');
   fd.append('playback_speed', document.getElementById('playSpeed').value);
 
@@ -631,13 +638,13 @@ async function addClipToTuning() {
   const fInput = document.getElementById('videoFile');
   const msg = document.getElementById('teachMsg');
   if (!fInput.files.length) { msg.innerText = 'Choose a video file above first.'; return; }
-  msg.innerText = 'Extracting ball-focused tube & 16-D Role/Pose features...';
+  msg.innerText = 'Extracting single Ball-Box tube & 16-D in-box contact features...';
   const fd = new FormData();
   fd.append('video', fInput.files[0]);
   fd.append('class_id', document.getElementById('trueLabel').value);
   fd.append('start_sec', document.getElementById('startSec').value);
   fd.append('end_sec', document.getElementById('endSec').value);
-  fd.append('swap_teams', document.getElementById('swapTeams').checked ? '1' : '0');
+  fd.append('ball_box_scale', document.getElementById('ballBoxScale').value);
   const r = await fetch('/api/add_sample', { method:'POST', body:fd });
   const d = await r.json();
   msg.innerText = d.error ? ('Error: ' + d.error) : (`Saved ${d.play_id} (${d.class_name})! Total tubes: ${d.stats.total_tubes}`);
@@ -750,9 +757,9 @@ def _launch_tornado_fallback_server(
             sensitivity = float(self.get_body_argument("sensitivity", "0.50") or 0.50)
             cb_bias = float(self.get_body_argument("charge_block_bias", "0.0") or 0.0)
             temp_val = float(self.get_body_argument("temperature", "0.0") or 0.0)
-            swap_teams = self.get_body_argument("swap_teams", "0") == "1"
+            ball_box_scale = float(self.get_body_argument("ball_box_scale", "1.0") or 1.0)
+            ball_box_on = self.get_body_argument("ball_box_on", "1") == "1"
             spot_on = self.get_body_argument("spot_on", "1") == "1"
-            boxes_on = self.get_body_argument("boxes_on", "1") == "1"
             hud_on = self.get_body_argument("hud_on", "1") == "1"
             play_speed = float(self.get_body_argument("playback_speed", "1.0") or 1.0)
 
@@ -773,9 +780,9 @@ def _launch_tornado_fallback_server(
                     temperature_override=(temp_val if temp_val > 0.05 else None),
                     start_sec=start_sec,
                     end_sec=end_sec,
-                    swap_teams=swap_teams,
+                    ball_box_scale=ball_box_scale,
+                    show_ball_box=ball_box_on,
                     show_ball_spotlight=spot_on,
-                    show_player_boxes=boxes_on,
                     show_hud=hud_on,
                     playback_speed=play_speed,
                 )
@@ -814,7 +821,7 @@ def _launch_tornado_fallback_server(
             cls_id = int(self.get_body_argument("class_id", "1"))
             start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
             end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
-            swap_teams = self.get_body_argument("swap_teams", "0") == "1"
+            ball_box_scale = float(self.get_body_argument("ball_box_scale", "1.0") or 1.0)
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(file_info["body"])
@@ -830,7 +837,7 @@ def _launch_tornado_fallback_server(
                         profile=prof_preview,
                         start_sec=start_sec,
                         end_sec=end_sec,
-                        swap_teams=swap_teams,
+                        ball_box_scale=ball_box_scale,
                     ),
                 )
                 self.write(json.dumps(res))

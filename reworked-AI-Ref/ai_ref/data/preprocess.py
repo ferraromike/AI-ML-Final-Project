@@ -168,8 +168,7 @@ def generate_synthetic_demo_tubes(
                 "class_name": class_name,
                 "rgb_tube": tube_tensor,
                 "role_kinematics": role_kin,
-                "offense_team_color": "Blue",
-                "defense_team_color": "White",
+                "ball_box_side": int(tube_size),
                 "peak_frame_idx": tube_frames // 2,
                 "peak_contact_score": 0.78 if class_id > 0 else 0.42,
                 "ball_detection_rate": 1.0,
@@ -195,7 +194,7 @@ def add_labeled_clip_for_tuning(
     profile: HardwareProfile,
     start_sec: float = 0.0,
     end_sec: float = 0.0,
-    swap_teams: bool = False,
+    ball_box_scale: float = 1.0,
     output_dir: Path = TUBES_DIR,
 ) -> Dict[str, Any]:
     ensure_data_directories()
@@ -205,8 +204,8 @@ def add_labeled_clip_for_tuning(
     vpath = resolve_path(video_path)
     cls_id = int(class_id)
     cls_name = ID_TO_CLASS[cls_id]
-    tracker = BallCentricTracker(profile=profile)
-    track_res = tracker.analyze_video(vpath, start_sec=start_sec, end_sec=end_sec, swap_teams=swap_teams)
+    tracker = BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
+    track_res = tracker.analyze_video(vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale)
     rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
         vpath,
         track_res,
@@ -226,8 +225,7 @@ def add_labeled_clip_for_tuning(
         "class_name": cls_name,
         "rgb_tube": rgb_tube,
         "role_kinematics": role_kin,
-        "offense_team_color": track_res.offense_team_color,
-        "defense_team_color": track_res.defense_team_color,
+        "ball_box_side": int(track_res.ball_box_side),
         "peak_frame_idx": int(track_res.peak_frame_idx),
         "peak_timestamp_sec": float(track_res.peak_timestamp_sec),
         "peak_contact_score": float(track_res.peak_contact_score),
@@ -466,8 +464,7 @@ def preprocess_onball_videos(
                                     "player_committing": str(row.get("player_committing") or ""),
                                     "player_disadvantaged": str(row.get("player_disadvantaged") or ""),
                                     "raw_call_type": str(row.get("raw_call_type") or ""),
-                                    "offense_team_color": track_res.offense_team_color,
-                                    "defense_team_color": track_res.defense_team_color,
+                                    "ball_box_side": int(track_res.ball_box_side),
                                     "peak_frame_idx": int(c_frame),
                                     "peak_timestamp_sec": float(c_frame / track_res.fps),
                                     "peak_contact_score": float(track_res.frame_tracks[c_frame].contact_score),
@@ -504,8 +501,7 @@ def preprocess_onball_videos(
                             "raw_call_type": meta_info["raw_call_type"],
                             "rgb_tube": rgb_tensor,
                             "role_kinematics": kin_tensor,
-                            "offense_team_color": meta_info["offense_team_color"],
-                            "defense_team_color": meta_info["defense_team_color"],
+                            "ball_box_side": meta_info["ball_box_side"],
                             "peak_frame_idx": meta_info["peak_frame_idx"],
                             "peak_timestamp_sec": meta_info["peak_timestamp_sec"],
                             "peak_contact_score": meta_info["peak_contact_score"],

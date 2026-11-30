@@ -172,10 +172,13 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
 
             lite_prof = get_hardware_profile("local-lite", device_override="cpu", detector_mode="yolo11n")
             tracker = BallCentricTracker(profile=lite_prof, allow_hf_download=False)
-            track_res = tracker.analyze_video(clip_mp4, start_sec=0.2, end_sec=1.3, swap_teams=True)
+            track_res = tracker.analyze_video(clip_mp4, start_sec=0.2, end_sec=1.3, ball_box_scale=1.10)
             rgb_tube, role_pose = tracker.extract_tube_and_role_pose(clip_mp4, track_res, tube_size=112, run_pose=False)
             self.assertEqual(tuple(rgb_tube.shape), (3, 16, 112, 112))
             self.assertEqual(tuple(role_pose.shape), (16, ROLE_KINEMATIC_DIM))
+            self.assertGreater(track_res.ball_box_side, 60)
+            self.assertFalse(hasattr(track_res.frame_tracks[0], "offense_box"))
+            self.assertEqual(len(track_res.frame_tracks[0].ball_box), 4)
 
             # Verify zero-jump camera slew clamping across frames
             xs = np.array([ft.ball_xy[0] for ft in track_res.frame_tracks])
@@ -204,9 +207,11 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                 charge_block_bias=0.10,
                 start_sec=0.1,
                 end_sec=1.2,
+                ball_box_scale=1.05,
                 playback_speed=0.5,
             )
             self.assertIn(ruling.predicted_class_id, (0, 1, 2))
+            self.assertGreater(ruling.ball_box_side, 60)
             self.assertTrue(out_mp4.exists())
 
     def test_super_batched_multi_clip_preprocessing(self) -> None:
@@ -294,6 +299,8 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                     f'Content-Disposition: form-data; name="sensitivity"\r\n\r\n0.55\r\n'
                     f"--{boundary}\r\n"
                     f'Content-Disposition: form-data; name="charge_block_bias"\r\n\r\n-0.05\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="ball_box_scale"\r\n\r\n1.05\r\n'
                     f"--{boundary}\r\n"
                     f'Content-Disposition: form-data; name="playback_speed"\r\n\r\n0.5\r\n'
                     f"--{boundary}\r\n"

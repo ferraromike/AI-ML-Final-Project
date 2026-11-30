@@ -105,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred.add_argument("--charge-block-bias", type=float, default=0.0, help="Shift between Defensive (-) & Offensive (+).")
     p_pred.add_argument("--start-sec", type=float, default=0.0)
     p_pred.add_argument("--end-sec", type=float, default=0.0)
-    p_pred.add_argument("--swap-teams", action="store_true")
+    p_pred.add_argument("--ball-box-scale", type=float, default=1.0, help="Ball box size multiplier in [0.70, 1.40].")
     p_pred.add_argument("--playback-speed", type=float, default=1.0)
 
     p_ui = sub.add_parser("ui", help="Launch AI Referee Studio Web App (Review + Model Tuner).")
@@ -243,7 +243,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             charge_block_bias=args.charge_block_bias,
             start_sec=args.start_sec,
             end_sec=args.end_sec,
-            swap_teams=args.swap_teams,
+            ball_box_scale=args.ball_box_scale,
             playback_speed=args.playback_speed,
         )
         print(json.dumps(ruling.to_dict(), indent=2))

@@ -2,10 +2,10 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/rework/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
 
-A **Zero-Jump Ball-Focused Spatiotemporal Computer Vision Product** engineered to officiate **strictly on-ball basketball fouls** using:
-1. **Basketball-Fine-Tuned `YOLO11s`** (`boris-gans/basketball-yolo11s-detect`, `19.2 MB` — trained on 12 native basketball broadcast classes including `ball_vis_full`, `ball_vis_partial`, `player-in-possession`, `player-shot-block`, and `referee`) + **Persistent Tracklets & Slew-Clamped Camera Smoothing**.
-2. **Pretrained `Swin3D-S` Video Vision Transformer** (`49.8M` params, `79.5%` Kinetics-400 Top-1) fused with **`YOLOv11-Pose` 2-Player Contact Mechanics** and a **`16-D` Offense/Defense Role Self-Attention Encoder** (`960-D` fusion).
-3. **2-Tab AI Referee Studio Web App (`app.py`)** giving users full live referee controls (Trim, Sensitivity, Charge/Block Balance, Temperature, Slow-Mo, Spotlight/Overlay toggles, Team Swap) **plus interactive browser-based Model Fine-Tuning**.
+A **Single Ball-Box Spatiotemporal Computer Vision Product** engineered to officiate **strictly on-ball basketball fouls** without noisy individual player tracking:
+1. **Pure Basketball Lock (`boris-gans/basketball-yolo11s-detect`, `19.2 MB`)**: Locks **100% onto basketball detections** (`ball_vis_full`, `ball_vis_partial`, `ball_vis_visible`, `ball-in-basket`) with 5-point outlier spike rejection & slew-clamped smoothing, placing **ONE single bounding box around the ball (`ball_box`)** and never tracking random off-ball players.
+2. **Pretrained `Swin3D-S` Video Vision Transformer** (`49.8M` params, `79.5%` Kinetics-400 Top-1) cropped **1:1 from `ball_box`** and fused with **`YOLOv11-Pose` + `16-D` In-Box Contact Mechanics** (`960-D` fusion) to detect whether and when a foul occurs strictly inside the ball box.
+3. **2-Tab AI Referee Studio Web App (`app.py`)** giving users full live referee controls (Trim, Ball Box Size Multiplier, Sensitivity, Charge/Block Balance, Temperature, Slow-Mo, Ball Box / Spotlight / HUD toggles) **plus interactive browser-based Model Fine-Tuning**.
 
 ---
 
@@ -23,10 +23,10 @@ flowchart TD
         F --> TAR
     end
 
-    subgraph S2["Stage 2: Zero-Jump Basketball Lock + Role/Pose"]
-        BY["Basketball-Fine-Tuned YOLO11s<br/>(ball_vis_* + player-in-possession + referee)"]
-        TR["Outlier Spike Rejector + Slew-Clamped Ball Lock<br/>+ Persistent Tracklets + CIE LAB Jersey Teams"]
-        YP["YOLOv11-Pose on 16 Ball-Centered Crops<br/>(16-D Offense/Defense + Wrist/Torso Contact)"]
+    subgraph S2["Stage 2: Pure Single Ball-Box Lock + In-Box Contact"]
+        BY["Basketball-Fine-Tuned YOLO11s<br/>(100% Strictly Anchored to ball_vis_* Detections)"]
+        TR["5-Pt Spike Rejector + Slew-Clamped Single Ball Box<br/>(Zero Player Boxes; Evaluates Collisions Inside Ball Box)"]
+        YP["YOLOv11-Pose on 16 1:1 Ball-Box Crops<br/>(16-D In-Box Wrist/Torso/Verticality Contact)"]
         BY --> TR --> YP
     end
 
