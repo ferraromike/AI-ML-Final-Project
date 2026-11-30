@@ -1,4 +1,4 @@
-"""Lightweight Local & Colab Web App (Gradio Blocks + Fixed Async Tornado Local UI)."""
+"""Product Web App: Full Referee Controls + Interactive Model Fine-Tuning (Tornado & Gradio)."""
 
 from __future__ import annotations
 
@@ -7,22 +7,45 @@ import json
 import logging
 import socket
 import tempfile
+import threading
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from ai_ref.constants import ANNOTATED_DIR, CLASS_HEX_COLORS, ensure_data_directories
+from ai_ref.constants import (
+    ANNOTATED_DIR,
+    CLASS_HEX_COLORS,
+    TUBES_DIR,
+    WEIGHTS_DIR,
+    ensure_data_directories,
+    list_available_checkpoints,
+)
+from ai_ref.data.preprocess import (
+    add_labeled_clip_for_tuning,
+    generate_synthetic_demo_tubes,
+    get_tubes_dataset_stats,
+)
 from ai_ref.inference.referee import AIRefereeEngine, select_default_checkpoint
 from ai_ref.profiles import configure_runtime_environment, get_hardware_profile, is_running_in_colab
+from ai_ref.training.trainer import train_ai_referee
 
 logger = logging.getLogger("ai_ref.ui")
 
 _ENGINE_CACHE: Dict[str, AIRefereeEngine] = {}
+_LAST_UPLOADED_VIDEO: Optional[Path] = None
+_TUNE_LOCK = threading.Lock()
+_TUNE_STATE: Dict[str, Any] = {
+    "running": False,
+    "message": "Idle — ready to fine-tune.",
+    "current_epoch": 0,
+    "total_epochs": 0,
+    "last_result": None,
+    "error": None,
+}
 
 
 def _find_available_port(host: str, preferred_port: int, max_tries: int = 15) -> int:
-    """Return `preferred_port` if free, or the next open TCP port."""
     bind_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     for offset in range(max_tries):
         cand = preferred_port + offset
@@ -36,23 +59,40 @@ def _find_available_port(host: str, preferred_port: int, max_tries: int = 15) ->
     return preferred_port
 
 
-def _get_cached_engine(profile_name: str, checkpoint_path: Optional[str] = None) -> AIRefereeEngine:
-    key = f"{profile_name}::{checkpoint_path or 'default'}"
+def _checkpoint_choices(default_checkpoint: Optional[str] = None) -> List[str]:
+    names = ["auto"] + [p.name for p in list_available_checkpoints()]
+    if default_checkpoint and default_checkpoint not in names:
+        names.insert(1, default_checkpoint)
+    return list(dict.fromkeys(names))
+
+
+def _get_cached_engine(
+    profile_name: str,
+    detector_mode: str = "basketball_yolo11s",
+    checkpoint_choice: Optional[str] = None,
+) -> AIRefereeEngine:
+    ckpt_str = (checkpoint_choice or "auto").strip()
+    key = f"{profile_name}::{detector_mode}::{ckpt_str}"
     if key not in _ENGINE_CACHE:
-        prof = get_hardware_profile(profile_name)
+        prof = get_hardware_profile(profile_name, detector_mode=detector_mode)
         configure_runtime_environment(prof)
-        ckpt = Path(checkpoint_path) if checkpoint_path else None
-        _ENGINE_CACHE[key] = AIRefereeEngine(profile=prof, checkpoint_path=ckpt)
+        ckpt_arg: Optional[Path | str] = None if ckpt_str in ("", "auto") else ckpt_str
+        _ENGINE_CACHE[key] = AIRefereeEngine(profile=prof, checkpoint_path=ckpt_arg)
     return _ENGINE_CACHE[key]
+
+
+def _invalidate_engine_cache() -> None:
+    _ENGINE_CACHE.clear()
 
 
 def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
     cls_id = int(ruling_dict["predicted_class_id"])
     color = CLASS_HEX_COLORS.get(cls_id, "#41d250")
     ckpt_note = (
-        f"Checkpoint: <b>{ruling_dict.get('checkpoint_name', 'best_ai_ref.pt')}</b> (Colab-Trained Weights Active)"
+        f"Active Weights: <b>{ruling_dict.get('checkpoint_name')}</b> "
+        f"({ruling_dict.get('backbone_arch', 'swin3d_s').upper()} &bull; Detector: {ruling_dict.get('detector_used')})"
         if ruling_dict.get("checkpoint_loaded")
-        else "Pretrained Kinetics-400 Baseline (drop Colab .pt into weights/ for trained foul weights)"
+        else f"Pretrained Baseline ({ruling_dict.get('backbone_arch', 'swin3d_s').upper()} — train on Colab or Tab 2 for tuned foul weights)"
     )
     probs = ruling_dict.get("probabilities", {})
     p_no = float(probs.get("no_foul", 0.0)) * 100.0
@@ -61,7 +101,7 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
 
     return (
         f"<div style='padding:16px 20px;border-radius:12px;border-left:6px solid {color};"
-        f"background:#161922;color:#f2f4f8;font-family:system-ui,sans-serif;'>"
+        f"background:#161a26;color:#f2f4f8;font-family:system-ui,sans-serif;'>"
         f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#9aa4b8;'>"
         f"AI Referee Official Call &bull; {ruling_dict['profile_used'].upper()} ({ruling_dict['device_used']})"
         f"</div>"
@@ -78,7 +118,8 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
         f"<div style='font-size:12px;color:#b8c2d6;'>"
         f"Peak On-Ball Contact @ <b>{ruling_dict['whistle_timestamp_sec']:.2f}s</b> "
         f"(Frame {ruling_dict['whistle_frame_idx']}) &bull; "
-        f"Contact Score: <b>{ruling_dict['peak_contact_score']:.2f}</b> &bull; "
+        f"Contact: <b>{ruling_dict['peak_contact_score']:.2f}</b> &bull; "
+        f"Ball Lock: <b>{ruling_dict['ball_detection_rate'] * 100:.0f}%</b> &bull; "
         f"Latency: <b>{ruling_dict['latency_sec']:.2f}s</b><br/>"
         f"<span style='font-size:11px;color:#8892a6;'>{ckpt_note}</span>"
         f"</div></div>"
@@ -86,27 +127,48 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
 
 
 def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
-    """Build and return the Gradio `Blocks` application."""
+    """Build the 2-Tab Gradio `Blocks` application (Review Play + Tune Model)."""
     import gradio as gr
 
-    def _run_gradio_inference(
+    def _run_gradio_eval(
         video_file: Any,
+        ckpt_choice: str,
         profile_choice: str,
+        detector_choice: str,
+        start_s: float,
+        end_s: float,
         sensitivity: float,
+        cb_bias: float,
+        temp_val: float,
+        swap_t: bool,
+        spot_on: bool,
+        boxes_on: bool,
+        hud_on: bool,
+        speed_val: float,
     ) -> Tuple[Optional[str], str, Dict[str, float], Dict[str, Any]]:
         if isinstance(video_file, dict):
             video_file = video_file.get("name") or video_file.get("video") or video_file.get("path")
         if not video_file:
             return None, "Please upload or drop a basketball video clip first.", {}, {}
 
-        engine = _get_cached_engine(profile_choice, default_checkpoint)
+        engine = _get_cached_engine(profile_choice, detector_choice, ckpt_choice or default_checkpoint)
         out_name = f"ui_{Path(video_file).stem}_{uuid.uuid4().hex[:6]}_ai_ref.mp4"
         out_path = ANNOTATED_DIR / out_name
+        t_override = float(temp_val) if float(temp_val) > 0.05 else None
         ruling = engine.evaluate_video(
             video_path=video_file,
             render_annotated=True,
             output_video_path=out_path,
             foul_sensitivity=float(sensitivity),
+            charge_block_bias=float(cb_bias),
+            temperature_override=t_override,
+            start_sec=float(start_s or 0.0),
+            end_sec=float(end_s or 0.0),
+            swap_teams=bool(swap_t),
+            show_ball_spotlight=bool(spot_on),
+            show_player_boxes=bool(boxes_on),
+            show_hud=bool(hud_on),
+            playback_speed=float(speed_val),
         )
         r_dict = ruling.to_dict()
         probs_pretty = {
@@ -116,150 +178,514 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         }
         return r_dict["annotated_video_path"], _format_ruling_markdown(r_dict), probs_pretty, r_dict
 
-    with gr.Blocks(title="AI Referee — Ball-Focused On-Ball Foul Detector") as demo:
-        gr.Markdown(
-            "# AI Referee: Ball-Focused On-Ball Foul Detection\n"
-            "Continuously locks onto the **Basketball**, separates **Offense vs. Defense** teams, and classifies "
-            "**on-ball fouls** with **YOLO + Pretrained `R(2+1)D-18`**."
+    def _gradio_add_sample(video_file: Any, cls_choice: str, start_s: float, end_s: float, swap_t: bool) -> str:
+        if isinstance(video_file, dict):
+            video_file = video_file.get("name") or video_file.get("video") or video_file.get("path")
+        if not video_file:
+            return "Upload a video clip in the player first before adding it to the tuning set."
+        cls_map = {"0: No Foul": 0, "1: Defensive Foul": 1, "2: Offensive Foul": 2}
+        prof = get_hardware_profile("auto")
+        res = add_labeled_clip_for_tuning(
+            video_path=video_file,
+            class_id=cls_map.get(cls_choice, 0),
+            profile=prof,
+            start_sec=float(start_s or 0.0),
+            end_sec=float(end_s or 0.0),
+            swap_teams=bool(swap_t),
         )
-        with gr.Row():
-            with gr.Column(scale=5):
-                video_in = gr.Video(label="Drop Basketball Clip (On-Ball Drive / Shot / Contest)")
+        return f"Saved `{res['play_id']}` ({res['class_name']}). Dataset now has {res['stats']['total_tubes']} tubes: {res['stats']['by_class']}"
+
+    def _gradio_tune(
+        init_mode: str,
+        arch_choice: str,
+        bmode_choice: str,
+        ep: int,
+        lr_val: float,
+        gamma_val: float,
+        drop_val: float,
+        save_name: str,
+    ) -> Tuple[Dict[str, Any], Any]:
+        stats = get_tubes_dataset_stats(TUBES_DIR)
+        if stats["total_tubes"] < 3:
+            generate_synthetic_demo_tubes(num_samples_per_class=8, output_dir=TUBES_DIR)
+
+        prof = get_hardware_profile("auto", backbone_arch=arch_choice)
+        configure_runtime_environment(prof)
+        init_ckpt = select_default_checkpoint(prof) if init_mode.startswith("Warm") else None
+        clean_name = Path(save_name.strip() or "tuned_ai_ref.pt").name
+        if not clean_name.endswith(".pt"):
+            clean_name += ".pt"
+        dest_ckpt = WEIGHTS_DIR / clean_name
+
+        out = train_ai_referee(
+            profile=prof,
+            tubes_dir=TUBES_DIR,
+            checkpoint_path=dest_ckpt,
+            local_lite_path=None,
+            init_from_checkpoint=init_ckpt,
+            epochs=int(ep),
+            learning_rate=float(lr_val),
+            backbone_arch=arch_choice,
+            backbone_mode=bmode_choice,
+            focal_gamma=float(gamma_val),
+            dropout=float(drop_val),
+        )
+        _invalidate_engine_cache()
+        return out["best_metrics"], gr.update(choices=_checkpoint_choices(), value=clean_name)
+
+    with gr.Blocks(title="AI Referee — Studio & Model Tuner") as demo:
+        gr.Markdown(
+            "# AI Referee Studio: Ball-Focused On-Ball Officiating & Model Tuner\n"
+            "Powered by **Basketball-Fine-Tuned `YOLO11s`** + **`Swin3D-S` (49.8M)** + **`YOLOv11-Pose` Contact Kinematics**."
+        )
+        with gr.Tabs():
+            with gr.TabItem("1. Review Play & Referee Controls"):
                 with gr.Row():
-                    profile_dd = gr.Dropdown(
-                        choices=["auto", "local-lite", "colab-t4"],
-                        value="auto",
-                        label="Hardware Runtime Profile",
+                    with gr.Column(scale=5):
+                        video_in = gr.Video(label="Basketball Video Clip")
+                        with gr.Row():
+                            ckpt_dd = gr.Dropdown(
+                                choices=_checkpoint_choices(default_checkpoint),
+                                value=default_checkpoint or "auto",
+                                label="Model Checkpoint (.pt)",
+                            )
+                            prof_dd = gr.Dropdown(["auto", "local-lite", "colab-t4"], value="auto", label="Profile")
+                            det_dd = gr.Dropdown(
+                                ["basketball_yolo11s", "yolo11n"],
+                                value="basketball_yolo11s",
+                                label="Ball Detector",
+                            )
+                        with gr.Row():
+                            start_num = gr.Number(value=0.0, label="Trim Start (sec)")
+                            end_num = gr.Number(value=0.0, label="Trim End (sec, 0=full)")
+                            speed_dd = gr.Dropdown(
+                                choices=[("1.0x Normal", 1.0), ("0.5x Slow-Mo Replay", 0.5)],
+                                value=1.0,
+                                label="Replay Speed",
+                            )
+                        sens_sl = gr.Slider(0.20, 0.80, value=0.50, step=0.05, label="Whistle Sensitivity")
+                        bias_sl = gr.Slider(
+                            -0.30,
+                            0.30,
+                            value=0.0,
+                            step=0.05,
+                            label="Charge <-> Block Balance (-Def / +Off)",
+                        )
+                        temp_sl = gr.Slider(
+                            0.0,
+                            2.50,
+                            value=0.0,
+                            step=0.10,
+                            label="Temperature Override (0 = Calibrated Default)",
+                        )
+                        with gr.Row():
+                            swap_cb = gr.Checkbox(False, label="Swap Offense/Defense")
+                            spot_cb = gr.Checkbox(True, label="Ball Spotlight")
+                            boxes_cb = gr.Checkbox(True, label="Player Boxes")
+                            hud_cb = gr.Checkbox(True, label="Referee HUD")
+                        run_btn = gr.Button("Review Play with AI Referee", variant="primary")
+
+                        with gr.Accordion("Teach Referee: Add This Clip to Tuning Dataset", open=False):
+                            lbl_dd = gr.Dropdown(
+                                ["0: No Foul", "1: Defensive Foul", "2: Offensive Foul"],
+                                value="1: Defensive Foul",
+                                label="True On-Ball Ruling",
+                            )
+                            add_btn = gr.Button("Save Clip to Tuning Set")
+                            add_msg = gr.Markdown()
+
+                    with gr.Column(scale=6):
+                        banner_html = gr.HTML()
+                        video_out = gr.Video(label="Annotated Ball-Focused Referee HUD")
+                        probs_label = gr.Label(num_top_classes=3, label="3-Class Referee Probabilities")
+                        telemetry_json = gr.JSON(label="Detailed Frame & Ball Telemetry")
+
+            with gr.TabItem("2. Fine-Tune / Adapt Model"):
+                gr.Markdown(
+                    "Fine-tune the AI Referee directly on your scraped/added tubes in `data/tubes/` "
+                    "and hot-reload the resulting `.pt` checkpoint into Tab 1."
+                )
+                with gr.Row():
+                    init_dd = gr.Dropdown(
+                        ["Warm-Start from Current Checkpoint", "Fresh Pretrained Backbone"],
+                        value="Warm-Start from Current Checkpoint",
+                        label="Initialization",
                     )
-                    sens_slider = gr.Slider(
-                        minimum=0.25,
-                        maximum=0.75,
-                        value=0.50,
-                        step=0.05,
-                        label="Whistle Sensitivity (0.50 = Calibrated Default)",
+                    arch_dd = gr.Dropdown(["swin3d_s", "r2plus1d_18"], value="swin3d_s", label="Video Backbone")
+                    bmode_dd = gr.Dropdown(
+                        ["frozen_cached", "partial_finetune", "full_finetune"],
+                        value="frozen_cached",
+                        label="Tuning Scope ('frozen_cached' runs in seconds locally!)",
                     )
-                run_btn = gr.Button("Review Play with AI Referee", variant="primary")
-            with gr.Column(scale=6):
-                banner_html = gr.HTML(label="Official Ruling")
-                video_out = gr.Video(label="Annotated Ball-Focused Referee HUD Output")
-                probs_label = gr.Label(num_top_classes=3, label="3-Class Referee Probabilities")
-                telemetry_json = gr.JSON(label="Detailed Frame, Ball & Team Telemetry")
+                with gr.Row():
+                    ep_sl = gr.Slider(1, 30, value=8, step=1, label="Epochs")
+                    lr_num = gr.Number(value=0.0003, label="Learning Rate")
+                    gamma_sl = gr.Slider(0.5, 3.0, value=1.5, step=0.25, label="Focal Loss Gamma")
+                    drop_sl = gr.Slider(0.10, 0.60, value=0.35, step=0.05, label="Head Dropout")
+                save_txt = gr.Textbox(value="tuned_ai_ref.pt", label="Output Checkpoint Filename (in weights/)")
+                tune_btn = gr.Button("Start Model Fine-Tuning", variant="primary")
+                tune_json = gr.JSON(label="Best Validation Metrics & Confusion Matrix")
 
         run_btn.click(
-            fn=_run_gradio_inference,
-            inputs=[video_in, profile_dd, sens_slider],
+            fn=_run_gradio_eval,
+            inputs=[
+                video_in,
+                ckpt_dd,
+                prof_dd,
+                det_dd,
+                start_num,
+                end_num,
+                sens_sl,
+                bias_sl,
+                temp_sl,
+                swap_cb,
+                spot_cb,
+                boxes_cb,
+                hud_cb,
+                speed_dd,
+            ],
             outputs=[video_out, banner_html, probs_label, telemetry_json],
+        )
+        add_btn.click(
+            fn=_gradio_add_sample,
+            inputs=[video_in, lbl_dd, start_num, end_num, swap_cb],
+            outputs=[add_msg],
+        )
+        tune_btn.click(
+            fn=_gradio_tune,
+            inputs=[init_dd, arch_dd, bmode_dd, ep_sl, lr_num, gamma_sl, drop_sl, save_txt],
+            outputs=[tune_json, ckpt_dd],
         )
 
     return demo
 
 
-_FALLBACK_HTML = """<!DOCTYPE html>
+_LOCAL_STUDIO_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>AI Referee — On-Ball Foul Detector</title>
+<title>AI Referee Studio — Review &amp; Model Tuner</title>
 <style>
-  body { background:#0d1017; color:#eef1f7; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:26px; }
-  .wrap { max-width:1120px; margin:0 auto; }
-  .top { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:18px; }
-  h1 { margin:0; font-size:25px; }
-  .pill { background:#182235; border:1px solid #2d436b; color:#8ecae6; padding:6px 12px; border-radius:999px; font-size:12px; }
-  .sub { color:#9aa4b8; margin-bottom:20px; font-size:14px; line-height:1.45; }
-  .grid { display:grid; grid-template-columns:1fr 1.28fr; gap:22px; }
-  @media (max-width:850px) { .grid { grid-template-columns:1fr; } }
-  .card { background:#161a24; border:1px solid #262e42; border-radius:12px; padding:20px; }
-  label { display:block; font-size:13px; color:#c2cbe0; margin-top:14px; margin-bottom:6px; font-weight:600; }
-  input[type=file], select, input[type=range] { width:100%; background:#0d1017; color:#fff; border:1px solid #35405a; border-radius:8px; padding:9px; box-sizing:border-box; }
-  button { margin-top:20px; width:100%; padding:13px; background:#2563eb; color:#fff; font-weight:700; border:none; border-radius:9px; cursor:pointer; font-size:15px; transition:background 0.15s; }
-  button:hover { background:#1d4ed8; }
-  button:disabled { opacity:0.6; cursor:wait; }
-  video { width:100%; border-radius:10px; margin-top:14px; background:#000; border:1px solid #283147; }
-  pre { background:#0d1017; padding:12px; border-radius:8px; overflow:auto; font-size:12px; color:#b8c7e0; margin-top:12px; max-height:240px; }
-  .status-msg { color:#a8b3c7; font-size:14px; padding:12px; border-radius:8px; background:#111520; }
+  :root { --bg:#0b0e14; --panel:#141925; --border:#263047; --accent:#2563eb; --text:#eef2f8; --muted:#95a2b8; }
+  body { background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; margin:0; padding:22px; }
+  .wrap { max-width:1220px; margin:0 auto; }
+  .header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:14px; }
+  h1 { margin:0; font-size:23px; letter-spacing:-0.01em; }
+  .pill { background:#162238; border:1px solid #2b4570; color:#8ecae6; padding:6px 13px; border-radius:999px; font-size:12px; }
+  .tabs { display:flex; gap:8px; margin-bottom:18px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+  .tab-btn { background:#151b28; color:var(--muted); border:1px solid var(--border); padding:9px 18px; border-radius:8px; cursor:pointer; font-weight:600; font-size:14px; }
+  .tab-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .tab-pane { display:none; }
+  .tab-pane.active { display:block; }
+  .grid { display:grid; grid-template-columns:430px 1fr; gap:20px; align-items:start; }
+  @media (max-width:920px) { .grid { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:18px; }
+  .sec-title { font-size:12px; text-transform:uppercase; letter-spacing:0.08em; color:#7ea8ff; margin:14px 0 8px 0; font-weight:700; }
+  .sec-title:first-child { margin-top:0; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .row3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+  label { display:block; font-size:12px; color:#c3cde0; margin-top:8px; margin-bottom:4px; font-weight:600; }
+  input[type=file], input[type=number], input[type=text], select {
+    width:100%; background:#0b0e14; color:#fff; border:1px solid #33405c; border-radius:7px; padding:7px 9px; box-sizing:border-box; font-size:13px;
+  }
+  input[type=range] { width:100%; accent-color:var(--accent); margin:4px 0; }
+  .checks { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:8px; font-size:12px; color:#cbd5e8; }
+  .checks label { display:flex; align-items:center; gap:6px; font-weight:500; margin:2px 0; cursor:pointer; }
+  .btn { margin-top:14px; width:100%; padding:11px; background:var(--accent); color:#fff; font-weight:700; border:none; border-radius:8px; cursor:pointer; font-size:14px; }
+  .btn:hover { background:#1d4ed8; }
+  .btn.secondary { background:#23304a; border:1px solid #384c73; margin-top:10px; padding:9px; font-size:13px; }
+  .btn:disabled { opacity:0.55; cursor:wait; }
+  video { width:100%; border-radius:10px; margin-top:14px; background:#000; border:1px solid #28324a; }
+  pre { background:#0b0e14; padding:12px; border-radius:8px; overflow:auto; font-size:12px; color:#b9c8e2; margin-top:12px; max-height:260px; }
+  .status-box { color:#a8b4ca; font-size:13px; padding:12px 14px; border-radius:9px; background:#0f1420; border:1px solid #222b40; }
+  .teach-bar { margin-top:14px; padding-top:12px; border-top:1px solid var(--border); }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="top">
-    <h1>AI Referee: Ball-Focused On-Ball Foul Detector</h1>
-    <div class="pill" id="statusPill">Checking model &amp; device...</div>
+  <div class="header">
+    <h1>AI Referee Studio &mdash; Ball-Focused On-Ball Foul Detector</h1>
+    <div class="pill" id="statusPill">Loading status...</div>
   </div>
-  <div class="sub">
-    Tracks the <b>basketball</b> continuously, separates <b>Offense (ball-handler)</b> from <b>Defense (primary contester)</b>,
-    and classifies <b>on-ball plays</b> using <b>YOLO + Pretrained R(2+1)D-18</b>.
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('review', this)">1. Review Play &amp; Live Controls</button>
+    <button class="tab-btn" onclick="switchTab('tune', this)">2. Fine-Tune / Train Model</button>
   </div>
-  <div class="grid">
-    <div class="card">
-      <form id="refForm">
-        <label style="margin-top:0;">Basketball Video Clip (.mp4, .mov, .webm)</label>
-        <input type="file" id="videoFile" name="video" accept="video/*" required />
-        <label>Hardware Runtime Profile</label>
-        <select id="profile" name="profile">
-          <option value="auto" selected>auto (Auto-Detect Local-Lite vs Colab-T4)</option>
-          <option value="local-lite">local-lite (Fast 112x112 Laptop Mode)</option>
-          <option value="colab-t4">colab-t4 (High-Res 224x224 3-Window Mode)</option>
-        </select>
-        <label>Whistle Sensitivity: <span id="sVal">0.50</span></label>
-        <input type="range" id="sensitivity" name="sensitivity" min="0.25" max="0.75" step="0.05" value="0.50"
-               oninput="document.getElementById('sVal').innerText=Number(this.value).toFixed(2)" />
-        <button type="submit" id="submitBtn">Review Play with AI Referee</button>
-      </form>
+
+  <!-- TAB 1: REVIEW PLAY -->
+  <div id="tab-review" class="tab-pane active">
+    <div class="grid">
+      <div class="card">
+        <form id="refForm">
+          <div class="sec-title">Clip &amp; Trim</div>
+          <label>Basketball Video (.mp4, .mov, .webm)</label>
+          <input type="file" id="videoFile" accept="video/*" required />
+          <div class="row2">
+            <div><label>Start Trim (sec)</label><input type="number" id="startSec" value="0" min="0" step="0.5" /></div>
+            <div><label>End Trim (0 = full)</label><input type="number" id="endSec" value="0" min="0" step="0.5" /></div>
+          </div>
+
+          <div class="sec-title">Model &amp; Ball Tracker</div>
+          <label>Checkpoint (.pt in weights/)</label>
+          <select id="ckptSelect"><option value="auto">auto (Best Available)</option></select>
+          <div class="row2">
+            <div>
+              <label>Hardware Profile</label>
+              <select id="profile">
+                <option value="auto" selected>auto</option>
+                <option value="local-lite">local-lite (112px Fast)</option>
+                <option value="colab-t4">colab-t4 (224px TTA)</option>
+              </select>
+            </div>
+            <div>
+              <label>Ball Detector</label>
+              <select id="detector">
+                <option value="basketball_yolo11s" selected>Basketball-YOLO11s (Locked)</option>
+                <option value="yolo11n">YOLOv11n (Ultra-Lite)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="sec-title">Live Decision Calibration</div>
+          <label>Whistle Sensitivity: <span id="sVal">0.50</span></label>
+          <input type="range" id="sensitivity" min="0.20" max="0.80" step="0.05" value="0.50" oninput="document.getElementById('sVal').innerText=Number(this.value).toFixed(2)" />
+          <label>Charge &harr; Block Balance (-Def / +Off): <span id="bVal">0.00</span></label>
+          <input type="range" id="cbBias" min="-0.30" max="0.30" step="0.05" value="0.00" oninput="document.getElementById('bVal').innerText=Number(this.value).toFixed(2)" />
+          <label>Temperature Override (0 = Auto): <span id="tVal">0.00</span></label>
+          <input type="range" id="tempOvr" min="0.00" max="2.50" step="0.10" value="0.00" oninput="document.getElementById('tVal').innerText=Number(this.value).toFixed(2)" />
+
+          <div class="sec-title">Annotation &amp; Replay Overlays</div>
+          <div class="checks">
+            <label><input type="checkbox" id="spotOn" checked /> Ball Spotlight &amp; Trail</label>
+            <label><input type="checkbox" id="boxesOn" checked /> Offense/Defense Boxes</label>
+            <label><input type="checkbox" id="hudOn" checked /> Referee HUD Panel</label>
+            <label><input type="checkbox" id="swapTeams" /> Swap Offense/Defense</label>
+          </div>
+          <label>Playback Export Speed</label>
+          <select id="playSpeed">
+            <option value="1.0" selected>1.0x Real-Time Broadcast</option>
+            <option value="0.5">0.5x Slow-Motion Instant Replay</option>
+          </select>
+
+          <button type="submit" class="btn" id="submitBtn">Review Play with AI Referee</button>
+        </form>
+
+        <div class="teach-bar">
+          <div class="sec-title">Teach Referee (Add Clip to Tuning Set)</div>
+          <div class="row2">
+            <select id="trueLabel">
+              <option value="0">0: No Foul (Legal)</option>
+              <option value="1" selected>1: Defensive On-Ball Foul</option>
+              <option value="2">2: Offensive On-Ball Foul</option>
+            </select>
+            <button type="button" class="btn secondary" style="margin-top:0;" onclick="addClipToTuning()">+ Save to Tuning Set</button>
+          </div>
+          <div id="teachMsg" style="font-size:12px;color:#8ecae6;margin-top:6px;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div id="banner" class="status-box">Choose an on-ball basketball clip and click <b>Review Play with AI Referee</b>.</div>
+        <video id="outVideo" controls playsinline style="display:none;"></video>
+        <pre id="jsonOut" style="display:none;"></pre>
+      </div>
     </div>
-    <div class="card">
-      <div id="banner" class="status-msg">Drop or choose a basketball clip on the left and click <b>Review Play with AI Referee</b>.</div>
-      <video id="outVideo" controls playsinline style="display:none;"></video>
-      <pre id="jsonOut" style="display:none;"></pre>
+  </div>
+
+  <!-- TAB 2: FINE-TUNE MODEL -->
+  <div id="tab-tune" class="tab-pane">
+    <div class="grid">
+      <div class="card">
+        <div class="sec-title">Tuning Dataset (`data/tubes/`)</div>
+        <div id="datasetStats" class="status-box">Checking tubes...</div>
+        <button type="button" class="btn secondary" onclick="seedDemoTubes()">Generate Synthetic Demo Tubes (for quick test)</button>
+
+        <div class="sec-title">Fine-Tuning Hyperparameters</div>
+        <label>Initialize Weights From</label>
+        <select id="tuneInit">
+          <option value="warm" selected>Current Checkpoint in weights/ (Warm-Start)</option>
+          <option value="fresh">Fresh Pretrained Video Backbone</option>
+        </select>
+        <div class="row2">
+          <div>
+            <label>Video Backbone</label>
+            <select id="tuneArch">
+              <option value="swin3d_s" selected>Swin3D-S (49.8M Strong)</option>
+              <option value="r2plus1d_18">R(2+1)D-18 (31.5M Lite)</option>
+            </select>
+          </div>
+          <div>
+            <label>Tuning Depth</label>
+            <select id="tuneMode">
+              <option value="frozen_cached" selected>Fast Head + Role/Pose (Seconds!)</option>
+              <option value="partial_finetune">Partial 3D Stage + Head</option>
+              <option value="full_finetune">Full End-to-End Fine-Tune</option>
+            </select>
+          </div>
+        </div>
+        <div class="row2">
+          <div><label>Epochs</label><input type="number" id="tuneEpochs" value="8" min="1" max="40" /></div>
+          <div><label>Learning Rate</label><input type="number" id="tuneLr" value="0.0003" step="0.00005" /></div>
+        </div>
+        <div class="row2">
+          <div><label>Focal Loss Gamma</label><input type="number" id="tuneGamma" value="1.5" min="0.5" max="3.5" step="0.25" /></div>
+          <div><label>Head Dropout</label><input type="number" id="tuneDropout" value="0.35" min="0.05" max="0.65" step="0.05" /></div>
+        </div>
+        <label>Save Tuned Checkpoint As (inside weights/)</label>
+        <input type="text" id="tuneSaveName" value="tuned_ai_ref.pt" />
+        <button type="button" class="btn" id="tuneBtn" onclick="startModelTuning()">Run Model Fine-Tuning</button>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Live Training &amp; Validation Results</div>
+        <div id="tuneStatus" class="status-box">Idle &mdash; configure hyperparameters on the left and click <b>Run Model Fine-Tuning</b>.</div>
+        <pre id="tuneJson" style="display:none;"></pre>
+      </div>
     </div>
   </div>
 </div>
+
 <script>
-fetch('/api/status').then(r => r.json()).then(s => {
-  const pill = document.getElementById('statusPill');
-  pill.innerText = (s.checkpoint_loaded ? ('Loaded: ' + s.checkpoint_name) : 'Baseline Weights') + ' • ' + s.device_label;
-}).catch(() => {});
+function switchTab(name, btnEl) {
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btnEl.classList.add('active');
+  if (name === 'tune') refreshStatus();
+}
+
+async function refreshStatus(selectCkpt) {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    document.getElementById('statusPill').innerText =
+      (s.checkpoint_loaded ? ('Active: ' + s.checkpoint_name) : 'Baseline') + ' • ' + s.device_label;
+    const sel = document.getElementById('ckptSelect');
+    const prev = selectCkpt || sel.value;
+    sel.innerHTML = '';
+    (s.checkpoints || ['auto']).forEach(c => {
+      const opt = document.createElement('option');
+      opt.value = c; opt.innerText = c === 'auto' ? 'auto (Best Available)' : c;
+      if (c === prev) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    if (s.tubes_stats) {
+      const bc = s.tubes_stats.by_class || {};
+      document.getElementById('datasetStats').innerHTML =
+        `Total Preprocessed Tubes: <b>${s.tubes_stats.total_tubes}</b><br/>` +
+        `No Foul: <b>${bc.no_foul || 0}</b> &bull; Defensive Foul: <b>${bc.defensive_foul || 0}</b> &bull; Offensive Foul: <b>${bc.offensive_foul || 0}</b>`;
+    }
+  } catch (e) {}
+}
+refreshStatus();
 
 document.getElementById('refForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const fInput = document.getElementById('videoFile');
+  if (!fInput.files.length) return;
   const btn = document.getElementById('submitBtn');
-  const fileInput = document.getElementById('videoFile');
   const banner = document.getElementById('banner');
-  if (!fileInput.files.length) return;
-
-  btn.disabled = true;
-  btn.innerText = 'Tracking Ball, Teams & Running R(2+1)D-18...';
-  banner.className = 'status-msg';
-  banner.innerHTML = 'Analyzing ball trajectory, Offense/Defense roles, and rendering H.264 HUD video...';
+  btn.disabled = true; btn.innerText = 'Tracking Ball, Roles & Evaluating...';
+  banner.className = 'status-box';
+  banner.innerText = 'Running Basketball-YOLO11s ball lock, YOLOv11-Pose kinematics, and 3D model inference...';
 
   const fd = new FormData();
-  fd.append('video', fileInput.files[0]);
+  fd.append('video', fInput.files[0]);
+  fd.append('checkpoint', document.getElementById('ckptSelect').value);
   fd.append('profile', document.getElementById('profile').value);
+  fd.append('detector', document.getElementById('detector').value);
+  fd.append('start_sec', document.getElementById('startSec').value);
+  fd.append('end_sec', document.getElementById('endSec').value);
   fd.append('sensitivity', document.getElementById('sensitivity').value);
+  fd.append('charge_block_bias', document.getElementById('cbBias').value);
+  fd.append('temperature', document.getElementById('tempOvr').value);
+  fd.append('swap_teams', document.getElementById('swapTeams').checked ? '1' : '0');
+  fd.append('spot_on', document.getElementById('spotOn').checked ? '1' : '0');
+  fd.append('boxes_on', document.getElementById('boxesOn').checked ? '1' : '0');
+  fd.append('hud_on', document.getElementById('hudOn').checked ? '1' : '0');
+  fd.append('playback_speed', document.getElementById('playSpeed').value);
 
   try {
-    const resp = await fetch('/api/evaluate', { method: 'POST', body: fd });
+    const resp = await fetch('/api/evaluate', { method:'POST', body:fd });
     const data = await resp.json();
     if (!resp.ok || data.error) {
       banner.innerText = 'Error: ' + (data.error || resp.statusText);
     } else {
-      banner.className = '';
-      banner.innerHTML = data.banner_html;
+      banner.className = ''; banner.innerHTML = data.banner_html;
       const vid = document.getElementById('outVideo');
       vid.src = data.video_url + '?t=' + Date.now();
-      vid.style.display = 'block';
-      vid.load();
+      vid.style.display = 'block'; vid.load();
       const pre = document.getElementById('jsonOut');
-      pre.innerText = JSON.stringify(data.ruling, null, 2);
-      pre.style.display = 'block';
+      pre.innerText = JSON.stringify(data.ruling, null, 2); pre.style.display = 'block';
     }
   } catch (err) {
     banner.innerText = 'Request failed: ' + err;
   } finally {
-    btn.disabled = false;
-    btn.innerText = 'Review Play with AI Referee';
+    btn.disabled = false; btn.innerText = 'Review Play with AI Referee';
   }
 });
+
+async function addClipToTuning() {
+  const fInput = document.getElementById('videoFile');
+  const msg = document.getElementById('teachMsg');
+  if (!fInput.files.length) { msg.innerText = 'Choose a video file above first.'; return; }
+  msg.innerText = 'Extracting ball-focused tube & 16-D Role/Pose features...';
+  const fd = new FormData();
+  fd.append('video', fInput.files[0]);
+  fd.append('class_id', document.getElementById('trueLabel').value);
+  fd.append('start_sec', document.getElementById('startSec').value);
+  fd.append('end_sec', document.getElementById('endSec').value);
+  fd.append('swap_teams', document.getElementById('swapTeams').checked ? '1' : '0');
+  const r = await fetch('/api/add_sample', { method:'POST', body:fd });
+  const d = await r.json();
+  msg.innerText = d.error ? ('Error: ' + d.error) : (`Saved ${d.play_id} (${d.class_name})! Total tubes: ${d.stats.total_tubes}`);
+  refreshStatus();
+}
+
+async function seedDemoTubes() {
+  document.getElementById('tuneStatus').innerText = 'Generating synthetic 3-class ball-focused tubes...';
+  await fetch('/api/seed_demo', { method:'POST' });
+  await refreshStatus();
+  document.getElementById('tuneStatus').innerText = 'Demo tubes ready! Click Run Model Fine-Tuning.';
+}
+
+let pollTimer = null;
+async function startModelTuning() {
+  const btn = document.getElementById('tuneBtn');
+  btn.disabled = true;
+  const payload = {
+    init_mode: document.getElementById('tuneInit').value,
+    backbone_arch: document.getElementById('tuneArch').value,
+    backbone_mode: document.getElementById('tuneMode').value,
+    epochs: Number(document.getElementById('tuneEpochs').value),
+    lr: Number(document.getElementById('tuneLr').value),
+    focal_gamma: Number(document.getElementById('tuneGamma').value),
+    dropout: Number(document.getElementById('tuneDropout').value),
+    save_name: document.getElementById('tuneSaveName').value
+  };
+  const r = await fetch('/api/tune', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+  });
+  const d = await r.json();
+  if (d.error) { document.getElementById('tuneStatus').innerText = 'Error: ' + d.error; btn.disabled = false; return; }
+  pollTimer = setInterval(async () => {
+    const sr = await fetch('/api/tune_status');
+    const st = await sr.json();
+    document.getElementById('tuneStatus').innerText = st.message;
+    if (st.last_result) {
+      const pre = document.getElementById('tuneJson');
+      pre.innerText = JSON.stringify(st.last_result, null, 2);
+      pre.style.display = 'block';
+    }
+    if (!st.running) {
+      clearInterval(pollTimer);
+      btn.disabled = false;
+      if (st.saved_name) refreshStatus(st.saved_name);
+    }
+  }, 800);
+}
 </script>
 </body>
 </html>
@@ -272,35 +698,35 @@ def _launch_tornado_fallback_server(
     default_checkpoint: Optional[str] = None,
     open_browser: bool = True,
 ) -> None:
-    """Launch async Tornado HTML5 Web App (binding INSIDE the active asyncio event loop)."""
     import tornado.httpserver
-    import tornado.ioloop
     import tornado.web
 
     ensure_data_directories()
     actual_port = _find_available_port(host, port)
     prof_preview = get_hardware_profile("auto")
-    ckpt_preview = select_default_checkpoint(
-        prof_preview,
-        Path(default_checkpoint) if default_checkpoint else None,
-    )
 
     class IndexHandler(tornado.web.RequestHandler):
         def get(self) -> None:
             self.set_header("Content-Type", "text/html; charset=utf-8")
-            self.write(_FALLBACK_HTML)
+            self.write(_LOCAL_STUDIO_HTML)
 
     class StatusHandler(tornado.web.RequestHandler):
         def get(self) -> None:
             self.set_header("Content-Type", "application/json")
+            ckpt_p = select_default_checkpoint(
+                prof_preview,
+                Path(default_checkpoint) if default_checkpoint else None,
+            )
             self.write(
                 json.dumps(
                     {
                         "status": "ok",
                         "profile": prof_preview.name,
                         "device_label": prof_preview.device_label,
-                        "checkpoint_loaded": ckpt_preview is not None,
-                        "checkpoint_name": ckpt_preview.name if ckpt_preview is not None else "none",
+                        "checkpoint_loaded": ckpt_p is not None,
+                        "checkpoint_name": ckpt_p.name if ckpt_p is not None else "none",
+                        "checkpoints": _checkpoint_choices(default_checkpoint),
+                        "tubes_stats": get_tubes_dataset_stats(TUBES_DIR),
                     }
                 )
             )
@@ -316,15 +742,26 @@ def _launch_tornado_fallback_server(
 
             file_info = files[0]
             suffix = Path(file_info["filename"]).suffix or ".mp4"
+            ckpt_choice = self.get_body_argument("checkpoint", default_checkpoint or "auto")
             profile_choice = self.get_body_argument("profile", "auto")
-            sensitivity = float(self.get_body_argument("sensitivity", "0.50"))
+            detector_choice = self.get_body_argument("detector", "basketball_yolo11s")
+            start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
+            end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
+            sensitivity = float(self.get_body_argument("sensitivity", "0.50") or 0.50)
+            cb_bias = float(self.get_body_argument("charge_block_bias", "0.0") or 0.0)
+            temp_val = float(self.get_body_argument("temperature", "0.0") or 0.0)
+            swap_teams = self.get_body_argument("swap_teams", "0") == "1"
+            spot_on = self.get_body_argument("spot_on", "1") == "1"
+            boxes_on = self.get_body_argument("boxes_on", "1") == "1"
+            hud_on = self.get_body_argument("hud_on", "1") == "1"
+            play_speed = float(self.get_body_argument("playback_speed", "1.0") or 1.0)
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(file_info["body"])
                 tmp_in = Path(tmp.name)
 
             def _run_sync() -> Dict[str, Any]:
-                engine = _get_cached_engine(profile_choice, default_checkpoint)
+                engine = _get_cached_engine(profile_choice, detector_choice, ckpt_choice)
                 out_name = f"web_{uuid.uuid4().hex[:8]}_ai_ref.mp4"
                 out_path = ANNOTATED_DIR / out_name
                 ruling = engine.evaluate_video(
@@ -332,6 +769,15 @@ def _launch_tornado_fallback_server(
                     render_annotated=True,
                     output_video_path=out_path,
                     foul_sensitivity=sensitivity,
+                    charge_block_bias=cb_bias,
+                    temperature_override=(temp_val if temp_val > 0.05 else None),
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    swap_teams=swap_teams,
+                    show_ball_spotlight=spot_on,
+                    show_player_boxes=boxes_on,
+                    show_hud=hud_on,
+                    playback_speed=play_speed,
                 )
                 return {"out_name": out_name, "ruling": ruling.to_dict()}
 
@@ -355,11 +801,146 @@ def _launch_tornado_fallback_server(
             finally:
                 tmp_in.unlink(missing_ok=True)
 
+    class AddSampleHandler(tornado.web.RequestHandler):
+        async def post(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            files = self.request.files.get("video")
+            if not files:
+                self.set_status(400)
+                self.write(json.dumps({"error": "No video uploaded."}))
+                return
+            file_info = files[0]
+            suffix = Path(file_info["filename"]).suffix or ".mp4"
+            cls_id = int(self.get_body_argument("class_id", "1"))
+            start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
+            end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
+            swap_teams = self.get_body_argument("swap_teams", "0") == "1"
+
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(file_info["body"])
+                tmp_in = Path(tmp.name)
+
+            try:
+                loop = asyncio.get_running_loop()
+                res = await loop.run_in_executor(
+                    None,
+                    lambda: add_labeled_clip_for_tuning(
+                        video_path=tmp_in,
+                        class_id=cls_id,
+                        profile=prof_preview,
+                        start_sec=start_sec,
+                        end_sec=end_sec,
+                        swap_teams=swap_teams,
+                    ),
+                )
+                self.write(json.dumps(res))
+            except Exception as exc:
+                self.set_status(500)
+                self.write(json.dumps({"error": str(exc)}))
+            finally:
+                tmp_in.unlink(missing_ok=True)
+
+    class SeedDemoHandler(tornado.web.RequestHandler):
+        async def post(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            loop = asyncio.get_running_loop()
+            cnt = await loop.run_in_executor(
+                None,
+                lambda: generate_synthetic_demo_tubes(num_samples_per_class=8, output_dir=TUBES_DIR),
+            )
+            self.write(json.dumps({"created": cnt, "stats": get_tubes_dataset_stats(TUBES_DIR)}))
+
+    class TuneHandler(tornado.web.RequestHandler):
+        def post(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            with _TUNE_LOCK:
+                if _TUNE_STATE["running"]:
+                    self.set_status(409)
+                    self.write(json.dumps({"error": "A tuning run is already in progress."}))
+                    return
+                params = json.loads(self.request.body.decode("utf-8") or "{}")
+                _TUNE_STATE["running"] = True
+                _TUNE_STATE["error"] = None
+                _TUNE_STATE["last_result"] = None
+                _TUNE_STATE["saved_name"] = None
+                _TUNE_STATE["message"] = "Initializing model & dataset..."
+
+            def _bg_train() -> None:
+                try:
+                    stats = get_tubes_dataset_stats(TUBES_DIR)
+                    if stats["total_tubes"] < 3:
+                        _TUNE_STATE["message"] = "No tubes found — generating synthetic 3-class tubes first..."
+                        generate_synthetic_demo_tubes(num_samples_per_class=8, output_dir=TUBES_DIR)
+
+                    arch = str(params.get("backbone_arch") or "swin3d_s")
+                    bmode = str(params.get("backbone_mode") or "frozen_cached")
+                    epochs = int(params.get("epochs") or 8)
+                    lr = float(params.get("lr") or 3e-4)
+                    gamma = float(params.get("focal_gamma") or 1.5)
+                    drop = float(params.get("dropout") or 0.35)
+                    raw_name = Path(str(params.get("save_name") or "tuned_ai_ref.pt").strip()).name
+                    if not raw_name.endswith(".pt"):
+                        raw_name += ".pt"
+
+                    prof = get_hardware_profile("auto", backbone_arch=arch)
+                    configure_runtime_environment(prof)
+                    init_ckpt = select_default_checkpoint(prof) if params.get("init_mode") == "warm" else None
+
+                    def _on_epoch(rec: Dict[str, Any]) -> None:
+                        _TUNE_STATE["message"] = (
+                            f"Epoch {rec['epoch']}/{rec['total_epochs']} | "
+                            f"Train Loss: {rec['train_loss']:.4f} | Val Acc: {rec['val_acc'] * 100:.1f}% | "
+                            f"Val Macro-F1: {rec['val_macro_f1']:.3f}"
+                        )
+                        _TUNE_STATE["last_result"] = rec
+
+                    out = train_ai_referee(
+                        profile=prof,
+                        tubes_dir=TUBES_DIR,
+                        checkpoint_path=WEIGHTS_DIR / raw_name,
+                        local_lite_path=None,
+                        init_from_checkpoint=init_ckpt,
+                        epochs=epochs,
+                        learning_rate=lr,
+                        backbone_arch=arch,
+                        backbone_mode=bmode,
+                        focal_gamma=gamma,
+                        dropout=drop,
+                        progress_callback=_on_epoch,
+                    )
+                    _invalidate_engine_cache()
+                    bm = out["best_metrics"]
+                    _TUNE_STATE["last_result"] = out
+                    _TUNE_STATE["saved_name"] = raw_name
+                    _TUNE_STATE["message"] = (
+                        f"Completed! Saved weights/{raw_name} (Best Acc: {bm.get('val_acc', 0) * 100:.1f}%, "
+                        f"Macro-F1: {bm.get('val_macro_f1', 0):.3f}) — active in Tab 1!"
+                    )
+                except Exception as exc:
+                    logger.exception("Background tuning failed")
+                    _TUNE_STATE["error"] = str(exc)
+                    _TUNE_STATE["message"] = f"Tuning error: {exc}"
+                finally:
+                    with _TUNE_LOCK:
+                        _TUNE_STATE["running"] = False
+
+            threading.Thread(target=_bg_train, daemon=True).start()
+            self.write(json.dumps({"started": True}))
+
+    class TuneStatusHandler(tornado.web.RequestHandler):
+        def get(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps(_TUNE_STATE))
+
     app = tornado.web.Application(
         [
             (r"/", IndexHandler),
             (r"/api/status", StatusHandler),
             (r"/api/evaluate", EvaluateHandler),
+            (r"/api/add_sample", AddSampleHandler),
+            (r"/api/seed_demo", SeedDemoHandler),
+            (r"/api/tune", TuneHandler),
+            (r"/api/tune_status", TuneStatusHandler),
             (r"/annotated/(.*)", tornado.web.StaticFileHandler, {"path": str(ANNOTATED_DIR)}),
         ]
     )
@@ -368,11 +949,11 @@ def _launch_tornado_fallback_server(
     url = f"http://{url_host}:{actual_port}"
 
     async def _serve_forever() -> None:
-        # Must bind `server.listen()` INSIDE the running asyncio loop on Python 3.9+ / Tornado 6.5!
         server = tornado.httpserver.HTTPServer(app, max_buffer_size=512 * 1024 * 1024)
         server.listen(actual_port, address=host)
-        ckpt_msg = ckpt_preview.name if ckpt_preview is not None else "Kinetics-400 baseline"
-        logger.info("AI Referee Web UI live at %s | Model: %s | Device: %s", url, ckpt_msg, prof_preview.device_label)
+        ckpt_p = select_default_checkpoint(prof_preview)
+        ckpt_msg = ckpt_p.name if ckpt_p is not None else "Pretrained Baseline"
+        logger.info("AI Referee Studio live at %s | Model: %s | Device: %s", url, ckpt_msg, prof_preview.device_label)
         if open_browser and not is_running_in_colab():
             try:
                 webbrowser.open(url)
@@ -383,7 +964,7 @@ def _launch_tornado_fallback_server(
     try:
         asyncio.run(_serve_forever())
     except KeyboardInterrupt:
-        logger.info("Shutting down AI Referee Web UI.")
+        logger.info("Shutting down AI Referee Studio.")
 
 
 def launch_web_app(
@@ -393,7 +974,6 @@ def launch_web_app(
     checkpoint_path: Optional[str] = None,
     open_browser: bool = True,
 ) -> None:
-    """Launch Gradio Web UI if installed, or run the built-in async Tornado Local Web App."""
     ensure_data_directories()
     in_colab = is_running_in_colab()
     use_share = in_colab if share is None else bool(share)
@@ -414,7 +994,7 @@ def launch_web_app(
             inbrowser=(open_browser and not in_colab),
         )
     except ImportError:
-        logger.info("Launching built-in AI Referee Local Web App...")
+        logger.info("Launching built-in AI Referee Studio Web App...")
         _launch_tornado_fallback_server(
             host=host,
             port=port,

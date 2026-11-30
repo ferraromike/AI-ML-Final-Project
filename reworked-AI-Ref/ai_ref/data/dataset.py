@@ -1,9 +1,10 @@
-"""PyTorch Dataset, Kinetics normalization, video augmentations, and stratified DataLoaders."""
+"""PyTorch Dataset, Backbone-aware normalization, and Group-Stratified DataLoaders."""
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -14,11 +15,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from ai_ref.constants import (
-     DEFAULT_TUBE_FRAMES,
+    DEFAULT_TUBE_FRAMES,
     KINETICS_MEAN,
     KINETICS_STD,
     NUM_CLASSES,
     ROLE_KINEMATIC_DIM,
+    SWIN3D_MEAN,
+    SWIN3D_STD,
     TUBES_DIR,
     resolve_path,
 )
@@ -30,10 +33,11 @@ logger = logging.getLogger("ai_ref.data.dataset")
 def normalize_rgb_tube(
     rgb_tube: torch.Tensor,
     target_size: Optional[int] = None,
+    backbone_arch: str = "swin3d_s",
 ) -> torch.Tensor:
     """
-    Convert a `(3, T, H, W)` uint8 or float `[0, 1]` RGB tube into a Kinetics-400 normalized
-    `float32` tensor `(3, T, target_size, target_size)`.
+    Convert a `(3, T, H, W)` uint8 or float `[0, 1]` RGB tube into a normalized `float32`
+    tensor using exact pretrained statistics (`SWIN3D_MEAN/STD` or `KINETICS_MEAN/STD`).
     """
     if rgb_tube.dtype == torch.uint8:
         x = rgb_tube.float().div(255.0)
@@ -43,7 +47,6 @@ def normalize_rgb_tube(
             x = x.div(255.0)
 
     if target_size is not None and (x.shape[-2] != target_size or x.shape[-1] != target_size):
-        # Reshape `(3, T, H, W)` -> `(T, 3, H, W)` for fast 2D bilinear resize
         x_tchw = x.permute(1, 0, 2, 3)
         x_resized = F.interpolate(
             x_tchw,
@@ -53,24 +56,22 @@ def normalize_rgb_tube(
         )
         x = x_resized.permute(1, 0, 2, 3).contiguous()
 
-    mean = torch.tensor(KINETICS_MEAN, dtype=x.dtype, device=x.device).view(3, 1, 1, 1)
-    std = torch.tensor(KINETICS_STD, dtype=x.dtype, device=x.device).view(3, 1, 1, 1)
+    use_swin_stats = str(backbone_arch).lower().startswith("swin3d")
+    mean_vals = SWIN3D_MEAN if use_swin_stats else KINETICS_MEAN
+    std_vals = SWIN3D_STD if use_swin_stats else KINETICS_STD
+
+    mean = torch.tensor(mean_vals, dtype=x.dtype, device=x.device).view(3, 1, 1, 1)
+    std = torch.tensor(std_vals, dtype=x.dtype, device=x.device).view(3, 1, 1, 1)
     return (x - mean) / std
 
 
 def augment_rgb_tube_consistent(rgb_float_01: torch.Tensor) -> torch.Tensor:
-    """
-    Apply temporally consistent spatial/photometric augmentations across all `T` frames
-    of a `(3, T, H, W)` float `[0, 1]` action tube.
-    """
     x = rgb_float_01
     _, t_len, h, w = x.shape
 
-    # 1. Random horizontal flip (50%): basketball foul physics are horizontally symmetric
     if torch.rand(1).item() < 0.5:
         x = torch.flip(x, dims=[-1])
 
-    # 2. Random mild zoom-crop (88% - 100% scale) keeping the ball near center
     if torch.rand(1).item() < 0.7 and h >= 32 and w >= 32:
         scale = 0.88 + 0.12 * float(torch.rand(1).item())
         ch = max(16, int(round(h * scale)))
@@ -80,7 +81,6 @@ def augment_rgb_tube_consistent(rgb_float_01: torch.Tensor) -> torch.Tensor:
         cropped = x[:, :, top : top + ch, left : left + cw].permute(1, 0, 2, 3)
         x = F.interpolate(cropped, size=(h, w), mode="bilinear", align_corners=False).permute(1, 0, 2, 3)
 
-    # 3. Temporally consistent brightness & contrast jitter
     if torch.rand(1).item() < 0.6:
         brightness = 0.88 + 0.24 * float(torch.rand(1).item())
         contrast = 0.88 + 0.24 * float(torch.rand(1).item())
@@ -88,7 +88,6 @@ def augment_rgb_tube_consistent(rgb_float_01: torch.Tensor) -> torch.Tensor:
         x = ((x - mean_val) * contrast + mean_val) * brightness
         x = x.clamp(0.0, 1.0)
 
-    # 4. Random single-frame temporal jitter / repetition (15% chance)
     if t_len >= 6 and torch.rand(1).item() < 0.15:
         drop_idx = int(torch.randint(1, t_len - 1, (1,)).item())
         x = x.clone()
@@ -97,10 +96,14 @@ def augment_rgb_tube_consistent(rgb_float_01: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
-def _read_tube_index(pt_files: Sequence[Path]) -> Dict[Path, Tuple[int, str]]:
-    """Read `(class_id, play_id)` from `tubes_manifest.json` when available, falling back to `.pt`."""
+def _infer_base_play_id(play_id: str) -> str:
+    return re.sub(r"_ang\d+$", "", play_id)
+
+
+def _read_tube_index(pt_files: Sequence[Path]) -> Dict[Path, Tuple[int, str, str]]:
+    """Read `(class_id, play_id, base_play_id)` from `tubes_manifest.json` or `.pt`."""
     manifest_cache: Dict[Path, Dict[str, Any]] = {}
-    out: Dict[Path, Tuple[int, str]] = {}
+    out: Dict[Path, Tuple[int, str, str]] = {}
 
     for p in pt_files:
         parent = p.parent
@@ -116,26 +119,43 @@ def _read_tube_index(pt_files: Sequence[Path]) -> Dict[Path, Tuple[int, str]]:
 
         entry = manifest_cache[parent].get(p.name)
         if isinstance(entry, dict) and "class_id" in entry:
-            out[p] = (int(entry["class_id"]), str(entry.get("play_id") or p.stem))
+            pid = str(entry.get("play_id") or p.stem)
+            bpid = str(entry.get("base_play_id") or _infer_base_play_id(pid))
+            out[p] = (int(entry["class_id"]), pid, bpid)
         else:
             payload = torch.load(p, map_location="cpu", weights_only=False)
-            out[p] = (int(payload.get("class_id", 0)), str(payload.get("play_id") or p.stem))
+            pid = str(payload.get("play_id") or p.stem)
+            bpid = str(payload.get("base_play_id") or _infer_base_play_id(pid))
+            out[p] = (int(payload.get("class_id", 0)), pid, bpid)
 
     return out
 
 
+def harmonize_role_kinematics(raw_kin: Any, target_frames: int = DEFAULT_TUBE_FRAMES) -> torch.Tensor:
+    """Ensure any stored role/pose tensor (`10-D` legacy or `16-D` current) has shape `(T, 16)`."""
+    out = torch.zeros((target_frames, ROLE_KINEMATIC_DIM), dtype=torch.float32)
+    if not isinstance(raw_kin, torch.Tensor) or raw_kin.ndim != 2:
+        return out
+    t_copy = min(target_frames, raw_kin.shape[0])
+    d_copy = min(ROLE_KINEMATIC_DIM, raw_kin.shape[1])
+    out[:t_copy, :d_copy] = raw_kin[:t_copy, :d_copy].float()
+    return out
+
+
 class OnBallActionTubeDataset(Dataset):
-    """Dataset of ball-centered `(3, T, H, W)` action tubes (or cached `512-D` embeddings)."""
+    """Dataset of ball-focused `(3, T, H, W)` tubes + `(T, 16)` Role/Pose kinematics."""
 
     def __init__(
         self,
         pt_files: Sequence[Path],
         target_size: int = 224,
+        backbone_arch: str = "swin3d_s",
         augment: bool = False,
         cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
     ) -> None:
         self.pt_files: List[Path] = list(pt_files)
         self.target_size = target_size
+        self.backbone_arch = backbone_arch
         self.augment = augment
         self.cached_embeddings = cached_embeddings
 
@@ -152,14 +172,8 @@ class OnBallActionTubeDataset(Dataset):
         label = self.labels[idx]
 
         payload = torch.load(pt_path, map_location="cpu", weights_only=False)
-        role_kin = payload.get("role_kinematics")
-        if isinstance(role_kin, torch.Tensor) and role_kin.ndim == 2 and role_kin.shape[-1] == ROLE_KINEMATIC_DIM:
-            role_tensor = role_kin.float()
-        else:
-            role_tensor = torch.zeros((DEFAULT_TUBE_FRAMES, ROLE_KINEMATIC_DIM), dtype=torch.float32)
-
+        role_tensor = harmonize_role_kinematics(payload.get("role_kinematics"))
         if self.augment:
-            # Mild Gaussian noise regularization on kinematic trajectory during training
             role_tensor = role_tensor + 0.02 * torch.randn_like(role_tensor)
 
         if self.cached_embeddings is not None and play_id in self.cached_embeddings:
@@ -167,27 +181,23 @@ class OnBallActionTubeDataset(Dataset):
             return emb, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
         raw_tube: torch.Tensor = payload["rgb_tube"]
-        if raw_tube.dtype == torch.uint8:
-            x = raw_tube.float().div(255.0)
-        else:
-            x = raw_tube.float()
-
+        x = raw_tube.float().div(255.0) if raw_tube.dtype == torch.uint8 else raw_tube.float()
         if self.augment:
             x = augment_rgb_tube_consistent(x)
 
-        norm_tube = normalize_rgb_tube(x, target_size=self.target_size)
+        norm_tube = normalize_rgb_tube(x, target_size=self.target_size, backbone_arch=self.backbone_arch)
         return norm_tube, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
 
 def discover_tube_files(tubes_dir: Path = TUBES_DIR, max_samples: int = 0) -> List[Path]:
-    """Discover preprocessed `.pt` tube files while strictly excluding `data/test/` stems and caches."""
     resolved = resolve_path(tubes_dir)
     if not resolved.exists():
         return []
     test_stems = get_isolated_test_stems()
     files: List[Path] = []
     for f in sorted(resolved.glob("*.pt")):
-        if "cache" in f.stem.lower() or f.stem in test_stems:
+        base_stem = _infer_base_play_id(f.stem)
+        if "cache" in f.stem.lower() or f.stem in test_stems or base_stem in test_stems:
             continue
         files.append(f)
     if max_samples > 0:
@@ -200,34 +210,44 @@ def stratified_train_val_split(
     val_ratio: float = 0.20,
     seed: int = 42,
 ) -> Tuple[List[Path], List[Path]]:
-    """Split `.pt` action tube files into stratified train and validation subsets."""
+    """
+    Leakage-proof group-stratified split: groups multi-angle tubes by `base_play_id`
+    so multiple replay angles of the same NBA play never straddle train and validation!
+    """
     rng = np.random.default_rng(seed)
     idx_map = _read_tube_index(pt_files)
-    by_class: Dict[int, List[Path]] = {c: [] for c in range(NUM_CLASSES)}
+
+    groups_by_class: Dict[int, Dict[str, List[Path]]] = {c: {} for c in range(NUM_CLASSES)}
     for p in pt_files:
-        cid = idx_map[p][0]
-        by_class.setdefault(cid, []).append(p)
+        cid, _, bpid = idx_map[p]
+        groups_by_class.setdefault(cid, {}).setdefault(bpid, []).append(p)
 
     train_files: List[Path] = []
     val_files: List[Path] = []
-    for cid, bucket in by_class.items():
-        if not bucket:
+    for cid, grp_dict in groups_by_class.items():
+        grp_keys = list(grp_dict.keys())
+        if not grp_keys:
             continue
-        perm = list(rng.permutation(len(bucket)))
-        shuffled = [bucket[i] for i in perm]
-        if len(shuffled) == 1:
-            train_files.extend(shuffled)
+        perm = list(rng.permutation(len(grp_keys)))
+        shuffled_keys = [grp_keys[i] for i in perm]
+        if len(shuffled_keys) == 1:
+            for p in grp_dict[shuffled_keys[0]]:
+                train_files.append(p)
             continue
-        n_val = max(1, int(round(len(shuffled) * val_ratio)))
-        n_val = min(n_val, len(shuffled) - 1)
-        val_files.extend(shuffled[:n_val])
-        train_files.extend(shuffled[n_val:])
+        n_val = max(1, int(round(len(shuffled_keys) * val_ratio)))
+        n_val = min(n_val, len(shuffled_keys) - 1)
+        for k in shuffled_keys[:n_val]:
+            val_files.extend(grp_dict[k])
+        for k in shuffled_keys[n_val:]:
+            train_files.extend(grp_dict[k])
+
+    if not val_files and len(train_files) >= 2:
+        val_files.append(train_files.pop(-1))
 
     return train_files, val_files
 
 
 def compute_class_weights(labels: Sequence[int]) -> torch.Tensor:
-    """Compute inverse-frequency normalized weights across the 3 classes."""
     counts = Counter(int(y) for y in labels)
     total = max(1, len(labels))
     weights = []
@@ -244,19 +264,21 @@ def build_dataloaders(
     val_files: Sequence[Path],
     target_size: int,
     batch_size: int,
+    backbone_arch: str = "swin3d_s",
     num_workers: int = 0,
     cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Tuple[DataLoader, DataLoader, torch.Tensor]:
-    """Create class-balanced training DataLoader, validation DataLoader, and class weight tensor."""
     train_ds = OnBallActionTubeDataset(
         train_files,
         target_size=target_size,
+        backbone_arch=backbone_arch,
         augment=(cached_embeddings is None),
         cached_embeddings=cached_embeddings,
     )
     val_ds = OnBallActionTubeDataset(
         val_files,
         target_size=target_size,
+        backbone_arch=backbone_arch,
         augment=False,
         cached_embeddings=cached_embeddings,
     )
