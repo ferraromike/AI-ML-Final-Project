@@ -26,12 +26,16 @@ $$
 2. **Handler-Cluster Fallback**: When YOLO has no direct ball detection, the tracker locates the tightest two-player contest cluster within $1.25 \times h_{\text{player}}$ near $\hat{\mathbf{x}}_{k|k-1}$ and performs a high-variance Kalman measurement update (`source = "handler_cluster"`).
 3. **Shot-Bounded Zero-Phase Smoothing**: Hard camera cuts are detected via HSV histogram correlation ($\rho < 0.55$). Within each shot segment, forward-backward exponential moving average smoothing eliminates crop jitter without blending across camera cuts.
 
-### 2.3 On-Ball Contact Scoring & Tube Cropping
-For players within $R_{\text{onball}} = 1.65 \times h_{\text{median}}$ of $(b_x, b_y)$, a per-frame contact intensity score $S_t \in [0, 1]$ combines inter-player proximity, bounding-box IoU, and ball tightness. Around peak contact $t_{\text{peak}} = \arg\max_t S_t$, a square window of side $L = \text{clip}(2.65 \, h_{\text{median}}, 0.30 H, 0.92 H)$ is cropped across $T = 16$ frames (`1.35s` span) and resized to `(3, 16, S, S)`.
+### 2.3 Offense vs. Defense Team Disambiguation (`K=2` CIE LAB Jersey Clustering + Possession Voting)
+To prevent the AI Referee from confusing `defensive_foul` (e.g., blocking/reach-in) with `offensive_foul` (e.g., charge/push-off), `BallCentricTracker` explicitly identifies which team has the ball:
+1. **Jersey Signature Clustering**: Extracts upper-torso jersey colors in illumination-invariant **CIE LAB** space, filters out grey/black referee uniforms, and clusters court players into **Team 0** and **Team 1** via 2-Means.
+2. **Ball-Possession Voting**: Accumulates hand-to-ball proximity votes weighted by ball detection confidence across active shot frames. The team controlling the ball is locked as **OFFENSE** (Gold HUD tag), and the contesting team is locked as **DEFENSE** (Cyan HUD tag).
+3. **10-D Offense/Defense Role Kinematics**: Computes per-frame role-assigned physics `(T=16, 10)` (`offense_ball_dist`, `defense_ball_dist`, `handler_defender_iou`, `handler_defender_dist`, `offense_speed`, `defense_speed`, `closing_velocity`, `defender_stationary_score`, `offense_into_defense_alignment`, `vertical_contest_diff`), directly capturing whether the defender was **set/stationary in Legal Guarding Position** prior to impact.
+4. **Tight Ball-Focused Cropping**: Crops a tight `2.05x` player-height square strictly centered on the basketball `(bx[t], by[t])`, excluding off-ball background players and dead-ball camera cuts.
 
 ---
 
-## 3. Stage 3: Pretrained Kinetics-400 `R(2+1)D-18` (`ai_ref/models/r2plus1d_referee.py`)
+## 3. Stage 3: Pretrained `R(2+1)D-18` + `OffenseDefenseRoleEncoder` (`ai_ref/models/r2plus1d_referee.py`)
 
 ### 3.1 (2+1)D Factorized Spatiotemporal Convolutions
 Standard 3D convolutions ($k_t \times k_h \times k_w$) are parameter-heavy and prone to overfitting on sports datasets. `R(2+1)D-18` factorizes each 3D block into:

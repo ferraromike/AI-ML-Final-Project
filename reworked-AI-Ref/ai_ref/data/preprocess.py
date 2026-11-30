@@ -15,6 +15,7 @@ from ai_ref.constants import (
     CLASS_TO_ID,
     ID_TO_CLASS,
     RAW_DIR,
+    ROLE_KINEMATIC_DIM,
     TEST_DIR,
     TUBES_DIR,
     UNIFIED_METADATA_CSV,
@@ -118,12 +119,30 @@ def generate_synthetic_demo_tubes(
                 canvas[mask] = [245, 120, 25]
 
             tube_tensor = torch.from_numpy(frames).permute(3, 0, 1, 2).contiguous()
+            # Synthesize class-distinct Offense vs Defense role kinematics (T, 10)
+            role_kin = torch.zeros((tube_frames, ROLE_KINEMATIC_DIM), dtype=torch.float32)
+            if class_id == 0:
+                role_kin[:, 3] = 0.75  # Legal separation
+                role_kin[:, 7] = 0.65  # Controlled defender speed
+            elif class_id == 1:
+                role_kin[:, 2] = 0.35  # High overlap
+                role_kin[:, 5] = 0.85  # High defender lunging speed
+                role_kin[:, 7] = 0.12  # Defender NOT stationary
+            else:
+                role_kin[:, 2] = 0.40  # High collision overlap
+                role_kin[:, 4] = 0.90  # High offensive barreling speed
+                role_kin[:, 7] = 0.95  # Defender planted & stationary (Charge!)
+                role_kin[:, 8] = 0.92  # Offense moving straight into defender torso
+
             payload = {
                 "play_id": play_id,
                 "source": "synthetic_demo",
                 "class_id": int(class_id),
                 "class_name": class_name,
                 "rgb_tube": tube_tensor,  # uint8 (3, T, H, W)
+                "role_kinematics": role_kin,  # float32 (T, 10)
+                "offense_team_color": "Blue",
+                "defense_team_color": "White",
                 "peak_frame_idx": tube_frames // 2,
                 "peak_contact_score": 0.78 if class_id > 0 else 0.42,
                 "ball_detection_rate": 1.0,
@@ -231,12 +250,13 @@ def preprocess_onball_videos(
         vpath: Path = row["_resolved_video"]
         try:
             track_res = tracker.analyze_video(vpath)
-            if track_res.peak_contact_score < min_contact_score:
+            # Visual On-Ball Verification Gate: reject clips with no tracked ball or zero on-ball contest
+            if track_res.peak_contact_score < min_contact_score or track_res.ball_detection_rate <= 0.02:
                 logger.debug(
-                    "Skipping %s (peak on-ball contact %.3f < %.3f)",
+                    "Skipping non-onball/low-visibility clip %s (contact=%.3f, ball_rate=%.3f)",
                     pid,
                     track_res.peak_contact_score,
-                    min_contact_score,
+                    track_res.ball_detection_rate,
                 )
                 skipped += 1
                 if has_tqdm:
@@ -249,6 +269,11 @@ def preprocess_onball_videos(
                 center_frame=track_res.peak_frame_idx,
                 tube_frames=profile.tube_frames,
                 tube_size=profile.tube_size,
+            )
+            role_kin = tracker.extract_role_kinematics_sequence(
+                track_res,
+                center_frame=track_res.peak_frame_idx,
+                tube_frames=profile.tube_frames,
             )
 
             cls_id = int(row.get("class_id", 0))
@@ -263,6 +288,9 @@ def preprocess_onball_videos(
                 "player_disadvantaged": str(row.get("player_disadvantaged") or ""),
                 "raw_call_type": str(row.get("raw_call_type") or ""),
                 "rgb_tube": rgb_tube,  # uint8 (3, T, H, W)
+                "role_kinematics": role_kin,  # float32 (T, 10)
+                "offense_team_color": track_res.offense_team_color,
+                "defense_team_color": track_res.defense_team_color,
                 "peak_frame_idx": int(track_res.peak_frame_idx),
                 "peak_timestamp_sec": float(track_res.peak_timestamp_sec),
                 "peak_contact_score": float(track_res.peak_contact_score),

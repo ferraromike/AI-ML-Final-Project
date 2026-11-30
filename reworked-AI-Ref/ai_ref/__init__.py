@@ -1,5 +1,9 @@
 """AI Referee (`ai_ref`): Ball-Centric On-Ball Foul Detection with YOLO + Pretrained R(2+1)D-18."""
 
+import warnings
+
+warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*")
+
 from ai_ref.constants import (
     CLASS_DISPLAY_NAMES,
     CLASS_NAMES,

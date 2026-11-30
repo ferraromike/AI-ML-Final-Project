@@ -55,6 +55,9 @@ CLASS_BGR_COLORS: Dict[int, Tuple[int, int, int]] = {
     2: (30, 155, 255),   # Vivid amber-orange (offensive foul / charge)
 }
 
+OFFENSE_PLAYER_BGR: Tuple[int, int, int] = (0, 205, 255)   # Bright gold for Offense (ball-handler)
+DEFENSE_PLAYER_BGR: Tuple[int, int, int] = (255, 195, 45)  # Crisp cyan-blue for Defense (primary defender)
+
 # Hex colors for Web UI & Matplotlib charts
 CLASS_HEX_COLORS: Dict[int, str] = {
     0: "#41d250",
@@ -63,7 +66,7 @@ CLASS_HEX_COLORS: Dict[int, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Pretrained Kinetics-400 R(2+1)D-18 Specifications
+# Pretrained Kinetics-400 R(2+1)D-18 + Offense/Defense Role Kinematics
 # ---------------------------------------------------------------------------
 KINETICS_MEAN: Tuple[float, float, float] = (0.43216, 0.394666, 0.37645)
 KINETICS_STD: Tuple[float, float, float] = (0.22803, 0.22145, 0.216989)
@@ -72,6 +75,21 @@ DEFAULT_TUBE_FRAMES: int = 16
 COLAB_T4_TUBE_SIZE: int = 224
 LOCAL_LITE_TUBE_SIZE: int = 112
 VIDEO_EMBEDDING_DIM: int = 512
+
+ROLE_KINEMATIC_FEATURES: Tuple[str, ...] = (
+    "offense_ball_dist",
+    "defense_ball_dist",
+    "handler_defender_iou",
+    "handler_defender_dist",
+    "offense_speed",
+    "defense_speed",
+    "closing_velocity",
+    "defender_stationary_score",
+    "offense_into_defense_alignment",
+    "vertical_contest_diff",
+)
+ROLE_KINEMATIC_DIM: int = len(ROLE_KINEMATIC_FEATURES)
+ROLE_EMBEDDING_DIM: int = 128
 
 # COCO Class IDs used by Ultralytics YOLO
 COCO_PERSON_CLASS_ID: int = 0

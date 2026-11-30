@@ -166,7 +166,7 @@ def train_ai_referee(
     criterion = MultiClassFocalLoss(class_weights=class_weights.to(device), gamma=1.5, label_smoothing=0.05)
 
     param_groups = model.get_parameter_groups(lr=lr, backbone_lr_scale=profile.backbone_lr_scale)
-    optimizer = torch.optim.AdamW(param_groups, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=2e-2)
 
     # Cosine annealing with 10% linear warmup
     warmup_epochs = max(1, int(round(0.10 * num_epochs)))
@@ -206,12 +206,13 @@ def train_ai_referee(
         running_loss = 0.0
         n_batches = 0
 
-        for step, (inputs, targets, _) in enumerate(train_loader, start=1):
+        for step, (inputs, role_kin, targets, _) in enumerate(train_loader, start=1):
             inputs = inputs.to(device, non_blocking=True)
+            role_kin = role_kin.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
 
             with torch.amp.autocast(device_type="cuda" if use_cuda_amp else "cpu", enabled=use_cuda_amp):
-                logits = model(inputs)
+                logits = model(inputs, role_kinematics=role_kin)
                 loss = criterion(logits, targets) / accum
 
             if use_cuda_amp:
@@ -244,11 +245,12 @@ def train_ai_referee(
         val_targets_list: List[torch.Tensor] = []
 
         with torch.no_grad():
-            for inputs, targets, _ in val_loader:
+            for inputs, role_kin, targets, _ in val_loader:
                 inputs = inputs.to(device, non_blocking=True)
+                role_kin = role_kin.to(device, non_blocking=True)
                 targets = targets.to(device, non_blocking=True)
                 with torch.amp.autocast(device_type="cuda" if use_cuda_amp else "cpu", enabled=use_cuda_amp):
-                    logits = model(inputs)
+                    logits = model(inputs, role_kinematics=role_kin)
                     v_loss = criterion(logits, targets)
                 val_loss_sum += float(v_loss.item())
                 val_batches += 1

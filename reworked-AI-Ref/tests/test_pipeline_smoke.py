@@ -80,12 +80,18 @@ class TestAIRefereePipeline(unittest.TestCase):
         self.assertTrue(c2.is_onball)
         self.assertEqual(c2.class_id, 2)
 
-        # Excluded off-ball / loose-ball / screen L2M plays
+        # Excluded off-ball / loose-ball / screen / post-up / cutter L2M plays
         excl_screen = classify_l2m_onball_play("Foul: Offensive", "CC", "Player sets an illegal screen at top of key.")
         self.assertFalse(excl_screen.is_onball)
 
         excl_loose = classify_l2m_onball_play("Foul: Loose Ball", "CC", "Contact during the rebound.")
         self.assertFalse(excl_loose.is_onball)
+
+        excl_offball_cut = classify_l2m_onball_play("Foul: Personal", "INC", "Defender holds cutter running across lane.")
+        self.assertFalse(excl_offball_cut.is_onball)
+
+        excl_no_ball_cue = classify_l2m_onball_play("Foul: Personal", "CC", "Player grabs jersey near baseline.")
+        self.assertFalse(excl_no_ball_cue.is_onball)
 
         # Valid & Excluded Replay Archive plays
         r0 = classify_replay_onball_play(
@@ -169,12 +175,16 @@ class TestAIRefereePipeline(unittest.TestCase):
 
             lite_prof = get_hardware_profile("local-lite", device_override="cpu")
 
-            # Verify tracker analyzes clip & crops both 224 and 112 tubes cleanly
+            # Verify tracker analyzes clip, identifies Offense vs Defense teams & crops 112 tube + (16,10) role kinematics
             tracker = BallCentricTracker(profile=lite_prof)
             track_res = tracker.analyze_video(clip_mp4)
             self.assertEqual(track_res.total_frames, 36)
+            self.assertTrue(bool(track_res.offense_team_color))
+            self.assertTrue(bool(track_res.defense_team_color))
             tube_112 = tracker.extract_ball_centered_tube(clip_mp4, track_res, tube_size=112)
+            role_seq = tracker.extract_role_kinematics_sequence(track_res)
             self.assertEqual(tuple(tube_112.shape), (3, 16, 112, 112))
+            self.assertEqual(tuple(role_seq.shape), (16, 10))
             self.assertEqual(tube_112.dtype, torch.uint8)
 
             # Generate synthetic 3-class tubes & run 2-epoch training
@@ -216,6 +226,85 @@ class TestAIRefereePipeline(unittest.TestCase):
             check=True,
         )
         self.assertIn('"name": "local-lite"', proc.stdout)
+
+    def test_live_local_web_app_http_roundtrip(self) -> None:
+        import json
+        import socket
+        import time
+        import urllib.request
+
+        # Pick an unused ephemeral local port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "app.py"), "--host", "127.0.0.1", "--port", str(free_port), "--no-browser"],
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            base_url = f"http://127.0.0.1:{free_port}"
+            ready = False
+            for _ in range(30):
+                try:
+                    with urllib.request.urlopen(f"{base_url}/api/status", timeout=1.0) as resp:
+                        if resp.status == 200:
+                            status_data = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(status_data["status"], "ok")
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.25)
+            self.assertTrue(ready, "Local Web App failed to respond on /api/status")
+
+            # Upload a synthetic basketball MP4 to POST /api/evaluate and verify H.264 video response
+            with tempfile.TemporaryDirectory() as tmp:
+                clip_path = _write_synthetic_basketball_mp4(Path(tmp) / "upload_test.mp4", num_frames=20)
+                boundary = "----AIRefTestBoundary987654"
+                body = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="profile"\r\n\r\nlocal-lite\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="sensitivity"\r\n\r\n0.50\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="video"; filename="upload_test.mp4"\r\n'
+                    f"Content-Type: video/mp4\r\n\r\n"
+                ).encode("utf-8") + clip_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+                req = urllib.request.Request(
+                    f"{base_url}/api/evaluate",
+                    data=body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=45.0) as eval_resp:
+                    self.assertEqual(eval_resp.status, 200)
+                    payload = json.loads(eval_resp.read().decode("utf-8"))
+                    self.assertIn("ruling", payload)
+                    self.assertIn("video_url", payload)
+                    self.assertIn("offense_team", payload["ruling"])
+                    self.assertIn("defense_team", payload["ruling"])
+
+                with urllib.request.urlopen(f"{base_url}{payload['video_url']}", timeout=10.0) as vid_resp:
+                    self.assertEqual(vid_resp.status, 200)
+                    vid_bytes = vid_resp.read()
+                    self.assertGreater(len(vid_bytes), 1024)
+
+                # Clean up generated web test video so data/annotated stays clean
+                rendered = Path(payload["ruling"]["annotated_video_path"])
+                rendered.unlink(missing_ok=True)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

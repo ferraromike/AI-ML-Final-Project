@@ -201,10 +201,10 @@ def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0)
 
 
 def scrape_replay_onball_metadata(
-    seasons: Sequence[str] = ("2026-27", "2025-26"),
-    max_inspect: int = 300,
+    seasons: Sequence[str] = ("2026-27", "2025-26", "2024-25", "2023-24"),
+    max_inspect: int = 600,
     quality: str = "hd",
-    rss_pages: int = 15,
+    rss_pages: int = 25,
     workers: int = 6,
     output_csv: Optional[Path] = REPLAY_METADATA_CSV,
 ) -> List[Dict[str, Any]]:

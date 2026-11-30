@@ -2,6 +2,7 @@
 
 from ai_ref.models.r2plus1d_referee import (
     BallCentricR2Plus1DReferee,
+    OffenseDefenseRoleEncoder,
     RefereeDecisionHead,
     apply_safe_cpu_dynamic_quantization,
     load_referee_checkpoint,
@@ -10,6 +11,7 @@ from ai_ref.models.r2plus1d_referee import (
 
 __all__ = [
     "BallCentricR2Plus1DReferee",
+    "OffenseDefenseRoleEncoder",
     "RefereeDecisionHead",
     "apply_safe_cpu_dynamic_quantization",
     "load_referee_checkpoint",

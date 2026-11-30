@@ -14,9 +14,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from ai_ref.constants import (
+     DEFAULT_TUBE_FRAMES,
     KINETICS_MEAN,
     KINETICS_STD,
     NUM_CLASSES,
+    ROLE_KINEMATIC_DIM,
     TUBES_DIR,
     resolve_path,
 )
@@ -144,16 +146,26 @@ class OnBallActionTubeDataset(Dataset):
     def __len__(self) -> int:
         return len(self.pt_files)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
         pt_path = self.pt_files[idx]
         play_id = self.play_ids[idx]
         label = self.labels[idx]
 
+        payload = torch.load(pt_path, map_location="cpu", weights_only=False)
+        role_kin = payload.get("role_kinematics")
+        if isinstance(role_kin, torch.Tensor) and role_kin.ndim == 2 and role_kin.shape[-1] == ROLE_KINEMATIC_DIM:
+            role_tensor = role_kin.float()
+        else:
+            role_tensor = torch.zeros((DEFAULT_TUBE_FRAMES, ROLE_KINEMATIC_DIM), dtype=torch.float32)
+
+        if self.augment:
+            # Mild Gaussian noise regularization on kinematic trajectory during training
+            role_tensor = role_tensor + 0.02 * torch.randn_like(role_tensor)
+
         if self.cached_embeddings is not None and play_id in self.cached_embeddings:
             emb = self.cached_embeddings[play_id].float()
-            return emb, torch.tensor(label, dtype=torch.long), play_id
+            return emb, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
-        payload = torch.load(pt_path, map_location="cpu", weights_only=False)
         raw_tube: torch.Tensor = payload["rgb_tube"]
         if raw_tube.dtype == torch.uint8:
             x = raw_tube.float().div(255.0)
@@ -164,7 +176,7 @@ class OnBallActionTubeDataset(Dataset):
             x = augment_rgb_tube_consistent(x)
 
         norm_tube = normalize_rgb_tube(x, target_size=self.target_size)
-        return norm_tube, torch.tensor(label, dtype=torch.long), play_id
+        return norm_tube, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
 
 def discover_tube_files(tubes_dir: Path = TUBES_DIR, max_samples: int = 0) -> List[Path]:

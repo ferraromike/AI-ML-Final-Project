@@ -160,9 +160,9 @@ def get_hardware_profile(
             backbone_mode="partial_finetune" if amp_enabled else "frozen_cached",
             batch_size=8 if amp_enabled else 2,
             accum_steps=2,
-            learning_rate=4e-4,
-            backbone_lr_scale=0.20,
-            epochs=20,
+            learning_rate=3e-4,
+            backbone_lr_scale=0.15,
+            epochs=16,
             num_workers=2 if (amp_enabled and sys.platform.startswith("linux")) else 0,
             opencv_threads=4,
         )

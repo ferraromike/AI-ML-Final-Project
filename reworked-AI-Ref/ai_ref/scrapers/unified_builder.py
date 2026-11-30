@@ -91,12 +91,12 @@ def download_dataset_videos(
 
 
 def build_unified_onball_dataset(
-    l2m_max_games: int = 20,
+    l2m_max_games: int = 25,
     l2m_include_archive: bool = False,
-    replay_seasons: Sequence[str] = ("2026-27", "2025-26"),
-    replay_max_inspect: int = 250,
+    replay_seasons: Sequence[str] = ("2026-27", "2025-26", "2024-25", "2023-24"),
+    replay_max_inspect: int = 600,
     replay_quality: str = "hd",
-    max_download_clips: int = 120,
+    max_download_clips: int = 180,
     download_videos: bool = True,
     workers: int = 6,
     output_csv: Path = UNIFIED_METADATA_CSV,
