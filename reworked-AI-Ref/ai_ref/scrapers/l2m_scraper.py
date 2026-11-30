@@ -1,0 +1,382 @@
+"""Fresh NBA Last Two Minute (L2M) Report Scraper strictly targeting on-ball foul plays."""
+
+from __future__ import annotations
+
+import html
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from ai_ref.constants import L2M_METADATA_CSV, UNIFIED_METADATA_COLUMNS
+from ai_ref.scrapers.http_utils import (
+    OFFICIAL_NBA_HEADERS,
+    build_http_session,
+    decode_json_bom_safe,
+    normalize_game_id,
+    write_rows_to_csv,
+)
+from ai_ref.scrapers.onball_filter import classify_l2m_onball_play
+
+try:
+    from bs4 import BeautifulSoup
+
+    HAS_BS4 = True
+except ImportError:
+    BeautifulSoup = None  # type: ignore[assignment]
+    HAS_BS4 = False
+
+logger = logging.getLogger("ai_ref.scrapers.l2m")
+
+DEFAULT_L2M_INDEX_URLS: Tuple[str, ...] = (
+    "https://official.nba.com/2026-27-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/2025-26-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/2024-25-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/nba-officiating-last-two-minute-reports-archive/",
+)
+L2M_JSON_URL_TEMPLATE = "https://official.nba.com/l2m/json/{game_id}.json"
+L2M_HTML_URL_TEMPLATE = "https://official.nba.com/l2m/L2MReport.html?gameId={game_id}"
+L2M_VIDEO_PAGE_TEMPLATE = "https://official.nba.com/last-two-minute-report/?gameNo={game_id}&eventNum={event_id}"
+
+
+def discover_l2m_game_ids(
+    session: Any,
+    index_urls: Sequence[str] = DEFAULT_L2M_INDEX_URLS,
+    max_games: int = 30,
+) -> List[str]:
+    """Discover unique 10-digit NBA game IDs from official L2M index/archive pages."""
+    discovered: List[str] = []
+    seen: Set[str] = set()
+
+    for url in index_urls:
+        try:
+            resp = session.get(url, headers=OFFICIAL_NBA_HEADERS, timeout=15)
+            if resp.status_code >= 400:
+                continue
+            html_body = resp.text
+        except Exception as exc:
+            logger.warning("Could not fetch L2M index %s: %s", url, exc)
+            continue
+
+        if HAS_BS4 and BeautifulSoup is not None:
+            hrefs = [a["href"] for a in BeautifulSoup(html_body, "html.parser").find_all("a", href=True)]
+        else:
+            hrefs = re.findall(r"""href\s*=\s*['"]([^'"]+)['"]""", html_body, flags=re.I)
+
+        for href in hrefs:
+            if "L2MReport.html" not in href and "gameId=" not in href:
+                continue
+            qs = parse_qs(urlparse(href).query)
+            cands = qs.get("gameId") or qs.get("gameid") or []
+            if not cands:
+                m = re.search(r"gameId=(\d+)", href, flags=re.I)
+                if m:
+                    cands = [m.group(1)]
+            for raw_gid in cands:
+                gid = normalize_game_id(raw_gid)
+                if len(gid) == 10 and gid not in seen:
+                    seen.add(gid)
+                    discovered.append(gid)
+                    if 0 < max_games <= len(discovered):
+                        return discovered
+
+    logger.info("Discovered %d L2M game IDs.", len(discovered))
+    return discovered
+
+
+def _fetch_game_l2m_entries(session: Any, game_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Load play entries for a single game via L2M JSON API (with HTML report fallback)."""
+    gid = normalize_game_id(game_id)
+    json_url = L2M_JSON_URL_TEMPLATE.format(game_id=gid)
+    try:
+        resp = session.get(json_url, headers=OFFICIAL_NBA_HEADERS, timeout=12)
+        if resp.status_code == 200:
+            payload = decode_json_bom_safe(resp.content)
+            if isinstance(payload, dict):
+                rows = payload.get("l2m") or payload.get("L2M") or []
+                meta_raw = payload.get("game") or payload.get("Game") or [{}]
+                meta = (
+                    meta_raw[0]
+                    if isinstance(meta_raw, list) and meta_raw
+                    else (meta_raw if isinstance(meta_raw, dict) else {})
+                )
+                if isinstance(rows, list) and rows:
+                    return meta, rows
+    except Exception as exc:
+        logger.debug("L2M JSON fallback for game %s: %s", gid, exc)
+
+    html_url = L2M_HTML_URL_TEMPLATE.format(game_id=gid)
+    try:
+        resp = session.get(html_url, headers=OFFICIAL_NBA_HEADERS, timeout=12)
+        resp.raise_for_status()
+        if HAS_BS4 and BeautifulSoup is not None:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            parsed_rows: List[Dict[str, Any]] = []
+            for tr in soup.find_all("tr"):
+                cells = [td.get_text(strip=True) for td in tr.find_all("td")]
+                if len(cells) >= 6:
+                    ev_id = ""
+                    a_tag = tr.find("a", href=True)
+                    if a_tag:
+                        qs = parse_qs(urlparse(a_tag["href"]).query)
+                        ev_id = (qs.get("eventId") or qs.get("eventNum") or [""])[0]
+                    parsed_rows.append(
+                        {
+                            "PeriodName": cells[0].replace("Period:", "").strip(),
+                            "PCTime": cells[1].replace("Time:", "").strip(),
+                            "CallType": cells[2].replace("Call Type:", "").strip(),
+                            "CP": cells[3].replace("Committing Player:", "").strip(),
+                            "DP": cells[4].replace("Disadvantaged Player:", "").strip(),
+                            "Decision": cells[5].replace("Review Decision:", "").strip(),
+                            "Comment": cells[6] if len(cells) > 6 else "",
+                            "VideolLink": ev_id,
+                        }
+                    )
+            return {"GameId": gid}, parsed_rows
+    except Exception as exc:
+        logger.debug("L2M HTML fallback failed for game %s: %s", gid, exc)
+
+    return {"GameId": gid}, []
+
+
+def _normalize_mp4_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().replace("\\/", "/")
+    if cleaned.startswith("//"):
+        return f"https:{cleaned}"
+    return cleaned
+
+
+def _resolve_l2m_mp4_url(session: Any, game_id: str, raw_video_ref: str) -> str:
+    """
+    Resolve an L2M `VideolLink` / `posId` (`eventNum`) into a direct `.mp4` stream from
+    `official.nba.com/last-two-minute-report/` (avoiding `stats.nba.com`, which blocks
+    Google Colab / cloud datacenter IP ranges with read timeouts).
+    """
+    val = str(raw_video_ref or "").strip()
+    if not val:
+        return ""
+    if ".mp4" in val.lower():
+        return _normalize_mp4_url(val)
+
+    event_id = re.sub(r"\D", "", val)
+    if not event_id:
+        return ""
+
+    gid = normalize_game_id(game_id)
+    page_url = L2M_VIDEO_PAGE_TEMPLATE.format(game_id=gid, event_id=event_id)
+    try:
+        resp = session.get(page_url, headers=OFFICIAL_NBA_HEADERS, timeout=8)
+        if resp.status_code == 200:
+            html_text = resp.text
+            candidates = re.findall(
+                r"""(?:src|href|source)\s*[:=]\s*['"]([^'"]+?\.mp4[^'"]*)['"]""",
+                html_text,
+                flags=re.I,
+            )
+            if not candidates and HAS_BS4 and BeautifulSoup is not None:
+                soup = BeautifulSoup(html_text, "html.parser")
+                for tag in soup.find_all(["video", "source", "a"]):
+                    src = str(tag.get("src") or tag.get("href") or "").strip()
+                    if ".mp4" in src.lower():
+                        candidates.append(src)
+            if not candidates:
+                candidates = re.findall(
+                    r"(?:https?:)?//[^\s'\"<>]+?\.mp4(?:\?[^\s'\"<>]*)?",
+                    html_text,
+                    flags=re.I,
+                )
+
+            if candidates:
+                for cand in candidates:
+                    if any(hq in cand.lower() for hq in ("1509", "1500", "1280", "high")):
+                        return _normalize_mp4_url(cand)
+                return _normalize_mp4_url(candidates[0])
+    except Exception:
+        pass
+
+    return ""
+
+
+def _infer_season_from_game_id(game_id: str) -> str:
+    """Infer NBA season label (e.g. '2026-27') from 10-digit game ID ('0022600196' -> '26' -> '2026-27')."""
+    gid = normalize_game_id(game_id)
+    if len(gid) == 10 and gid[3:5].isdigit():
+        yr = int(gid[3:5])
+        return f"20{yr:02d}-{(yr + 1) % 100:02d}"
+    return ""
+
+
+def scrape_l2m_onball_metadata(
+    max_games: int = 25,
+    include_archive: bool = False,
+    resolve_videos: bool = True,
+    max_resolved_clips: int = 180,
+    workers: int = 8,
+    output_csv: Optional[Path] = L2M_METADATA_CSV,
+) -> List[Dict[str, Any]]:
+    """
+    Scrape NBA L2M reports from scratch, keep strictly ON-BALL foul plays,
+    and map them into the 3-class AI Referee schema using fast `official.nba.com` endpoints.
+    """
+    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(12, workers * 2))
+    urls = list(DEFAULT_L2M_INDEX_URLS if include_archive else DEFAULT_L2M_INDEX_URLS[:2])
+    game_ids = discover_l2m_game_ids(session, index_urls=urls, max_games=max_games)
+
+    pending: List[Dict[str, Any]] = []
+    seen_play_ids: Set[str] = set()
+
+    for gid in game_ids:
+        game_meta, entries = _fetch_game_l2m_entries(session, gid)
+        game_date = str(
+            game_meta.get("GameDateOut")
+            or game_meta.get("GameDate")
+            or game_meta.get("gameDate")
+            or ""
+        ).strip()
+        season = _infer_season_from_game_id(gid)
+
+        for idx, entry in enumerate(entries):
+            raw_call = html.unescape(
+                str(
+                    entry.get("CallType")
+                    or entry.get("call_type")
+                    or entry.get("callType")
+                    or entry.get("Type")
+                    or ""
+                )
+            ).strip()
+            decision_raw = html.unescape(
+                str(
+                    entry.get("CallRatingName")
+                    or entry.get("callRatingName")
+                    or entry.get("CallRating")
+                    or entry.get("Decision")
+                    or entry.get("decision")
+                    or ""
+                )
+            ).strip().upper().rstrip("*")
+            if decision_raw == "NCC":
+                decision_raw = "CNC"
+            elif decision_raw == "NCI":
+                decision_raw = "INC"
+
+            comment = html.unescape(
+                str(
+                    entry.get("Comment")
+                    or entry.get("L2M_Comments")
+                    or entry.get("comment")
+                    or entry.get("Comments")
+                    or entry.get("comments")
+                    or ""
+                )
+            ).strip()
+
+            verdict = classify_l2m_onball_play(raw_call, decision_raw, comment)
+            if not verdict.is_onball or verdict.class_id is None or verdict.class_name is None:
+                continue
+
+            video_ref = str(
+                entry.get("VideolLink")
+                or entry.get("VideoLink")
+                or entry.get("video_event_id")
+                or entry.get("posId")
+                or entry.get("posID")
+                or entry.get("EventNum")
+                or ""
+            ).strip()
+            ev_digits = re.sub(r"\D", "", video_ref) or f"{idx:03d}"
+            play_id = f"l2m_{gid}_{ev_digits}_{idx:02d}"
+            if play_id in seen_play_ids:
+                continue
+            seen_play_ids.add(play_id)
+
+            period = str(entry.get("PeriodName") or entry.get("period_name") or entry.get("Period") or "Q4").strip()
+            clock = str(entry.get("PCTime") or entry.get("pc_time") or entry.get("Time") or "").strip()
+            committing = html.unescape(
+                str(entry.get("CP") or entry.get("committing") or entry.get("CommittingPlayer") or "")
+            ).strip()
+            disadvantaged = html.unescape(
+                str(entry.get("DP") or entry.get("disadvantaged") or entry.get("DisadvantagedPlayer") or "")
+            ).strip()
+            rel_video = f"data/raw/{verdict.class_name}/{play_id}.mp4"
+
+            pending.append(
+                {
+                    "_video_ref": video_ref,
+                    "play_id": play_id,
+                    "source": "l2m",
+                    "game_id": gid,
+                    "season": season,
+                    "game_date": game_date,
+                    "period": period,
+                    "clock": clock,
+                    "player_committing": committing,
+                    "player_disadvantaged": disadvantaged,
+                    "raw_call_type": raw_call,
+                    "review_decision": decision_raw,
+                    "onball_reason": verdict.reason,
+                    "class_id": verdict.class_id,
+                    "class_name": verdict.class_name,
+                    "mp4_url": "",
+                    "video_path": rel_video,
+                    "source_url": L2M_HTML_URL_TEMPLATE.format(game_id=gid),
+                    "description": comment,
+                }
+            )
+
+    # Interleave pending plays by class (0, 1, 2) so resolved videos stay balanced even when capped
+    by_cls: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
+    for r in pending:
+        by_cls.setdefault(int(r["class_id"]), []).append(r)
+    ordered_pending: List[Dict[str, Any]] = []
+    max_bucket = max((len(v) for v in by_cls.values()), default=0)
+    for i in range(max_bucket):
+        for cid in (0, 1, 2):
+            b = by_cls.get(cid, [])
+            if i < len(b):
+                ordered_pending.append(b[i])
+
+    if max_resolved_clips > 0 and resolve_videos:
+        # Inspect at most 1.5x target so games missing clips don't starve final count
+        ordered_pending = ordered_pending[: int(max_resolved_clips * 1.5)]
+
+    collected: List[Dict[str, Any]] = []
+    if resolve_videos and ordered_pending:
+        def _resolve_row(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            mp4 = _resolve_l2m_mp4_url(session, str(item["game_id"]), str(item["_video_ref"]))
+            if not mp4:
+                return None
+            out = dict(item)
+            out.pop("_video_ref", None)
+            out["mp4_url"] = mp4
+            return out
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs = [pool.submit(_resolve_row, r) for r in ordered_pending]
+            try:
+                from tqdm.auto import tqdm
+
+                iterator = tqdm(as_completed(futs), total=len(futs), desc="Resolving L2M video URLs", unit="play")
+            except ImportError:
+                iterator = as_completed(futs)
+
+            for fut in iterator:
+                res_row = fut.result()
+                if res_row is not None:
+                    collected.append(res_row)
+        if max_resolved_clips > 0:
+            collected = collected[:max_resolved_clips]
+        collected.sort(key=lambda r: str(r["play_id"]))
+    else:
+        for item in ordered_pending:
+            out = dict(item)
+            out.pop("_video_ref", None)
+            collected.append(out)
+
+    if output_csv is not None:
+        write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, collected)
+        logger.info("Saved %d on-ball L2M plays -> %s", len(collected), output_csv)
+
+    return collected

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-ref"
+version = "1.0.0"
+description = "Ball-Centric AI Basketball Referee for On-Ball Fouls (YOLO + Pretrained R(2+1)D-18) optimized for Colab T4 and Local-Lite devices."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1.0",
+    "torchvision>=0.16.0",
+    "ultralytics>=8.3.0",
+    "opencv-python-headless>=4.8.0",
+    "numpy>=1.24.0,<3.0.0",
+    "pillow>=10.0.0",
+    "requests>=2.31.0",
+    "beautifulsoup4>=4.12.0",
+    "pandas>=2.0.0",
+    "scikit-learn>=1.3.0",
+    "matplotlib>=3.7.0",
+    "tqdm>=4.66.0",
+    "gradio>=4.44.0",
+]
+
+[project.scripts]
+ai-ref = "ai_ref.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ai_ref*"]
