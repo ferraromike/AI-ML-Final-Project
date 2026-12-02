@@ -161,14 +161,6 @@ def decode_video_scan_frames(
 
     frame_idx = 0
     total_read = 0
-    if start_frame >= 48:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, start_frame - 8))
-        pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
-        if 0 < pos_now <= start_frame:
-            frame_idx = pos_now
-            total_read = pos_now
-        else:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     while True:
         if max_frame_excl > 0 and frame_idx >= max_frame_excl:
             break
@@ -1764,20 +1756,11 @@ class BallCentricTracker:
             for cf in center_frames
         ]
         needed_set = {int(x) for arr in per_window_indices for x in arr}
-        min_f = min(needed_set)
         max_f = max(needed_set)
         decoded_patches_rgb: Dict[int, np.ndarray] = {}
 
         cap = cv2.VideoCapture(str(video_path))
         cur_f = 0
-        if min_f >= 48:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min_f - 8))
-            pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
-            if 0 < pos_now <= min_f:
-                cur_f = pos_now
-            else:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
         last_valid_patch: Optional[np.ndarray] = None
         while cur_f <= max_f:
             if not cap.grab():

@@ -136,7 +136,7 @@ def calibrate_temperature(
     else:
         nlls = per_sample_nll.mean(dim=1)
     best_idx = int(torch.argmin(nlls).item())
-    return float(temps[best_idx].item())
+    return round(float(temps[best_idx].item()), 4)
 
 
 def _unpack_loader_batch(
@@ -481,6 +481,8 @@ def train_ai_referee(
 
             if composite > best_score + 1e-4:
                 best_score = composite
+                live_temp = calibrate_temperature(all_logits, all_targets, class_weights=class_weights)
+                model.temperature.fill_(live_temp)
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_val_logits = all_logits
                 best_val_targets = all_targets
@@ -498,17 +500,19 @@ def train_ai_referee(
                             "tube_frames": profile.tube_frames,
                             "tube_size_trained": profile.tube_size,
                             "epochs_completed": epoch,
+                            "optimal_temperature": round(live_temp, 3),
                             "best_metrics": best_metrics,
                             "history": history,
                         }
                         if local_lite_path is not None:
-                            lite_tmp = resolve_path(local_lite_path)
-                            save_referee_checkpoint(model, lite_tmp, metadata=live_meta, fp16_storage=True)
-                            shutil.copy2(lite_tmp, drv / lite_tmp.name)
+                            src_ckpt = resolve_path(local_lite_path)
+                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=True)
                         else:
-                            ckpt_tmp = resolve_path(checkpoint_path)
-                            save_referee_checkpoint(model, ckpt_tmp, metadata=live_meta, fp16_storage=False)
-                            shutil.copy2(ckpt_tmp, drv / ckpt_tmp.name)
+                            src_ckpt = resolve_path(checkpoint_path)
+                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=False)
+                        drv_tmp = drv / (src_ckpt.name + ".part")
+                        shutil.copy2(src_ckpt, drv_tmp)
+                        drv_tmp.replace(drv / src_ckpt.name)
                     except Exception as drv_exc:
                         logger.warning("Live Drive epoch checkpoint mirror skipped: %s", drv_exc)
             else:

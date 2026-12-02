@@ -43,12 +43,26 @@ _BALL_BOX_BADGES: Dict[int, str] = {
     2: "FOUL IN BOX: OFFENSIVE FOUL",
 }
 _DIM_LUT_76: np.ndarray = (np.arange(256, dtype=np.float32) * 0.76).round().astype(np.uint8)
+_FFMPEG_LIBX264_CACHE: Dict[str, bool] = {}
+
+
+def _ffmpeg_supports_libx264(ffmpeg_bin: str) -> bool:
+    if ffmpeg_bin in _FFMPEG_LIBX264_CACHE:
+        return _FFMPEG_LIBX264_CACHE[ffmpeg_bin]
+    try:
+        res = subprocess.run([ffmpeg_bin, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
+        ok = res.returncode == 0 and "libx264" in (res.stdout or "")
+    except Exception:
+        ok = False
+    _FFMPEG_LIBX264_CACHE[ffmpeg_bin] = ok
+    return ok
 
 
 class _FFmpegPipeWriter:
     """Single-pass raw BGR24 -> libx264 browser-compatible MP4 pipe (eliminates double video encoding)."""
 
     def __init__(self, ffmpeg_bin: str, dest_video: Path, fps: float, width: int, height: int) -> None:
+        self._broken = False
         self._proc = subprocess.Popen(
             [
                 ffmpeg_bin,
@@ -86,8 +100,11 @@ class _FFmpegPipeWriter:
         )
 
     def write(self, frame: np.ndarray) -> None:
-        if self._proc.stdin is not None:
-            self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+        if not self._broken and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            except BrokenPipeError:
+                self._broken = True
 
     def release(self) -> None:
         if self._proc.stdin is not None:
@@ -177,7 +194,7 @@ def _open_browser_compatible_writer(
             return avc_writer, True
 
     ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin:
+    if ffmpeg_bin and _ffmpeg_supports_libx264(ffmpeg_bin):
         try:
             return _FFmpegPipeWriter(ffmpeg_bin, dest_video, fps, even_w, even_h), True
         except Exception:
@@ -284,8 +301,11 @@ class AIRefereeEngine:
         cached = self._clip_cache.get(key)
         if cached is None or not cached["extracted_windows"]:
             return None
-        raw_tube, role_kin = cached["extracted_windows"][0]
-        return cached["track_res"], raw_tube, role_kin
+        tr_res: VideoTrackingResult = cached["track_res"]
+        centers: List[int] = cached["centers"]
+        best_w = int(np.argmin([abs(int(c) - int(tr_res.peak_frame_idx)) for c in centers])) if centers else 0
+        raw_tube, role_kin = cached["extracted_windows"][min(best_w, len(cached["extracted_windows"]) - 1)]
+        return tr_res, raw_tube, role_kin
 
     def _logits_to_probs(self, raw_logits: torch.Tensor, temperature_override: Optional[float]) -> np.ndarray:
         if temperature_override is not None and temperature_override > 0.0:
@@ -603,23 +623,18 @@ class AIRefereeEngine:
         hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (16, 18, 24), dtype=np.uint8)
 
         f_idx = 0
-        if start_f >= 48:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, start_f - 4))
-            pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
-            if 0 < pos_now <= start_f:
-                f_idx = pos_now
-            else:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
         while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
+            if f_idx >= end_f:
+                break
+            if not cap.grab():
                 break
             if f_idx < start_f or (render_stride > 1 and (f_idx - start_f) % render_stride != 0):
                 f_idx += 1
                 continue
-            if f_idx >= end_f:
-                break
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                f_idx += 1
+                continue
             if frame.shape[1] != even_w or frame.shape[0] != even_h:
                 frame = frame[:even_h, :even_w].copy()
 

@@ -22,7 +22,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from ai_ref.constants import NUM_CLASSES, ROLE_KINEMATIC_DIM, TUBES_DIR, WEIGHTS_DIR  # noqa: E402
-from ai_ref.data.dataset import OnBallPlayBagDataset, stratified_train_val_split  # noqa: E402
+from ai_ref.data.dataset import (  # noqa: E402
+    OnBallPlayBagDataset,
+    gpu_prepare_video_batch,
+    normalize_rgb_tube,
+    stratified_train_val_split,
+)
 from ai_ref.data.drive_cache import restore_tubes_from_drive_tar, save_tubes_to_drive_tar  # noqa: E402
 from ai_ref.data.preprocess import generate_synthetic_demo_tubes, preprocess_onball_videos  # noqa: E402
 from ai_ref.inference.referee import AIRefereeEngine  # noqa: E402
@@ -39,7 +44,7 @@ from ai_ref.scrapers.onball_filter import (  # noqa: E402
 )
 from ai_ref.tracking.ball_tracker import BallCentricTracker, _compute_single_crop_pose_features  # noqa: E402
 from ai_ref.training.losses import MultiClassFocalLoss  # noqa: E402
-from ai_ref.training.trainer import train_ai_referee  # noqa: E402
+from ai_ref.training.trainer import calibrate_temperature, train_ai_referee  # noqa: E402
 
 
 def _write_synthetic_basketball_mp4(dest: Path, num_frames: int = 36, width: int = 640, height: int = 360) -> Path:
@@ -330,6 +335,7 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
 
             base_prof = get_hardware_profile("colab-t4", device_override="cpu", detector_mode="yolo11n")
             sb_prof = replace(base_prof, preprocess_chunk_clips=2, yolo_batch_size=16, pose_batch_size=16, scan_fps=10.0)
+            tar_ckpt = tmp_dir / "incremental_cache.tar"
             summary = preprocess_onball_videos(
                 profile=sb_prof,
                 metadata_csv=meta_csv,
@@ -337,14 +343,49 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                 angles_per_replay=2,
                 min_contact_score=0.05,
                 allow_hf_download=False,
+                drive_checkpoint_tar=tar_ckpt,
+                checkpoint_every_clips=2,
             )
             self.assertEqual(summary["processed_clips"], 4)
             self.assertGreaterEqual(summary["processed_tubes"], 4)
+            self.assertTrue(tar_ckpt.exists())
             pt_list = list(tubes_dir.glob("*.pt"))
             self.assertGreaterEqual(len(pt_list), 4)
             sample_payload = torch.load(pt_list[0], map_location="cpu", weights_only=False)
             self.assertEqual(tuple(sample_payload["rgb_tube"].shape), (3, 16, 224, 224))
             self.assertEqual(tuple(sample_payload["role_kinematics"].shape), (16, ROLE_KINEMATIC_DIM))
+
+    def test_gpu_uint8_batch_prep_and_instant_engine_recalibration(self) -> None:
+        raw_u8 = torch.randint(0, 256, (2, 2, 3, 16, 112, 112), dtype=torch.uint8)
+        rk_in = torch.randn(2, 2, 16, ROLE_KINEMATIC_DIM)
+        norm_batch, rk_out = gpu_prepare_video_batch(raw_u8, rk_in, backbone_arch="swin3d_s", augment=False)
+        ref_single = normalize_rgb_tube(raw_u8[0, 1], target_size=112, backbone_arch="swin3d_s")
+        self.assertTrue(torch.allclose(norm_batch[0, 1], ref_single, atol=1e-5))
+        self.assertTrue(torch.allclose(rk_out, rk_in, atol=1e-6))
+
+        aug_batch, aug_rk = gpu_prepare_video_batch(raw_u8, rk_in, backbone_arch="swin3d_s", augment=True)
+        self.assertEqual(tuple(aug_batch.shape), (2, 2, 3, 16, 112, 112))
+        self.assertFalse(torch.isnan(aug_batch).any().item())
+        self.assertFalse(torch.isnan(aug_rk).any().item())
+
+        logits_v = torch.tensor([[4.0, 0.5, -1.0], [-1.0, 3.5, 0.2], [0.1, -0.5, 3.8]], dtype=torch.float32)
+        tgts_v = torch.tensor([0, 1, 2], dtype=torch.long)
+        t_opt = calibrate_temperature(logits_v, tgts_v, class_weights=torch.tensor([1.0, 1.0, 1.5]))
+        self.assertGreaterEqual(t_opt, 0.65)
+        self.assertLessEqual(t_opt, 2.15)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip_mp4 = _write_synthetic_basketball_mp4(Path(tmp) / "cache_test.mp4", num_frames=24)
+            lite_prof = get_hardware_profile("local-lite", device_override="cpu", detector_mode="yolo11n")
+            eng = AIRefereeEngine(profile=lite_prof)
+            r1 = eng.evaluate_video(clip_mp4, render_annotated=False, foul_sensitivity=0.50)
+            t0 = time.perf_counter()
+            r2 = eng.evaluate_video(clip_mp4, render_annotated=False, foul_sensitivity=0.70, temperature_override=1.4)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 50.0)
+            self.assertEqual(r1.whistle_frame_idx, r2.whistle_frame_idx)
+            cached_tt = eng.get_cached_track_and_peak_tube(clip_mp4)
+            self.assertIsNotNone(cached_tt)
 
     def test_live_studio_web_app_controls_and_model_tuning(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

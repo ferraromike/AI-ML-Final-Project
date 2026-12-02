@@ -173,20 +173,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps({"synthetic_created": cnt, "tube_size": prof.tube_size}, indent=2))
             return 0
 
-        if args.drive_tar_cache and Path(args.drive_tar_cache).exists() and not args.overwrite:
-            restored = restore_tubes_from_drive_tar(args.drive_tar_cache, tubes_dir=TUBES_DIR)
-            if restored > 0:
-                print(json.dumps({"restored_from_drive_cache": restored}, indent=2))
-                return 0
+        drv_tar = Path(args.drive_tar_cache) if args.drive_tar_cache else None
+        restored = 0
+        if drv_tar is not None and drv_tar.exists() and not args.overwrite:
+            restored = restore_tubes_from_drive_tar(drv_tar, tubes_dir=TUBES_DIR)
 
         summary = preprocess_onball_videos(
             profile=prof,
             max_clips=args.max_clips,
             angles_per_replay=args.angles_per_replay,
             overwrite=args.overwrite,
+            drive_checkpoint_tar=drv_tar,
         )
-        if args.drive_tar_cache:
-            save_tubes_to_drive_tar(args.drive_tar_cache, tubes_dir=TUBES_DIR)
+        summary["restored_from_drive_cache"] = restored
+        if drv_tar is not None and summary.get("processed_clips", 0) > 0:
+            save_tubes_to_drive_tar(drv_tar, tubes_dir=TUBES_DIR)
         print(json.dumps(summary, indent=2))
         return 0
 
