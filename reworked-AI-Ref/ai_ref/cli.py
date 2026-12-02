@@ -59,6 +59,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_scrape.add_argument("--replay-quality", choices=["hd", "sd"], default="hd", help="Replay MP4 quality.")
     p_scrape.add_argument("--max-clips", type=int, default=1000, help="Max MP4 clips to download (0 = all).")
     p_scrape.add_argument("--metadata-only", action="store_true", help="Scrape CSV metadata without downloading MP4s.")
+    p_scrape.add_argument(
+        "--seed-only",
+        action="store_true",
+        help="Skip live official.nba.com scraping and use pre-seeded onball_plays.csv for instant CDN downloads.",
+    )
+    p_scrape.add_argument(
+        "--no-seed",
+        action="store_true",
+        help="Ignore pre-seeded repo CSVs and scrape strictly fresh from official.nba.com.",
+    )
     p_scrape.add_argument("--workers", type=int, default=10, help="Concurrent HTTP workers.")
 
     p_prep = sub.add_parser("preprocess", help="Lock onto ball & extract multi-angle ball-focused tubes + Pose.")
@@ -143,6 +153,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_download_clips=args.max_clips,
             download_videos=not args.metadata_only,
             workers=args.workers,
+            use_seed_metadata=not args.no_seed,
+            run_live_scrape=not args.seed_only,
             output_csv=UNIFIED_METADATA_CSV,
         )
         print(json.dumps(summary, indent=2))

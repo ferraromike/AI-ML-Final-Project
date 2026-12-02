@@ -1,11 +1,20 @@
-# Reworked AI Referee Studio (`reworked-AI-Ref`)
+# AI Referee Studio (`reworked-AI-Ref`)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/rework/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
 
-A **Single Ball-Box Spatiotemporal Computer Vision Product** engineered to officiate **strictly on-ball basketball fouls** without noisy individual player tracking:
-1. **Pure Basketball Lock (`boris-gans/basketball-yolo11s-detect`, `19.2 MB`)**: Locks **100% onto basketball detections** (`ball_vis_full`, `ball_vis_partial`, `ball_vis_visible`, `ball-in-basket`) with 5-point outlier spike rejection & slew-clamped smoothing, placing **ONE single bounding box around the ball (`ball_box`)** and never tracking random off-ball players.
-2. **Pretrained `Swin3D-S` Video Vision Transformer** (`49.8M` params, `79.5%` Kinetics-400 Top-1) cropped **1:1 from `ball_box`** and fused with **`YOLOv11-Pose` + `16-D` In-Box Contact Mechanics** (`960-D` fusion) to detect whether and when a foul occurs strictly inside the ball box.
-3. **2-Tab AI Referee Studio Web App (`app.py`)** giving users full live referee controls (Trim, Ball Box Size Multiplier, Sensitivity, Charge/Block Balance, Temperature, Slow-Mo, Ball Box / Spotlight / HUD toggles) **plus interactive browser-based Model Fine-Tuning**.
+A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant Referee (VAR) System** engineered to officiate **strictly on-ball NBA fouls** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) seamlessly on **Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **any local laptop (`local-lite`)**:
+
+1. **Single Clean Ball-Box Visual Output (`boris-gans/basketball-yolo11s-detect`, `19.2 MB`)**:
+   - Renders **ONLY ONE smooth bounding box around the basketball (`ball_box`)** on output videos — zero cluttered full-court player boxes.
+   - Under the hood, uses **RTS Constant-Velocity Kalman Smoothing**, **Possession/Action Occlusion Bridging** (`player-in-possession`, `player-jump-shot`, `player-layup-dunk`), **Explicit Referee Suppression** (`referee` IoU filtering), and **ByteTrack-style unclipped player tracklets** with temporal hysteresis so Offense & Defense roles and velocities never swap mid-play.
+2. **Confidence-Gated `YOLOv11-Pose` + Order-Aware `16-D` Role/Contact Encoder**:
+   - Enforces keypoint confidence gating (`conf >= 0.30`) inside `ball_box` crops (preventing out-of-frame joint hallucinations), aligns skeletons to tracked Offense & Defense roles, and encodes temporal order via **frame-to-frame velocity (`Δr_t`) + 1D Temporal Convolutions + Sinusoidal Positional Encoding + Contact-Aware Frame Attention Pooling**.
+3. **Pretrained `Swin3D-S` (`49.8M`) + VARS Multi-View Gated Attention Pooling**:
+   - Inspired by **VARS (`SoccerNet-MVFoul`, Held et al., CVPRW)**, aggregates multiple replay camera angles or temporal windows per play via **Gated Multi-View Attention** while executing the 3D backbone only on unmasked views (`x[view_mask]`) to save T4 VRAM.
+   - Trained with `shuffle=True` play-level bags + damped Class-Balanced Focal Loss (eliminating squared oversampling collapse) and calibrated temperature scaling.
+4. **2-Tab AI Referee Studio Web App (`app.py`)**:
+   - **Tab 1 (`Review Play & Live Controls`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity, Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, plus save labeled plays to your tuning set.
+   - **Tab 2 (`Fine-Tune / Train Model`)**: Warm-start or fine-tune models directly in the browser (`frozen_cached` finishes in seconds locally!) and hot-reload checkpoints into Tab 1.
 
 ---
 
@@ -13,28 +22,35 @@ A **Single Ball-Box Spatiotemporal Computer Vision Product** engineered to offic
 
 ```mermaid
 flowchart TD
-    subgraph S1["Stage 1: Full-Scale On-Ball Data + Drive Cache"]
-        A1["NBA Official Replay Archive<br/>(All 8 Seasons 2019-27 + Bulk RSS)"]
-        A2["NBA Last Two Minute (L2M) Reports<br/>(125+ Games + Archive)"]
+    subgraph S1["Stage 1: Pre-Seeded On-Ball Manifest + Live NBA Scrapers"]
+        SEED["Pre-Seeded onball_plays.csv<br/>(1,050+ Verified On-Ball Plays Ready Instantly)"]
+        A1["NBA Official Replay Archive<br/>(8 Seasons 2019-27 + Bulk RSS)"]
+        A2["NBA Last Two Minute (L2M) Reports<br/>(UTF-8 BOM-Safe JSON + CDN)"]
         F["Strict Two-Gate On-Ball Filter<br/>(0: No Foul | 1: Defensive Foul | 2: Offensive Foul)"]
-        TAR["Google Drive .tar Tube Cache<br/>(Restores 2,000+ Tubes in ~5s)"]
+        TAR["Google Drive .tar Tube Cache<br/>(Restores Preprocessed Tubes in ~5s)"]
+        SEED --> F
         A1 --> F
         A2 --> F
         F --> TAR
     end
 
-    subgraph S2["Stage 2: Pure Single Ball-Box Lock + In-Box Contact"]
-        BY["Basketball-Fine-Tuned YOLO11s<br/>(100% Strictly Anchored to ball_vis_* Detections)"]
-        TR["5-Pt Spike Rejector + Slew-Clamped Single Ball Box<br/>(Zero Player Boxes; Evaluates Collisions Inside Ball Box)"]
-        YP["YOLOv11-Pose on 16 1:1 Ball-Box Crops<br/>(16-D In-Box Wrist/Torso/Verticality Contact)"]
+    subgraph S2["Stage 2: Single Ball-Box Lock + Role-Aligned Pose (Normal-RAM Safe)"]
+        BY["Basketball-YOLO11s (Streamed Mini-Batches)<br/>Ball Lock + Possession Bridge + Referee Suppression"]
+        TR["RTS Kalman Smoother + Unclipped ByteTrack Role MOT<br/>(Renders ONLY 1 Smooth Ball Box on Screen)"]
+        YP["Single-Pass Full-Res Cropper + Confidence-Gated YOLOv11-Pose<br/>(16-D Role & Skeletal Contact Sequence)"]
         BY --> TR --> YP
     end
 
-    subgraph S3["Stage 3 & 4: Swin3D-S Referee + 2-Tab Studio Web App"]
-        SW["Pretrained Swin3D-S (768-D)<br/>Colab: (3, 16, 224, 224) BF16/FP16 + TTA<br/>Local-Lite: (3, 16, 112, 112) Universal"]
-        RE["4-Head Role + Pose Attention (192-D)<br/>-> 960-D Calibrated Referee Head"]
-        UI["2-Tab AI Referee Studio (app.py)<br/>Tab 1: Live Review & Calibration Controls<br/>Tab 2: Interactive Model Fine-Tuning"]
-        YP --> SW --> RE --> UI
+    subgraph S3["Stage 3 & 4: Swin3D-S + VARS Multi-View Referee + Studio UI"]
+        SW["Pretrained Swin3D-S (768-D) w/ Masked Views<br/>Colab T4: 224x224 FP16 | Local-Lite: 112x112 Universal"]
+        RE["Order-Aware Temporal Role/Pose Encoder (192-D)<br/>(Velocity Δr + 1D Conv + PosEmbed + Frame Attn)"]
+        VA["VARS Gated Multi-View Attention Aggregator (960-D)<br/>-> Calibrated 3-Class Referee Head"]
+        UI["2-Tab AI Referee Studio (app.py)<br/>Tab 1: Live Review & HUD | Tab 2: Browser Fine-Tuning"]
+        YP --> SW
+        YP --> RE
+        SW --> VA
+        RE --> VA
+        VA --> UI
     end
 
     TAR --> BY
@@ -42,37 +58,58 @@ flowchart TD
 
 ---
 
-## 2. Models Used in the Production Stack
+## 2. How Our Design Compares to Similar Tools & Research
 
-| Component | Model | Parameters / Size | Role in Pipeline |
+| System / Paper | Core Approach | What We Adopted & Improved for Basketball |
+| :--- | :--- | :--- |
+| **VARS / SoccerNet-MVFoul** *(Held et al., CVPRW)* | Multi-view soccer VAR using `Swin3D`/`MViT` + **Attention View Aggregation** across replay angles. | Implemented **VARS Gated Multi-View Attention Pooling** (`ViewAttentionAggregator`) over play-grouped camera angles (`OnBallPlayBagDataset`) with masked view execution (`x[view_mask]`) and single-stage damped class balancing. |
+| **HoopsRadar / BasketVision / Basketball-SORT** | Fine-tuned basketball YOLO + **Kalman filter + ByteTrack** low-confidence association & possession logic. | Used `Basketball-YOLO11s` semantic classes (`player-in-possession`, `jump-shot`, `layup-dunk`, `shot-block`, `referee`) internally for **Kalman occlusion bridging** and **hysteresis Offense/Defense tracking**, while keeping visual output strictly a **single clean Ball Box**. |
+| **SpaceJam & POGARS** *(Pose Action Recognition)* | Confidence-filtered 2D joint sequences + temporal convolutions / positional attention over multi-person interactions. | Enforced **`keypoints.conf >= 0.30` gating** inside `ball_box` crops, role-aligned bipartite skeleton matching, and **explicit temporal velocity + positional encodings** in `OffenseDefenseRoleEncoder`. |
+
+---
+
+## 3. Normal-RAM (`~12.7 GB`) Colab T4 Hardware Budget
+
+Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vCPUs**, and **`15.0 GB` T4 VRAM**. `ai_ref/profiles.py` automatically detects host RAM (including Linux cgroup container limits) and bounds every stage:
+
+| Resource / Stage | Normal-RAM Colab T4 (`< 20 GB` RAM) | High-RAM Colab GPU (`>= 20 GB` RAM) | Local-Lite (`MPS` / `CPU`) |
 | :--- | :--- | :--- | :--- |
-| **Ball & Role Detector** | `boris-gans/basketball-yolo11s-detect` (`basketball_yolo11s.pt`) | `19.2 MB` | Detects 4 basketball visibility states (`ball_vis_full`, `ball_vis_partial`, `ball_vis_visible`, `ball-in-basket`), `player-in-possession` (Offense), `player-shot-block` (Defense), and rejects `referee`. |
-| **Pose Contact Extractor** | Ultralytics `yolo11s-pose.pt` (Colab) / `yolo11n-pose.pt` (Local) | `6.2–20 MB` | Extracts wrist-to-arm slap distance, wrist-to-ball distance, torso collision, verticality angle, push-off extension, and landing-zone intrusion across the 16 ball-focused crops. |
-| **Primary 3D Action Backbone** | Torchvision **`Swin3D-S`** (`Swin3D_S_Weights.KINETICS400_V1`) | `49.8M` (`79.5%` Kinetics-400) | High-capacity 3D shifted-window Vision Transformer; natively accepts **`224x224` on Colab** AND **`112x112` locally** using the **exact same `.pt` checkpoint**. |
-| **Optional Backbones** | `Swin3D-B` (`88.0M`, `81.6%`) & `R(2+1)D-18` (`31.5M`) | Configurable | Selectable via `--backbone-arch`; all legacy `.pt` checkpoints remain auto-detected and backward compatible. |
+| **Stage 2 Decode Chunk** | `4` clips (`832px @ 10 Hz` -> `< 1.1 GB` RAM) | `12–16` clips (`960px @ 10 Hz`) | `3` clips (`640px @ 6 Hz`) |
+| **YOLO / Pose GPU Batch** | `48` frames / `64` crops (zero `Results` leak) | `96–160` frames / `160–256` crops | `8` frames / `32` crops |
+| **Stage 2 -> 3 Hand-off** | Auto `release_memory()` + `cuda.empty_cache()` | Auto `release_memory()` + `cuda.empty_cache()` | Cached `backbone_embeddings_cache.pt` |
+| **Stage 3 VARS Training** | `batch_size=4` plays × `accum=4` (`eff. 16`, `< 7 GB` VRAM) | `batch_size=6–10` plays (`eff. 18–20`) | `frozen_cached` (`< 650 MB` RAM, ~5s) |
 
 ---
 
-## 3. Quickstart
+## 4. Quickstart
 
-### A. Train Full-Scale Weights on Google Colab (T4 / L4 / A100)
-1. Click **[Open in Colab](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/rework/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)** and select **Runtime -> Change runtime type -> T4 GPU** (also auto-detects L4/A100 `BF16` & doubled batch sizes!).
+### A. Train Full-Scale Weights on Google Colab (Normal-RAM T4 Ready)
+1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
-   - Mounts Google Drive to cache `2,000+` multi-angle ball-focused tubes in a single `onball_tubes_cache.tar` archive (reloads in ~5s on future sessions).
-   - Trains `Swin3D-S` + `16-D` Role/Pose Encoder and downloads `best_ai_ref_local_lite.pt` to your computer.
+   - Uses pre-seeded `data/metadata/onball_plays.csv` (`1,051` verified on-ball plays, `610` direct HD CDN Replay URLs) immediately without slow HTML scraping (set `RUN_LIVE_WEB_SCRAPE = True` anytime to pull new games).
+   - Archives extracted tubes to Google Drive (`onball_tubes_cache.tar`) and downloads `best_ai_ref_local_lite.pt`.
 
-### B. Launch the Local 2-Tab AI Referee Studio Web App
-Drop `best_ai_ref_local_lite.pt` (or `best_ai_ref.pt`) into `reworked-AI-Ref/weights/` and run:
+### B. Run Locally via Web Studio or CLI
 ```bash
+# Launch the 2-Tab AI Referee Studio Web App (http://127.0.0.1:7860)
 ./venv/bin/python reworked-AI-Ref/app.py
+
+# Evaluate all held-out clips in data/test/
+./venv/bin/python -m ai_ref predict --test-dir
+
+# Or run the full CLI workflow from reworked-AI-Ref/:
+cd reworked-AI-Ref
+../venv/bin/python -m ai_ref profile
+../venv/bin/python -m ai_ref scrape --seed-only --max-clips 60
+../venv/bin/python -m ai_ref preprocess
+../venv/bin/python -m ai_ref train --epochs 12
+../venv/bin/python -m ai_ref predict --video data/test/celticsfoul.mp4
 ```
-- **Tab 1 (`Review Play & Live Controls`)**: Trim clips, switch `.pt` checkpoints, tune Whistle Sensitivity, Charge/Block Balance, and Temperature, toggle Ball Spotlight / Player Boxes / HUD / `0.5x` Slow-Mo, swap Offense/Defense teams, and save labeled plays to your tuning set.
-- **Tab 2 (`Fine-Tune / Train Model`)**: Warm-start or fine-tune the model on custom/scraped plays (`frozen_cached` runs in seconds locally!) and hot-reload your new `.pt` weights into Tab 1.
 
 ---
 
-## 4. Documentation
-- **[Architecture & Zero-Jump Tracking Math](docs/ARCHITECTURE.md)**
-- **[Full-Scale Multi-Angle Data Pipeline & Drive Cache](docs/DATA_PIPELINE.md)**
-- **[Colab GPU -> Local Studio Guide](docs/COLAB_AND_LOCAL_GUIDE.md)**
-- **[On-Ball Foul Rulebook Criteria](docs/ON_BALL_RULES.md)**
+## 5. Documentation
+- **[Architecture, Kalman + Role Tracking & VARS Multi-View Math](docs/ARCHITECTURE.md)**
+- **[Normal-RAM Colab T4 -> Local Studio Workflow Guide](docs/COLAB_AND_LOCAL_GUIDE.md)**
+- **[Pre-Seeded + Live Multi-Source Data Pipeline](docs/DATA_PIPELINE.md)**
+- **[NBA Rule 12 On-Ball Foul Criteria](docs/ON_BALL_RULES.md)**

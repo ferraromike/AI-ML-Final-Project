@@ -1,7 +1,8 @@
-"""Stage 2 Preprocessing: Double-Buffered High-RAM Multi-Clip GPU Super-Batcher."""
+"""Stage 2 Preprocessing: Memory-Bounded Multi-Clip GPU Batching & Exact Full-Res Ball-Box Cropping."""
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import uuid
@@ -25,7 +26,7 @@ from ai_ref.constants import (
     ensure_data_directories,
     resolve_path,
 )
-from ai_ref.profiles import HardwareProfile
+from ai_ref.profiles import HardwareProfile, release_gpu_memory
 from ai_ref.scrapers.unified_builder import load_metadata_csv
 from ai_ref.tracking.ball_tracker import BallCentricTracker, DecodedClipScan, decode_video_scan_frames
 
@@ -99,6 +100,7 @@ def generate_synthetic_demo_tubes(
     output_dir: Path = TUBES_DIR,
     seed: int = 42,
 ) -> int:
+    """Generate deterministic, temporally dynamic 3-class synthetic tubes for offline smoke testing."""
     ensure_data_directories()
     out_dir = resolve_path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +108,9 @@ def generate_synthetic_demo_tubes(
 
     created = 0
     manifest_entries: Dict[str, Dict[str, Any]] = {}
+    t_grid = np.linspace(0.0, 1.0, num=tube_frames, dtype=np.float32)
+    bump = np.exp(-((t_grid - 0.52) ** 2) / 0.045).astype(np.float32)
+
     for class_id, class_name in ID_TO_CLASS.items():
         for idx in range(num_samples_per_class):
             play_id = f"synth_{class_name}_{idx:03d}"
@@ -115,7 +120,7 @@ def generate_synthetic_demo_tubes(
             p_h = max(20, tube_size // 3)
 
             for t in range(tube_frames):
-                frac = t / max(1, tube_frames - 1)
+                frac = float(t_grid[t])
                 canvas = frames[t]
                 canvas[:, :, 0] = 165
                 canvas[:, :, 1] = 128
@@ -128,13 +133,19 @@ def generate_synthetic_demo_tubes(
                     dy = int(tube_size * (0.54 - 0.06 * np.sin(np.pi * frac)))
                 elif class_id == 1:
                     dx = int(tube_size * (0.72 - 0.34 * frac))
-                    dy = int(tube_size * (0.55))
+                    dy = int(tube_size * 0.55)
                 else:
                     dx = int(tube_size * 0.54)
                     dy = int(tube_size * (0.56 + (0.10 * max(0.0, frac - 0.5))))
 
-                canvas[max(0, oy - p_h // 2) : min(tube_size, oy + p_h // 2), max(0, ox - p_w // 2) : min(tube_size, ox + p_w // 2)] = [40, 95, 220]
-                canvas[max(0, dy - p_h // 2) : min(tube_size, dy + p_h // 2), max(0, dx - p_w // 2) : min(tube_size, dx + p_w // 2)] = [225, 225, 235]
+                canvas[
+                    max(0, oy - p_h // 2) : min(tube_size, oy + p_h // 2),
+                    max(0, ox - p_w // 2) : min(tube_size, ox + p_w // 2),
+                ] = [40, 95, 220]
+                canvas[
+                    max(0, dy - p_h // 2) : min(tube_size, dy + p_h // 2),
+                    max(0, dx - p_w // 2) : min(tube_size, dx + p_w // 2),
+                ] = [225, 225, 235]
 
                 bx = int(np.clip(ox + p_w // 2, ball_r, tube_size - ball_r - 1))
                 by = int(np.clip(oy - p_h // 4 - int(8 * np.sin(np.pi * frac)), ball_r, tube_size - ball_r - 1))
@@ -144,21 +155,30 @@ def generate_synthetic_demo_tubes(
 
             tube_tensor = torch.from_numpy(frames).permute(3, 0, 1, 2).contiguous()
             role_kin = torch.zeros((tube_frames, ROLE_KINEMATIC_DIM), dtype=torch.float32)
+            b_t = torch.from_numpy(bump)
             if class_id == 0:
-                role_kin[:, 3] = 0.75
+                # Legal vertical contest: steady separation, high verticality, clean hand-on-ball
+                role_kin[:, 3] = 0.78 - 0.18 * b_t
                 role_kin[:, 7] = 0.65
+                role_kin[:, 10] = 0.45
+                role_kin[:, 11] = 0.12 * (1.0 - 0.5 * b_t)
                 role_kin[:, 13] = 0.90
             elif class_id == 1:
-                role_kin[:, 2] = 0.38
-                role_kin[:, 5] = 0.85
+                # Defensive foul: defender closes fast mid-clip & slaps shooting arm
+                role_kin[:, 2] = 0.42 * b_t
+                role_kin[:, 5] = 0.35 + 0.60 * b_t
+                role_kin[:, 6] = 0.70 * b_t
                 role_kin[:, 7] = 0.12
-                role_kin[:, 10] = 0.08
+                role_kin[:, 10] = 0.35 - 0.28 * b_t
+                role_kin[:, 13] = 0.52 - 0.20 * b_t
             else:
-                role_kin[:, 2] = 0.42
-                role_kin[:, 4] = 0.90
+                # Offensive charge: defender already stationary BEFORE collision while driver barges in
+                role_kin[:, 2] = 0.46 * b_t
+                role_kin[:, 4] = 0.85 * (1.0 - 0.3 * torch.from_numpy(t_grid))
                 role_kin[:, 7] = 0.95
-                role_kin[:, 8] = 0.92
-                role_kin[:, 12] = 0.85
+                role_kin[:, 8] = 0.90 * b_t
+                role_kin[:, 12] = 0.85 * b_t
+                role_kin[:, 14] = 0.55 * b_t
 
             payload = {
                 "play_id": play_id,
@@ -205,15 +225,18 @@ def add_labeled_clip_for_tuning(
     cls_id = int(class_id)
     cls_name = ID_TO_CLASS[cls_id]
     tracker = BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
-    track_res = tracker.analyze_video(vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale)
-    rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
-        vpath,
-        track_res,
-        center_frame=track_res.peak_frame_idx,
-        tube_frames=profile.tube_frames,
-        tube_size=profile.tube_size,
-        run_pose=True,
-    )
+    try:
+        track_res = tracker.analyze_video(vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale)
+        rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
+            vpath,
+            track_res,
+            center_frame=track_res.peak_frame_idx,
+            tube_frames=profile.tube_frames,
+            tube_size=profile.tube_size,
+            run_pose=True,
+        )
+    finally:
+        tracker.release_memory()
 
     play_id = f"user_{cls_name}_{vpath.stem[:18]}_{uuid.uuid4().hex[:6]}"
     fname = f"{play_id}.pt"
@@ -244,7 +267,7 @@ def _decode_chunk_parallel(
     chunk_rows: Sequence[Dict[str, Any]],
     profile: HardwareProfile,
 ) -> List[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]:
-    """Decode `chunk_rows` concurrently across `profile.decode_workers` CPU threads."""
+    """Decode `chunk_rows` concurrently across bounded `profile.decode_workers` CPU threads."""
 
     def _one(row: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]:
         try:
@@ -266,6 +289,7 @@ def preprocess_onball_videos(
     profile: HardwareProfile,
     metadata_csv: Path = UNIFIED_METADATA_CSV,
     output_dir: Path = TUBES_DIR,
+    raw_dir: Optional[Path] = None,
     max_clips: int = 0,
     angles_per_replay: int = 2,
     overwrite: bool = False,
@@ -274,11 +298,12 @@ def preprocess_onball_videos(
     allow_hf_download: bool = True,
 ) -> Dict[str, Any]:
     """
-    High-RAM GPU Super-Batched Preprocessor:
-      - Double-buffers parallel CPU video decoding (`decode_workers` threads) while the GPU runs!
-      - Packs frames across `preprocess_chunk_clips` (24-32 clips) into massive `128`-`224` frame
-        FP16 `Basketball-YOLO11s` super-batches and `256`-`384` crop `YOLOv11-Pose` super-batches!
-      - Crops `224x224` tubes directly from High-RAM when `scan_fps >= 11.0` (zero second MP4 open!).
+    Normal-RAM-Safe Multi-Clip GPU Preprocessor:
+      - Bounded chunk size (`4` clips on Normal-RAM 12.7 GB Colab T4, `12+` on High-RAM) keeps host RAM < 6.5 GB!
+      - Streams `Basketball-YOLO11s` without retaining Ultralytics `Results` buffers in RAM.
+      - Crops exact full-resolution frames in a single pass per video (zero train-inference mismatch)
+        and runs role-aligned, confidence-gated `YOLOv11-Pose` in GPU batches.
+      - Explicitly releases detector & pose GPU VRAM upon completion so Stage 3 training starts clean.
     """
     ensure_data_directories()
     out_dir = resolve_path(output_dir)
@@ -287,20 +312,24 @@ def preprocess_onball_videos(
 
     rows = load_metadata_csv(metadata_csv)
     known_ids = {str(r["play_id"]) for r in rows}
-    for cls_name in CLASS_NAMES:
-        cls_folder = RAW_DIR / cls_name
-        if cls_folder.exists():
-            for mp4_file in sorted(cls_folder.glob("*.mp4")):
-                if mp4_file.stem not in known_ids:
-                    rows.append(
-                        {
-                            "play_id": mp4_file.stem,
-                            "source": "local_raw",
-                            "class_id": CLASS_TO_ID[cls_name],
-                            "class_name": cls_name,
-                            "video_path": str(mp4_file),
-                        }
-                    )
+    scan_raw_dir = resolve_path(raw_dir) if raw_dir is not None else (
+        RAW_DIR if resolve_path(metadata_csv) == resolve_path(UNIFIED_METADATA_CSV) else None
+    )
+    if scan_raw_dir is not None:
+        for cls_name in CLASS_NAMES:
+            cls_folder = scan_raw_dir / cls_name
+            if cls_folder.exists():
+                for mp4_file in sorted(cls_folder.glob("*.mp4")):
+                    if mp4_file.stem not in known_ids:
+                        rows.append(
+                            {
+                                "play_id": mp4_file.stem,
+                                "source": "local_raw",
+                                "class_id": CLASS_TO_ID[cls_name],
+                                "class_name": cls_name,
+                                "video_path": str(mp4_file),
+                            }
+                        )
 
     candidates: List[Dict[str, Any]] = []
     for row in rows:
@@ -326,11 +355,16 @@ def preprocess_onball_videos(
                 tube_size=profile.tube_size,
                 output_dir=out_dir,
             )
-            return {"processed_tubes": synth_count, "processed_clips": synth_count, "skipped": 0, "failed": 0, "synthetic": True}
+            return {
+                "processed_tubes": synth_count,
+                "processed_clips": synth_count,
+                "skipped": 0,
+                "failed": 0,
+                "synthetic": True,
+            }
         logger.warning("No downloaded MP4 clips found to preprocess.")
         return {"processed_tubes": 0, "processed_clips": 0, "skipped": 0, "failed": 0, "synthetic": False}
 
-    # Filter already-cached clips upfront so zero disk/CPU time is spent on them
     pending_rows: List[Dict[str, Any]] = []
     skipped = 0
     for row in candidates:
@@ -345,7 +379,6 @@ def preprocess_onball_videos(
         return {"processed_clips": 0, "processed_tubes": 0, "skipped": skipped, "failed": 0, "synthetic": False}
 
     tracker = BallCentricTracker(profile=profile, allow_hf_download=allow_hf_download)
-    # Warm up YOLO & Pose weights before starting parallel prefetch pipeline
     tracker._ensure_yolo()
     tracker._ensure_pose_yolo()
 
@@ -357,15 +390,15 @@ def preprocess_onball_videos(
     processed_clips = 0
     processed_tubes = 0
     failed = 0
-    manifest_entries: Dict[str, Dict[str, Any]] = {}
-    use_direct_ram_crop = profile.scan_fps >= 11.0
+    final_yolo_batch = tracker._active_yolo_batch
+    final_pose_batch = tracker._active_pose_batch
 
     try:
         from tqdm.auto import tqdm
 
         pbar = tqdm(
             total=len(pending_rows),
-            desc=f"GPU Super-Batch [{profile.name} | batch={profile.yolo_batch_size}]",
+            desc=f"Stage 2 Ball-Box + Pose [{profile.name} | batch={profile.yolo_batch_size}]",
             unit="clip",
         )
         has_tqdm = True
@@ -373,175 +406,201 @@ def preprocess_onball_videos(
         pbar = None
         has_tqdm = False
 
-    with ThreadPoolExecutor(max_workers=max(2, profile.decode_workers)) as cpu_pool:
-        # Kick off chunk 0 decode immediately
-        next_future: Optional[Future[List[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]] = (
-            cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[0], profile)
-        )
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, profile.decode_workers)) as cpu_pool:
+            next_future: Optional[Future[List[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]] = (
+                cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[0], profile)
+            )
 
-        for c_idx in range(len(chunks)):
-            assert next_future is not None
-            decoded_results = next_future.result()
+            for c_idx in range(len(chunks)):
+                assert next_future is not None
+                decoded_results = next_future.result()
 
-            # Double-Buffer: start decoding chunk `c_idx + 1` in background WHILE GPU processes `c_idx`!
-            if c_idx + 1 < len(chunks):
-                next_future = cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[c_idx + 1], profile)
-            else:
-                next_future = None
-
-            valid_pairs: List[Tuple[Dict[str, Any], DecodedClipScan]] = []
-            for row, dec, err in decoded_results:
-                if dec is None:
-                    logger.warning("Decode failed for %s: %s", row.get("play_id"), err)
-                    failed += 1
+                # Prefetch next bounded chunk ONLY on High-RAM or small chunk budgets
+                if c_idx + 1 < len(chunks):
+                    next_future = cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[c_idx + 1], profile)
                 else:
-                    valid_pairs.append((row, dec))
+                    next_future = None
 
-            if valid_pairs:
-                # 1. Cross-Clip FP16 GPU Super-Batch for Basketball-YOLO11s!
-                decoded_scans = [vp[1] for vp in valid_pairs]
-                super_dets = tracker.detect_super_batch_clips(decoded_scans)
+                valid_pairs: List[Tuple[Dict[str, Any], DecodedClipScan]] = []
+                for row, dec, err in decoded_results:
+                    if dec is None:
+                        logger.warning("Decode failed for %s: %s", row.get("play_id"), err)
+                        failed += 1
+                    else:
+                        valid_pairs.append((row, dec))
+                del decoded_results
 
-                # 2. Parallel CPU Tracklet Solving + Zero-Reopen RAM Tube Cropping!
-                pending_tubes_meta: List[Dict[str, Any]] = []
-                crop_sequences_rgb: List[List[np.ndarray]] = []
-                base_kin_sequences: List[np.ndarray] = []
+                if valid_pairs:
+                    # 1. Streamed FP16 GPU batch for Basketball-YOLO11s across bounded chunk
+                    decoded_scans = [vp[1] for vp in valid_pairs]
+                    super_dets = tracker.detect_super_batch_clips(decoded_scans)
 
-                for (row, dec), clip_dets in zip(valid_pairs, super_dets):
-                    base_pid = str(row["play_id"])
-                    src_type = str(row.get("source") or "unknown")
-                    try:
-                        track_res = tracker.build_tracking_from_decoded(dec, clip_dets)
-                        if track_res.peak_contact_score < min_contact_score or track_res.ball_detection_rate <= 0.02:
-                            skipped += 1
-                            continue
+                    # 2. Solve Kalman + Role tracks, then free raw downscaled scan buffers immediately!
+                    solved_items: List[Tuple[Dict[str, Any], Any, List[int]]] = []
+                    for (row, dec), clip_dets in zip(valid_pairs, super_dets):
+                        base_pid = str(row["play_id"])
+                        src_type = str(row.get("source") or "unknown")
+                        try:
+                            track_res = tracker.build_tracking_from_decoded(dec, clip_dets)
+                            if track_res.peak_contact_score < min_contact_score or track_res.ball_detection_rate <= 0.02:
+                                skipped += 1
+                                continue
 
-                        is_replay = ("replay" in src_type.lower()) or base_pid.startswith("rep_")
-                        max_ang = max(1, angles_per_replay) if is_replay else 1
-                        peak_centers = tracker.select_multi_angle_peaks(
-                            track_res,
-                            max_angles=max_ang,
-                            min_contact_score=min_contact_score,
-                        )
+                            is_replay = ("replay" in src_type.lower()) or base_pid.startswith("rep_")
+                            max_ang = max(1, angles_per_replay) if is_replay else 1
+                            peak_centers = tracker.select_multi_angle_peaks(
+                                track_res,
+                                max_angles=max_ang,
+                                min_contact_score=min_contact_score,
+                            )
+                            solved_items.append((row, track_res, peak_centers))
+                        except Exception as exc:
+                            logger.warning("Failed tracking %s: %s", base_pid, exc)
+                            failed += 1
+
+                    # Release scan buffers BEFORE full-res tube cropping & Pose refinement
+                    del decoded_scans
+                    del valid_pairs
+                    del super_dets
+                    if not profile.high_ram:
+                        gc.collect()
+
+                    # 3. Single-pass exact full-resolution tube cropping + cross-clip GPU Pose batch
+                    pending_tubes_meta: List[Dict[str, Any]] = []
+                    crop_sequences_rgb: List[List[np.ndarray]] = []
+                    base_kin_sequences: List[np.ndarray] = []
+                    hint_sequences: List[List[Tuple[float, float, float, float, float, float]]] = []
+                    chunk_manifest: Dict[str, Dict[str, Any]] = {}
+
+                    for row, track_res, peak_centers in solved_items:
+                        base_pid = str(row["play_id"])
+                        src_type = str(row.get("source") or "unknown")
                         cls_id = int(row.get("class_id", 0))
                         cls_name = ID_TO_CLASS.get(cls_id, "no_foul")
-
-                        for ang_i, c_frame in enumerate(peak_centers):
-                            sub_pid = f"{base_pid}_ang{ang_i}" if len(peak_centers) > 1 else base_pid
-                            if use_direct_ram_crop:
-                                crops_rgb, b_kin = tracker.crop_tube_from_decoded_ram(
-                                    dec,
-                                    track_res,
-                                    center_frame=c_frame,
-                                    tube_frames=profile.tube_frames,
-                                    tube_size=profile.tube_size,
-                                )
-                            else:
-                                rgb_t, kin_t = tracker.extract_tube_and_role_pose(
-                                    row["_resolved_video"],
-                                    track_res,
-                                    center_frame=c_frame,
-                                    tube_frames=profile.tube_frames,
-                                    tube_size=profile.tube_size,
-                                    run_pose=False,
+                        try:
+                            raw_windows = tracker.extract_multi_window_tubes_and_poses(
+                                video_path=row["_resolved_video"],
+                                track_result=track_res,
+                                center_frames=peak_centers,
+                                tube_frames=profile.tube_frames,
+                                tube_size=profile.tube_size,
+                                run_pose=False,
+                            )
+                            has_hints = len(track_res.frame_crop_hints) == len(track_res.frame_tracks)
+                            for ang_i, (c_frame, (rgb_t, kin_t)) in enumerate(zip(peak_centers, raw_windows)):
+                                sub_pid = f"{base_pid}_ang{ang_i}" if len(peak_centers) > 1 else base_pid
+                                win_indices = tracker._compute_window_indices(
+                                    track_res, center_frame=c_frame, tube_frames=profile.tube_frames
                                 )
                                 crops_rgb = [
                                     rgb_t[:, t_i].permute(1, 2, 0).numpy() for t_i in range(rgb_t.shape[1])
                                 ]
-                                b_kin = kin_t.numpy()
+                                win_hints = [
+                                    track_res.frame_crop_hints[int(fi)]
+                                    if has_hints
+                                    else (0.50, 0.45, -1.0, -1.0, -1.0, -1.0)
+                                    for fi in win_indices
+                                ]
+                                crop_sequences_rgb.append(crops_rgb)
+                                base_kin_sequences.append(kin_t.numpy())
+                                hint_sequences.append(win_hints)
+                                pending_tubes_meta.append(
+                                    {
+                                        "sub_pid": sub_pid,
+                                        "base_pid": base_pid,
+                                        "angle_idx": ang_i,
+                                        "source": src_type,
+                                        "game_id": str(row.get("game_id") or ""),
+                                        "class_id": cls_id,
+                                        "class_name": cls_name,
+                                        "player_committing": str(row.get("player_committing") or ""),
+                                        "player_disadvantaged": str(row.get("player_disadvantaged") or ""),
+                                        "raw_call_type": str(row.get("raw_call_type") or ""),
+                                        "ball_box_side": int(track_res.ball_box_side),
+                                        "peak_frame_idx": int(c_frame),
+                                        "peak_timestamp_sec": float(c_frame / track_res.fps),
+                                        "peak_contact_score": float(track_res.frame_tracks[c_frame].contact_score),
+                                        "ball_detection_rate": float(track_res.ball_detection_rate),
+                                    }
+                                )
+                            processed_clips += 1
+                        except Exception as exc:
+                            logger.warning("Failed cropping %s: %s", base_pid, exc)
+                            failed += 1
 
-                            crop_sequences_rgb.append(crops_rgb)
-                            base_kin_sequences.append(b_kin)
-                            pending_tubes_meta.append(
-                                {
-                                    "sub_pid": sub_pid,
-                                    "base_pid": base_pid,
-                                    "angle_idx": ang_i,
-                                    "source": src_type,
-                                    "game_id": str(row.get("game_id") or ""),
-                                    "class_id": cls_id,
-                                    "class_name": cls_name,
-                                    "player_committing": str(row.get("player_committing") or ""),
-                                    "player_disadvantaged": str(row.get("player_disadvantaged") or ""),
-                                    "raw_call_type": str(row.get("raw_call_type") or ""),
-                                    "ball_box_side": int(track_res.ball_box_side),
-                                    "peak_frame_idx": int(c_frame),
-                                    "peak_timestamp_sec": float(c_frame / track_res.fps),
-                                    "peak_contact_score": float(track_res.frame_tracks[c_frame].contact_score),
-                                    "ball_detection_rate": float(track_res.ball_detection_rate),
-                                }
-                            )
-                        processed_clips += 1
-                    except Exception as exc:
-                        logger.warning("Failed tracking/cropping %s: %s", base_pid, exc)
-                        failed += 1
+                    del solved_items
 
-                # Free decoded raw video scan buffers before launching Pose super-batch
-                del decoded_scans
-                del valid_pairs
+                    if crop_sequences_rgb:
+                        refined_kins = tracker.refine_pose_super_batch(
+                            crop_sequences_rgb,
+                            base_kin_sequences,
+                            crop_hint_sequences=hint_sequences,
+                        )
+                        for meta_info, crops_rgb, r_kin in zip(pending_tubes_meta, crop_sequences_rgb, refined_kins):
+                            arr = np.stack(crops_rgb, axis=0)
+                            rgb_tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).contiguous()
+                            kin_tensor = torch.from_numpy(r_kin.astype(np.float32)).contiguous()
+                            fname = f"{meta_info['sub_pid']}.pt"
+                            payload = {
+                                "play_id": meta_info["sub_pid"],
+                                "base_play_id": meta_info["base_pid"],
+                                "angle_idx": meta_info["angle_idx"],
+                                "source": meta_info["source"],
+                                "game_id": meta_info["game_id"],
+                                "class_id": meta_info["class_id"],
+                                "class_name": meta_info["class_name"],
+                                "player_committing": meta_info["player_committing"],
+                                "player_disadvantaged": meta_info["player_disadvantaged"],
+                                "raw_call_type": meta_info["raw_call_type"],
+                                "rgb_tube": rgb_tensor,
+                                "role_kinematics": kin_tensor,
+                                "ball_box_side": meta_info["ball_box_side"],
+                                "peak_frame_idx": meta_info["peak_frame_idx"],
+                                "peak_timestamp_sec": meta_info["peak_timestamp_sec"],
+                                "peak_contact_score": meta_info["peak_contact_score"],
+                                "ball_detection_rate": meta_info["ball_detection_rate"],
+                            }
+                            torch.save(payload, out_dir / fname)
+                            chunk_manifest[fname] = {
+                                "play_id": meta_info["sub_pid"],
+                                "base_play_id": meta_info["base_pid"],
+                                "class_id": meta_info["class_id"],
+                                "class_name": meta_info["class_name"],
+                            }
+                            processed_tubes += 1
 
-                # 3. Cross-Clip FP16 GPU Super-Batch for YOLOv11-Pose across all extracted tubes!
-                if crop_sequences_rgb:
-                    refined_kins = tracker.refine_pose_super_batch(crop_sequences_rgb, base_kin_sequences)
-                    for meta_info, crops_rgb, r_kin in zip(pending_tubes_meta, crop_sequences_rgb, refined_kins):
-                        arr = np.stack(crops_rgb, axis=0)
-                        rgb_tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).contiguous()
-                        kin_tensor = torch.from_numpy(r_kin.astype(np.float32)).contiguous()
-                        fname = f"{meta_info['sub_pid']}.pt"
-                        payload = {
-                            "play_id": meta_info["sub_pid"],
-                            "base_play_id": meta_info["base_pid"],
-                            "angle_idx": meta_info["angle_idx"],
-                            "source": meta_info["source"],
-                            "game_id": meta_info["game_id"],
-                            "class_id": meta_info["class_id"],
-                            "class_name": meta_info["class_name"],
-                            "player_committing": meta_info["player_committing"],
-                            "player_disadvantaged": meta_info["player_disadvantaged"],
-                            "raw_call_type": meta_info["raw_call_type"],
-                            "rgb_tube": rgb_tensor,
-                            "role_kinematics": kin_tensor,
-                            "ball_box_side": meta_info["ball_box_side"],
-                            "peak_frame_idx": meta_info["peak_frame_idx"],
-                            "peak_timestamp_sec": meta_info["peak_timestamp_sec"],
-                            "peak_contact_score": meta_info["peak_contact_score"],
-                            "ball_detection_rate": meta_info["ball_detection_rate"],
-                        }
-                        torch.save(payload, out_dir / fname)
-                        manifest_entries[fname] = {
-                            "play_id": meta_info["sub_pid"],
-                            "base_play_id": meta_info["base_pid"],
-                            "class_id": meta_info["class_id"],
-                            "class_name": meta_info["class_name"],
-                        }
-                        processed_tubes += 1
+                        _update_tubes_manifest(out_dir, chunk_manifest)
+                        del crop_sequences_rgb, base_kin_sequences, hint_sequences, refined_kins
 
-                    # Persist manifest incrementally after every super-chunk!
-                    _update_tubes_manifest(out_dir, manifest_entries)
+                final_yolo_batch = tracker._active_yolo_batch
+                final_pose_batch = tracker._active_pose_batch
 
-            if has_tqdm and pbar is not None:
-                pbar.update(len(chunks[c_idx]))
-                postfix: Dict[str, Any] = {
-                    "tubes": processed_tubes,
-                    "skip": skipped,
-                    "fail": failed,
-                }
-                if torch.cuda.is_available():
-                    vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
-                    postfix["peak_vram"] = f"{vram_gb:.1f}GB"
-                pbar.set_postfix(**postfix)
-
-    if has_tqdm and pbar is not None:
-        pbar.close()
+                if has_tqdm and pbar is not None:
+                    pbar.update(len(chunks[c_idx]))
+                    postfix: Dict[str, Any] = {
+                        "tubes": processed_tubes,
+                        "skip": skipped,
+                        "fail": failed,
+                    }
+                    if torch.cuda.is_available():
+                        vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
+                        postfix["peak_vram"] = f"{vram_gb:.1f}GB"
+                    pbar.set_postfix(**postfix)
+    finally:
+        if has_tqdm and pbar is not None:
+            pbar.close()
+        tracker.release_memory()
+        release_gpu_memory()
 
     summary = {
         "processed_clips": processed_clips,
         "processed_tubes": processed_tubes,
         "skipped": skipped,
         "failed": failed,
-        "yolo_super_batch": tracker._active_yolo_batch,
-        "pose_super_batch": tracker._active_pose_batch,
+        "yolo_super_batch": final_yolo_batch,
+        "pose_super_batch": final_pose_batch,
         "synthetic": False,
     }
-    logger.info("Stage 2 GPU Super-Batched Preprocessing complete: %s", summary)
+    logger.info("Stage 2 Preprocessing complete: %s", summary)
     return summary

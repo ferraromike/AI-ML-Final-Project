@@ -1,4 +1,4 @@
-"""Pure Ball-Box Tracker: Locks Strictly Onto the Basketball & Evaluates Contact Inside the Ball Box."""
+"""Pure Ball-Box Tracker: Semantic Basketball Lock, Kalman Occlusion Bridge & Role-Consistent In-Box Kinematics."""
 
 from __future__ import annotations
 
@@ -17,22 +17,34 @@ import torch
 
 from ai_ref.constants import (
     BBALL_BALL_CLASS_IDS,
+    BBALL_DEFENSE_BLOCK_CLASS_IDS,
+    BBALL_OFFENSE_ACTION_CLASS_IDS,
     BBALL_PLAYER_CLASS_IDS,
     BBALL_REFEREE_CLASS_ID,
+    BBALL_RIM_CLASS_ID,
     COCO_PERSON_CLASS_ID,
     COCO_SPORTS_BALL_CLASS_ID,
     PROJECT_ROOT,
     ROLE_KINEMATIC_DIM,
     WEIGHTS_DIR,
 )
-from ai_ref.profiles import HardwareProfile
+from ai_ref.profiles import HardwareProfile, release_gpu_memory
 
 logger = logging.getLogger("ai_ref.tracking")
+
+# Compact typed tuples to keep per-frame detection memory tiny (< 1 KB/frame)
+# PlayerTuple: (x1, y1, x2, y2, conf, offense_cue, defense_cue)
+PlayerTuple = Tuple[float, float, float, float, float, float, float]
+# BallTuple: (x1, y1, x2, y2, conf)
+BallTuple = Tuple[float, float, float, float, float]
+# RimTuple: (cx, cy, radius, conf)
+RimTuple = Tuple[float, float, float, float]
+FrameDetections = Tuple[List[PlayerTuple], List[BallTuple], List[RimTuple]]
 
 
 @dataclass
 class DecodedClipScan:
-    """In-RAM decoded scan buffer produced by background CPU worker threads."""
+    """Bounded in-RAM decoded scan buffer produced by background CPU worker threads."""
 
     video_path: str
     fps: float
@@ -57,7 +69,7 @@ class FrameBallTrack:
     ball_xy: Tuple[float, float]
     ball_radius: float
     ball_conf: float
-    ball_source: str  # 'bball_yolo' | 'ball_interp'
+    ball_source: str  # 'bball_yolo' | 'possession_bridge' | 'ball_interp'
     ball_box: Tuple[int, int, int, int]  # Single box strictly around the ball!
     bodies_in_box: int = 0
     contact_score: float = 0.0
@@ -71,7 +83,7 @@ class FrameBallTrack:
 
 @dataclass
 class VideoTrackingResult:
-    """Full-clip ball-box trajectory and in-box contact peaks (zero individual player tracking)."""
+    """Full-clip single ball-box trajectory and in-box contact peaks (zero player boxes rendered)."""
 
     video_path: str
     total_frames: int
@@ -86,6 +98,28 @@ class VideoTrackingResult:
     shot_boundaries: List[Tuple[int, int]] = field(default_factory=list)
     shot_peaks: List[Tuple[int, float]] = field(default_factory=list)
     frame_tracks: List[FrameBallTrack] = field(default_factory=list)
+    # Normalized crop-relative anchors (ball_rx, ball_ry, off_rx, off_ry, def_rx, def_ry) in [0, 1]
+    # used strictly internally to align YOLOv11-Pose skeletons with Offense/Defense tracks
+    frame_crop_hints: List[Tuple[float, float, float, float, float, float]] = field(
+        default_factory=list, repr=False
+    )
+
+
+@dataclass
+class _PlayerTracklet:
+    """Internal short-term unclipped player tracklet within a single broadcast camera shot."""
+
+    track_id: int
+    box: Tuple[float, float, float, float]
+    cx: float
+    cy: float
+    vx: float = 0.0
+    vy: float = 0.0
+    age: int = 0
+    hits: int = 1
+    avg_off_cue: float = 0.0
+    avg_def_cue: float = 0.0
+    pre_ball_prox: float = 0.0
 
 
 def decode_video_scan_frames(
@@ -96,7 +130,7 @@ def decode_video_scan_frames(
     start_sec: float = 0.0,
     end_sec: float = 0.0,
 ) -> DecodedClipScan:
-    """Thread-safe C++ OpenCV decoder preparing sampled frames & shot-cut histograms in RAM."""
+    """Thread-safe C++ OpenCV decoder preparing downscaled scan frames & shot-cut histograms."""
     vpath = Path(video_path)
     cap = cv2.VideoCapture(str(vpath))
     if not cap.isOpened():
@@ -227,6 +261,72 @@ def _clamp_slew_rate(values: np.ndarray, max_step: float) -> np.ndarray:
     return out
 
 
+def _kalman_rts_smooth_1d(
+    obs: np.ndarray,
+    obs_var: np.ndarray,
+    valid_mask: np.ndarray,
+    dt: float,
+    accel_std: float,
+) -> np.ndarray:
+    """
+    1D Constant-Velocity Rauch-Tung-Striebel (RTS) Kalman Smoother.
+    Handles variable observation noise (`R` small for direct ball detections, larger for
+    possession-bridge updates) and coasts smoothly through brief ball occlusions.
+    """
+    n = len(obs)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    valid_idx = np.flatnonzero(valid_mask)
+    if len(valid_idx) == 0:
+        return obs.copy()
+    if len(valid_idx) == 1 or n == 1:
+        return np.full(n, float(obs[valid_idx[0]]), dtype=np.float64)
+
+    F_mat = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
+    q = float(accel_std**2)
+    Q_mat = q * np.array(
+        [[0.25 * dt**4, 0.5 * dt**3], [0.5 * dt**3, dt**2]],
+        dtype=np.float64,
+    )
+    H_vec = np.array([[1.0, 0.0]], dtype=np.float64)
+
+    x_pred = np.zeros((n, 2), dtype=np.float64)
+    P_pred = np.zeros((n, 2, 2), dtype=np.float64)
+    x_filt = np.zeros((n, 2), dtype=np.float64)
+    P_filt = np.zeros((n, 2, 2), dtype=np.float64)
+
+    x_cur = np.array([float(obs[valid_idx[0]]), 0.0], dtype=np.float64)
+    P_cur = np.diag([max(25.0, float(obs_var[valid_idx[0]])), (4.0 * accel_std) ** 2])
+
+    for k in range(n):
+        if k > 0:
+            x_cur = F_mat @ x_cur
+            P_cur = F_mat @ P_cur @ F_mat.T + Q_mat
+        x_pred[k] = x_cur
+        P_pred[k] = P_cur
+
+        if valid_mask[k]:
+            R_val = max(9.0, float(obs_var[k]))
+            y_innov = float(obs[k]) - float(x_cur[0])
+            S_val = float(P_cur[0, 0]) + R_val
+            K_gain = P_cur[:, 0] / max(1e-6, S_val)
+            x_cur = x_cur + K_gain * y_innov
+            P_cur = (np.eye(2) - np.outer(K_gain, H_vec)) @ P_cur
+
+        x_filt[k] = x_cur
+        P_filt[k] = P_cur
+
+    x_smooth = x_filt.copy()
+    for k in range(n - 2, -1, -1):
+        try:
+            C_gain = P_filt[k] @ F_mat.T @ np.linalg.pinv(P_pred[k + 1])
+            x_smooth[k] = x_filt[k] + C_gain @ (x_smooth[k + 1] - x_pred[k + 1])
+        except np.linalg.LinAlgError:
+            pass
+
+    return x_smooth[:, 0]
+
+
 def _make_ball_box(
     bx: float,
     by: float,
@@ -249,76 +349,159 @@ def _make_ball_box(
     return (x1, y1, x2, y2)
 
 
+def _valid_joint_mask(
+    person_xy: np.ndarray,
+    person_conf: Optional[np.ndarray],
+    crop_w: int,
+    crop_h: int,
+    min_conf: float = 0.30,
+) -> np.ndarray:
+    """Return boolean mask of confident joints strictly inside the crop (rejecting out-of-frame hallucinations)."""
+    in_bounds = (
+        (person_xy[:, 0] > 2.0)
+        & (person_xy[:, 0] < float(crop_w - 2))
+        & (person_xy[:, 1] > 2.0)
+        & (person_xy[:, 1] < float(crop_h - 2))
+    )
+    if person_conf is not None and len(person_conf) == len(person_xy):
+        return in_bounds & (person_conf >= min_conf)
+    return in_bounds
+
+
 def _compute_single_crop_pose_features(
-    kpts: np.ndarray,
+    kpts_xy: np.ndarray,
+    kpts_conf: Optional[np.ndarray],
     crop_w: int,
     crop_h: int,
     base_row: np.ndarray,
+    crop_hint: Optional[Tuple[float, float, float, float, float, float]] = None,
 ) -> np.ndarray:
-    """Measure skeletal collision/wrist/torso geometry strictly inside the cropped Ball Box."""
+    """
+    Confidence-gated (`conf >= 0.30`) & Role-aligned skeletal contact features inside `ball_box`:
+      - Uses actual in-crop ball coordinates `(ball_rx, ball_ry)` instead of a static guess.
+      - Aligns detected skeletons to tracked `(off_rx, off_ry)` & `(def_rx, def_ry)` so Offense and
+        Defense roles stay consistent with the multi-frame player tracker.
+      - Never overwrites lower-body / torso features when joints are outside crop or low-confidence.
+    """
     out_row = base_row.copy()
-    if kpts.ndim != 3 or kpts.shape[0] < 2 or kpts.shape[1] < 17:
+    if kpts_xy.ndim != 3 or kpts_xy.shape[0] < 2 or kpts_xy.shape[1] < 17:
         return out_row
 
     norm_s = float(max(32, crop_h))
-    ball_xy = np.array([0.50 * crop_w, 0.45 * crop_h], dtype=np.float64)
+    if crop_hint is not None:
+        ball_rx, ball_ry, off_rx, off_ry, def_rx, def_ry = crop_hint
+    else:
+        ball_rx, ball_ry, off_rx, off_ry, def_rx, def_ry = 0.50, 0.45, -1.0, -1.0, -1.0, -1.0
 
-    dists = []
-    for p_i in range(kpts.shape[0]):
-        valid_pts = kpts[p_i][kpts[p_i, :, 0] > 1.0]
-        if len(valid_pts) == 0:
+    ball_xy = np.array(
+        [np.clip(ball_rx, 0.05, 0.95) * crop_w, np.clip(ball_ry, 0.05, 0.95) * crop_h],
+        dtype=np.float64,
+    )
+
+    candidates: List[Tuple[int, np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for p_i in range(kpts_xy.shape[0]):
+        p_xy = kpts_xy[p_i]
+        p_cf = kpts_conf[p_i] if (kpts_conf is not None and p_i < len(kpts_conf)) else None
+        vmask = _valid_joint_mask(p_xy, p_cf, crop_w, crop_h, min_conf=0.30)
+        if int(vmask.sum()) < 3:
             continue
-        # Distance of this person's wrists/elbows/shoulders to the ball at the center of the box
-        upper_pts = kpts[p_i][[5, 6, 7, 8, 9, 10]]
-        vu = upper_pts[upper_pts[:, 0] > 1.0]
-        ref_pts = vu if len(vu) > 0 else valid_pts
-        dists.append((float(np.linalg.norm(ref_pts - ball_xy[None, :], axis=-1).min()), p_i))
-    if len(dists) < 2:
+        upper_idx = [5, 6, 7, 8, 9, 10]
+        upper_valid = [j for j in upper_idx if vmask[j]]
+        ref_pts = p_xy[upper_valid] if upper_valid else p_xy[vmask]
+        center_xy = p_xy[vmask].mean(axis=0)
+        d_ball = float(np.linalg.norm(ref_pts - ball_xy[None, :], axis=-1).min())
+        candidates.append((p_i, p_xy, vmask, center_xy, d_ball))
+
+    if len(candidates) < 2:
         return out_row
 
-    dists.sort(key=lambda x: x[0])
-    p_closest = kpts[dists[0][1]]   # Ball-carrier inside the ball box
-    p_contester = kpts[dists[1][1]] # Second player reaching/colliding inside the ball box
+    # Role-aligned bipartite matching between detected skeletons and tracked (Offense, Defense) anchors
+    has_role_hints = (off_rx >= 0.0 and def_rx >= 0.0) and (
+        np.hypot(off_rx - def_rx, off_ry - def_ry) > 0.04
+    )
+    if has_role_hints:
+        off_target = np.array([off_rx * crop_w, off_ry * crop_h], dtype=np.float64)
+        def_target = np.array([def_rx * crop_w, def_ry * crop_h], dtype=np.float64)
+        best_pair: Optional[Tuple[int, int]] = None
+        best_cost = float("inf")
+        for i_idx in range(len(candidates)):
+            for j_idx in range(len(candidates)):
+                if i_idx == j_idx:
+                    continue
+                c_off = float(np.linalg.norm(candidates[i_idx][3] - off_target)) + 0.35 * candidates[i_idx][4]
+                c_def = float(np.linalg.norm(candidates[j_idx][3] - def_target))
+                if c_off + c_def < best_cost:
+                    best_cost = c_off + c_def
+                    best_pair = (i_idx, j_idx)
+        assert best_pair is not None
+        off_cand = candidates[best_pair[0]]
+        def_cand = candidates[best_pair[1]]
+    else:
+        candidates.sort(key=lambda item: item[4])
+        off_cand = candidates[0]
+        def_cand = candidates[1]
 
-    c_wrists = p_contester[[9, 10]]
-    h_arms = p_closest[[7, 8, 9, 10]]
-    valid_cw = c_wrists[c_wrists[:, 0] > 1.0]
-    valid_ha = h_arms[h_arms[:, 0] > 1.0]
-    if len(valid_cw) > 0 and len(valid_ha) > 0:
-        pw_d = np.linalg.norm(valid_cw[:, None, :] - valid_ha[None, :, :], axis=-1).min() / norm_s
+    _, p_off, v_off, _, _ = off_cand
+    _, p_def, v_def, _, _ = def_cand
+
+    # [10] Defender wrist/forearm distance to offensive shooting arm/wrist/shoulder
+    def_reach_idx = [j for j in (9, 10, 7, 8) if v_def[j]]
+    off_arm_idx = [j for j in (9, 10, 7, 8, 5, 6) if v_off[j]]
+    if def_reach_idx and off_arm_idx:
+        pw_d = np.linalg.norm(p_def[def_reach_idx][:, None, :] - p_off[off_arm_idx][None, :, :], axis=-1).min() / norm_s
         out_row[10] = float(np.clip(pw_d, 0.0, 2.0))
-    if len(valid_cw) > 0:
-        wb_d = np.linalg.norm(valid_cw - ball_xy[None, :], axis=-1).min() / norm_s
+
+    # [11] Defender wrist distance to actual ball center (distinguishes clean hand-on-ball block vs arm hack!)
+    def_wrist_idx = [j for j in (9, 10) if v_def[j]]
+    if def_wrist_idx:
+        wb_d = np.linalg.norm(p_def[def_wrist_idx] - ball_xy[None, :], axis=-1).min() / norm_s
         out_row[11] = float(np.clip(wb_d, 0.0, 2.0))
 
-    h_torso = p_closest[[5, 6, 11, 12]]
-    c_torso = p_contester[[5, 6, 11, 12]]
-    vht = h_torso[h_torso[:, 0] > 1.0]
-    vct = c_torso[c_torso[:, 0] > 1.0]
-    if len(vht) > 0 and len(vct) > 0:
-        t_dist = float(np.linalg.norm(vht.mean(axis=0) - vct.mean(axis=0)) / norm_s)
+    # [12] Torso / cylinder penetration between confident shoulder-hip centroids
+    off_torso_idx = [j for j in (5, 6, 11, 12) if v_off[j]]
+    def_torso_idx = [j for j in (5, 6, 11, 12) if v_def[j]]
+    if len(off_torso_idx) >= 2 and len(def_torso_idx) >= 2:
+        t_dist = float(np.linalg.norm(p_off[off_torso_idx].mean(axis=0) - p_def[def_torso_idx].mean(axis=0)) / norm_s)
         out_row[12] = float(np.clip(1.0 - 1.6 * t_dist, 0.0, 1.0))
 
-    c_hips = p_contester[[11, 12]]
-    c_shld = p_contester[[5, 6]]
-    if np.all(c_hips[:, 0] > 1.0) and np.all(c_shld[:, 0] > 1.0):
-        axis_v = c_shld.mean(axis=0) - c_hips.mean(axis=0)
+    # [13] Defender verticality cosine (1.0 = legal 90-degree vertical cylinder; low = forward lean / reach)
+    def_hips = [j for j in (11, 12) if v_def[j]]
+    def_shld = [j for j in (5, 6) if v_def[j]]
+    if def_hips and def_shld:
+        axis_v = p_def[def_shld].mean(axis=0) - p_def[def_hips].mean(axis=0)
         anorm = float(np.linalg.norm(axis_v))
-        if anorm > 2.0:
-            out_row[13] = float(np.clip(-axis_v[1] / anorm, 0.0, 1.0))
+        if anorm > 4.0:
+            torso_vert = float(np.clip(-axis_v[1] / anorm, 0.0, 1.0))
+            # Also penalize forward arm lean when defender wrists reach laterally past shoulders
+            if def_wrist_idx:
+                arm_v = p_def[def_wrist_idx].mean(axis=0) - p_def[def_shld].mean(axis=0)
+                arm_norm = float(np.linalg.norm(arm_v))
+                if arm_norm > 4.0:
+                    arm_vert = float(np.clip(-arm_v[1] / arm_norm, 0.0, 1.0))
+                    torso_vert = 0.65 * torso_vert + 0.35 * arm_vert
+            out_row[13] = torso_vert
 
-    h_elbows = p_closest[[7, 8]]
-    vhe = h_elbows[h_elbows[:, 0] > 1.0]
-    if len(vhe) > 0 and len(vct) > 0:
-        ed_dist = np.linalg.norm(vhe - vct.mean(axis=0)[None, :], axis=-1).min() / norm_s
-        out_row[14] = float(np.clip(1.0 - 2.0 * ed_dist, 0.0, 1.0))
+    # [14] Offensive elbow / off-arm push-off extension into defender torso
+    off_push_idx = [j for j in (7, 8, 9, 10) if v_off[j]]
+    if off_push_idx and len(def_torso_idx) >= 1:
+        def_chest = p_def[def_torso_idx].mean(axis=0)
+        ed_dist = np.linalg.norm(p_off[off_push_idx] - def_chest[None, :], axis=-1).min() / norm_s
+        ext_bonus = 0.0
+        for s_j, e_j, w_j in ((5, 7, 9), (6, 8, 10)):
+            if v_off[s_j] and v_off[e_j] and v_off[w_j]:
+                v_a = p_off[s_j] - p_off[e_j]
+                v_b = p_off[w_j] - p_off[e_j]
+                denom = max(1e-4, float(np.linalg.norm(v_a) * np.linalg.norm(v_b)))
+                cos_ang = float(np.clip(np.dot(v_a, v_b) / denom, -1.0, 1.0))
+                # Straighter extended arm (angle -> 180 deg => cos_ang -> -1) increases push-off cue
+                ext_bonus = max(ext_bonus, 0.5 * (1.0 - cos_ang))
+        out_row[14] = float(np.clip((1.0 - 2.0 * ed_dist) * (0.65 + 0.35 * ext_bonus), 0.0, 1.0))
 
-    h_ank = p_closest[[15, 16]]
-    c_ank = p_contester[[15, 16]]
-    vha_f = h_ank[h_ank[:, 0] > 1.0]
-    vca_f = c_ank[c_ank[:, 0] > 1.0]
-    if len(vha_f) > 0 and len(vca_f) > 0:
-        adist = np.linalg.norm(vha_f[:, None, :] - vca_f[None, :, :], axis=-1).min() / norm_s
+    # [15] Lower-body / landing-zone intrusion (ONLY updated when confident knees/ankles are visible!)
+    off_low_idx = [j for j in (13, 14, 15, 16) if v_off[j]]
+    def_low_idx = [j for j in (13, 14, 15, 16) if v_def[j]]
+    if off_low_idx and def_low_idx:
+        adist = np.linalg.norm(p_off[off_low_idx][:, None, :] - p_def[def_low_idx][None, :, :], axis=-1).min() / norm_s
         out_row[15] = float(np.clip(1.0 - 2.2 * adist, 0.0, 1.0))
 
     return out_row
@@ -326,12 +509,11 @@ def _compute_single_crop_pose_features(
 
 class BallCentricTracker:
     """
-    Pure Ball-Zone Tracker:
-      - NEVER tracks or draws boxes on individual full-court players!
-      - Anchors 100% strictly onto Basketball detections (`ball_vis_full`, `ball_vis_visible`,
-        `ball_vis_partial`, `ball-in-basket`) with spike rejection & slew-clamped smoothing.
-      - Places ONE single box around the ball (`ball_box`) and measures physical collisions
-        occurring STRICTLY INSIDE that ball box.
+    Pure Single Ball-Box Tracker (`Basketball-YOLO11s` + Kalman Occlusion Bridge + Unclipped Role MOT):
+      - Renders ONLY ONE smooth bounding box around the basketball (`ball_box`) — zero player boxes!
+      - Internally uses `Basketball-YOLO11s` semantic classes (`player-in-possession`, `jump-shot`,
+        `layup-dunk`, `player-shot-block`, `referee`, `rim`), Kalman smoothing, and ByteTrack-style
+        unclipped player tracklets so Offense/Defense velocities & skeletal pose features never swap.
     """
 
     def __init__(
@@ -352,6 +534,14 @@ class BallCentricTracker:
         self._pose_attempted: bool = False
         self._active_yolo_batch: int = max(1, profile.yolo_batch_size)
         self._active_pose_batch: int = max(1, profile.pose_batch_size)
+
+    def release_memory(self) -> None:
+        """Unload detector & pose weights and return GPU VRAM / host RAM before Stage 3 training."""
+        self._yolo = None
+        self._pose_yolo = None
+        self._load_attempted = False
+        self._pose_attempted = False
+        release_gpu_memory()
 
     def _cuda_predict_kwargs(self) -> Dict[str, Any]:
         extra: Dict[str, Any] = {}
@@ -391,7 +581,7 @@ class BallCentricTracker:
             names_vals = {str(v).lower() for v in names_map.values()}
             self._is_bball_yolo = ("ball_vis_full" in names_vals) or ("player-in-possession" in names_vals)
             logger.info(
-                "Loaded ball detector %s (basketball_specialized=%s, super_batch=%d)",
+                "Loaded ball detector %s (basketball_specialized=%s, batch=%d)",
                 Path(chosen_path).name,
                 self._is_bball_yolo,
                 self._active_yolo_batch,
@@ -420,64 +610,26 @@ class BallCentricTracker:
             self._pose_yolo = None
         return self._pose_yolo
 
-    def _run_yolo_chunk_with_oom_guard(self, frames_bgr: List[np.ndarray]) -> List[Any]:
-        yolo = self._ensure_yolo()
-        if yolo is None or not frames_bgr:
-            return []
-
-        # Detect balls + anonymous body silhouettes (used ONLY to count/measure body overlap INSIDE the ball box!)
-        target_classes = (
-            list(BBALL_BALL_CLASS_IDS + BBALL_PLAYER_CLASS_IDS)
-            if self._is_bball_yolo
-            else [COCO_PERSON_CLASS_ID, COCO_SPORTS_BALL_CLASS_ID]
-        )
-        extra_kwargs = self._cuda_predict_kwargs()
-        conf_th = 0.14 if self._is_bball_yolo else 0.16
-
-        out_results: List[Any] = []
-        idx = 0
-        total = len(frames_bgr)
-        while idx < total:
-            bsize = min(self._active_yolo_batch, total - idx)
-            sub = frames_bgr[idx : idx + bsize]
-            try:
-                preds = yolo.predict(
-                    sub,
-                    classes=target_classes,
-                    conf=conf_th,
-                    iou=0.50,
-                    imgsz=self.profile.yolo_imgsz,
-                    batch=len(sub),
-                    device=self.profile.device,
-                    verbose=False,
-                    **extra_kwargs,
-                )
-                out_results.extend(preds)
-                idx += bsize
-            except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and self._active_yolo_batch > 8:
-                    self._active_yolo_batch = max(8, self._active_yolo_batch // 2)
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    logger.warning("CUDA OOM -> backed off YOLO super-batch to %d", self._active_yolo_batch)
-                else:
-                    raise
-        return out_results
-
     def _parse_single_frame_yolo_result(
         self,
         res: Any,
         frame_bgr: np.ndarray,
         orig_w: int,
         orig_h: int,
-    ) -> Tuple[List[Tuple[float, float, float, float]], List[Tuple[float, float, float, float, float]]]:
-        """Return `(anonymous_body_boxes, ball_boxes)` in original frame coordinates."""
+    ) -> FrameDetections:
+        """
+        Parse one frame's YOLO output into compact `(players, balls, rims)` tuples:
+          - Explicitly suppresses `referee (10)` overlaps so officials never enter contact physics.
+          - Preserves `Basketball-YOLO11s` semantic Offense (`6,7,8`) and Defense (`9`) role cues.
+        """
         h_in, w_in = frame_bgr.shape[:2]
         sx = orig_w / max(1.0, float(w_in))
         sy = orig_h / max(1.0, float(h_in))
 
-        bodies: List[Tuple[float, float, float, float]] = []
-        balls: List[Tuple[float, float, float, float, float]] = []
+        raw_players: List[Tuple[float, float, float, float, float, int]] = []
+        referees: List[Tuple[float, float, float, float, float]] = []
+        balls: List[BallTuple] = []
+        rims: List[RimTuple] = []
 
         if res is not None and getattr(res, "boxes", None) is not None and len(res.boxes) > 0:
             boxes = res.boxes
@@ -489,27 +641,76 @@ class BallCentricTracker:
                 x1, y1, x2, y2 = float(bx1 * sx), float(by1 * sy), float(bx2 * sx), float(by2 * sy)
                 bw = max(1.0, x2 - x1)
                 bh = max(1.0, y2 - y1)
+                cf_f = float(cf)
 
                 if self._is_bball_yolo:
                     if cid == BBALL_REFEREE_CLASS_ID:
+                        if cf_f >= 0.24:
+                            referees.append((x1, y1, x2, y2, cf_f))
                         continue
-                    if cid in BBALL_BALL_CLASS_IDS and cf >= 0.14:
-                        if 0.006 * orig_h <= max(bw, bh) <= 0.15 * orig_h and 0.45 <= (bw / bh) <= 2.15:
-                            eff_cf = float(cf) * (1.10 if cid in (1, 3) else 0.95)
+                    if cid == BBALL_RIM_CLASS_ID:
+                        if cf_f >= 0.28:
+                            rims.append((0.5 * (x1 + x2), 0.5 * (y1 + y2), 0.5 * max(bw, bh), cf_f))
+                        continue
+                    if cid in BBALL_BALL_CLASS_IDS and cf_f >= 0.13:
+                        if 0.006 * orig_h <= max(bw, bh) <= 0.15 * orig_h and 0.42 <= (bw / bh) <= 2.25:
+                            eff_cf = cf_f * (1.12 if cid in (1, 3) else 0.95)
                             balls.append((x1, y1, x2, y2, min(0.99, eff_cf)))
-                    elif cid in BBALL_PLAYER_CLASS_IDS and cf >= 0.28:
-                        if 0.08 * orig_h <= bh <= 0.78 * orig_h and y2 >= 0.22 * orig_h:
-                            bodies.append((x1, y1, x2, y2))
+                    elif cid in BBALL_PLAYER_CLASS_IDS and cf_f >= 0.22:
+                        if 0.08 * orig_h <= bh <= 0.80 * orig_h and y2 >= 0.20 * orig_h:
+                            raw_players.append((x1, y1, x2, y2, cf_f, int(cid)))
                 else:
-                    if cid == COCO_PERSON_CLASS_ID and cf >= 0.30:
-                        if 0.08 * orig_h <= bh <= 0.76 * orig_h and y2 >= 0.24 * orig_h:
-                            bodies.append((x1, y1, x2, y2))
-                    elif cid == COCO_SPORTS_BALL_CLASS_ID and cf >= 0.16:
-                        if 0.008 * orig_h <= max(bw, bh) <= 0.13 * orig_h and 0.50 <= (bw / bh) <= 1.95:
-                            balls.append((x1, y1, x2, y2, float(cf)))
+                    if cid == COCO_PERSON_CLASS_ID and cf_f >= 0.26:
+                        if 0.08 * orig_h <= bh <= 0.78 * orig_h and y2 >= 0.22 * orig_h:
+                            raw_players.append((x1, y1, x2, y2, cf_f, -1))
+                    elif cid == COCO_SPORTS_BALL_CLASS_ID and cf_f >= 0.15:
+                        if 0.008 * orig_h <= max(bw, bh) <= 0.13 * orig_h and 0.48 <= (bw / bh) <= 2.00:
+                            balls.append((x1, y1, x2, y2, cf_f))
 
-        # Synthetic canvas fallback ONLY when zero neural detections occurred (e.g. unit test drawings)
-        if not balls and not bodies:
+        # Suppress player boxes that actually belong to a detected referee (fixes secondary-logit leak!)
+        players_by_box: List[PlayerTuple] = []
+        for x1, y1, x2, y2, cf_f, cid in raw_players:
+            pbox = (x1, y1, x2, y2)
+            is_ref = False
+            for rx1, ry1, rx2, ry2, rcf in referees:
+                if _box_iou(pbox, (rx1, ry1, rx2, ry2)) >= 0.42:
+                    if cid not in BBALL_OFFENSE_ACTION_CLASS_IDS and cf_f <= rcf + 0.12:
+                        is_ref = True
+                        break
+            if is_ref:
+                continue
+
+            off_cue = cf_f if cid in BBALL_OFFENSE_ACTION_CLASS_IDS else 0.0
+            def_cue = cf_f if cid in BBALL_DEFENSE_BLOCK_CLASS_IDS else 0.0
+            players_by_box.append((x1, y1, x2, y2, cf_f, off_cue, def_cue))
+
+        # Deduplicate multi-label detections on the SAME player (e.g., class 5 `player` + class 6 `player-in-possession`),
+        # merging semantic `off_cue` / `def_cue` onto one unified player box!
+        players_by_box.sort(key=lambda p: p[4], reverse=True)
+        merged_players: List[PlayerTuple] = []
+        for cand in players_by_box:
+            c_box = cand[:4]
+            matched_idx = -1
+            for m_i, existing in enumerate(merged_players):
+                if _box_iou(c_box, existing[:4]) >= 0.58:
+                    matched_idx = m_i
+                    break
+            if matched_idx < 0:
+                merged_players.append(cand)
+            else:
+                ex = merged_players[matched_idx]
+                merged_players[matched_idx] = (
+                    ex[0],
+                    ex[1],
+                    ex[2],
+                    ex[3],
+                    max(ex[4], cand[4]),
+                    max(ex[5], cand[5]),
+                    max(ex[6], cand[6]),
+                )
+
+        # Synthetic canvas fallback ONLY when zero neural detections occurred (e.g. unit-test synthetic clips)
+        if not balls and not merged_players:
             hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
             omask = cv2.inRange(hsv, np.array([6, 120, 100]), np.array([22, 255, 255]))
             for c in cv2.findContours(omask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -523,14 +724,18 @@ class BallCentricTracker:
             for c in cv2.findContours(pmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
                 rx, ry, rw, rh = cv2.boundingRect(c)
                 if rh >= 0.12 * h_in and rw <= 0.60 * w_in:
-                    bodies.append((rx * sx, ry * sy, (rx + rw) * sx, (ry + rh) * sy))
+                    merged_players.append((rx * sx, ry * sy, (rx + rw) * sx, (ry + rh) * sy, 0.60, 0.0, 0.0))
 
-        return bodies, balls
+        return merged_players, balls, rims
 
     def detect_super_batch_clips(
         self,
         decoded_clips: Sequence[DecodedClipScan],
-    ) -> List[List[Tuple[List[Tuple[float, float, float, float]], List[Tuple[float, float, float, float, float]]]]]:
+    ) -> List[List[FrameDetections]]:
+        """
+        Stream mini-batches through `Basketball-YOLO11s` and parse + free Ultralytics `Results`
+        immediately after each mini-batch so `orig_img` copies never accumulate in host RAM.
+        """
         yolo = self._ensure_yolo()
         per_clip_dets: List[List[Any]] = [[None] * len(dc.sampled_frames_bgr) for dc in decoded_clips]
 
@@ -540,30 +745,72 @@ class BallCentricTracker:
                     per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(None, frm, dc.orig_w, dc.orig_h)
             return per_clip_dets
 
+        target_classes = (
+            list(
+                BBALL_BALL_CLASS_IDS
+                + BBALL_PLAYER_CLASS_IDS
+                + (BBALL_REFEREE_CLASS_ID, BBALL_RIM_CLASS_ID)
+            )
+            if self._is_bball_yolo
+            else [COCO_PERSON_CLASS_ID, COCO_SPORTS_BALL_CLASS_ID]
+        )
+        extra_kwargs = self._cuda_predict_kwargs()
+        conf_th = 0.13 if self._is_bball_yolo else 0.15
+
         buckets: Dict[Tuple[int, int], List[Tuple[int, int, np.ndarray]]] = defaultdict(list)
         for c_i, dc in enumerate(decoded_clips):
             for f_i, frm in enumerate(dc.sampled_frames_bgr):
                 buckets[(frm.shape[0], frm.shape[1])].append((c_i, f_i, frm))
 
         for _, items in buckets.items():
-            frames_only = [it[2] for it in items]
-            raw_preds = self._run_yolo_chunk_with_oom_guard(frames_only)
-            for (c_i, f_i, frm), res in zip(items, raw_preds):
-                dc = decoded_clips[c_i]
-                per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(res, frm, dc.orig_w, dc.orig_h)
+            idx = 0
+            total = len(items)
+            while idx < total:
+                bsize = min(self._active_yolo_batch, total - idx)
+                sub_items = items[idx : idx + bsize]
+                sub_frames = [it[2] for it in sub_items]
+                try:
+                    preds = yolo.predict(
+                        sub_frames,
+                        classes=target_classes,
+                        conf=conf_th,
+                        iou=0.52,
+                        imgsz=self.profile.yolo_imgsz,
+                        batch=len(sub_frames),
+                        device=self.profile.device,
+                        verbose=False,
+                        **extra_kwargs,
+                    )
+                    for (c_i, f_i, frm), res in zip(sub_items, preds):
+                        dc = decoded_clips[c_i]
+                        per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(
+                            res, frm, dc.orig_w, dc.orig_h
+                        )
+                    del preds
+                    idx += bsize
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and self._active_yolo_batch > 4:
+                        self._active_yolo_batch = max(4, self._active_yolo_batch // 2)
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        logger.warning("CUDA OOM -> backed off YOLO batch to %d", self._active_yolo_batch)
+                    else:
+                        raise
 
         return per_clip_dets
 
     def build_tracking_from_decoded(
         self,
         decoded: DecodedClipScan,
-        all_detections: List[Tuple[List[Tuple[float, float, float, float]], List[Tuple[float, float, float, float, float]]]],
+        all_detections: Sequence[Any],
         ball_box_scale: Optional[float] = None,
     ) -> VideoTrackingResult:
         """
-        1. Tracks ONLY the basketball (never anchoring to random players!).
-        2. Places ONE single square `ball_box` around `(bx, by)`.
-        3. Measures contact & kinematics STRICTLY from bodies/motion overlapping INSIDE `ball_box`.
+        1. Solves smooth ball trajectory via RTS Kalman Smoother + Hampel spike rejection +
+           on-ball possession/shot occlusion bridging (never snapping to dead-center when arms hide the ball).
+        2. Tracks unclipped players via ByteTrack-style multi-frame association so Offense & Defense
+           velocities and roles stay consistent across frames (zero mid-play identity swap).
+        3. Exposes ONLY the single clean `ball_box` on `FrameBallTrack`.
         """
         fps = decoded.fps
         orig_w = decoded.orig_w
@@ -575,6 +822,19 @@ class BallCentricTracker:
         scan_stride = decoded.scan_stride
         sx_inv = decoded.down_w / max(1.0, float(orig_w))
         sy_inv = decoded.down_h / max(1.0, float(orig_h))
+
+        # Normalize legacy 2-tuple detections if passed by external callers
+        norm_dets: List[FrameDetections] = []
+        for d_item in all_detections:
+            if len(d_item) == 3:
+                norm_dets.append(d_item)
+            else:
+                b_raw, balls_raw = d_item
+                p_typed = [
+                    (b[0], b[1], b[2], b[3], 0.60, 0.0, 0.0) if len(b) == 4 else b
+                    for b in b_raw
+                ]
+                norm_dets.append((p_typed, balls_raw, []))
 
         cut_positions: List[int] = [0]
         for i in range(1, len(sampled_hists)):
@@ -593,8 +853,7 @@ class BallCentricTracker:
             end_f = sampled_indices[e_pos] if c_i < len(cut_positions) - 2 else (total_read - 1)
             shot_boundaries.append((start_f, max(start_f, end_f)))
 
-        # Compute clean constant Ball-Zone Box side (scaled by median court scale + user `ball_box_scale`)
-        body_heights = [(b[3] - b[1]) for bodies, _ in all_detections for b in bodies if (b[3] - b[1]) > 20.0]
+        body_heights = [(p[3] - p[1]) for players, _, _ in norm_dets for p in players if (p[3] - p[1]) > 20.0]
         median_bh = float(np.median(body_heights)) if body_heights else float(0.26 * orig_h)
         eff_scale = self.ball_box_scale if ball_box_scale is None else float(np.clip(ball_box_scale, 0.60, 1.60))
         min_dim = min(orig_w, orig_h)
@@ -608,7 +867,7 @@ class BallCentricTracker:
             )
         )
 
-        # Pure Basketball Trajectory (anchored 100% strictly to Basketball detections — ZERO player anchors!)
+        dt_sec = max(1.0 / fps, scan_stride / fps)
         n_samp = len(sampled_indices)
         samp_bx = np.full(n_samp, 0.50 * orig_w, dtype=np.float64)
         samp_by = np.full(n_samp, 0.48 * orig_h, dtype=np.float64)
@@ -617,17 +876,23 @@ class BallCentricTracker:
         samp_src: List[str] = ["ball_interp"] * n_samp
         shot_has_ball = np.zeros(n_samp, dtype=np.float64)
         direct_ball_hits = 0
+        possession_bridge_hits = 0
 
+        # Stage A: Solve ball trajectory per shot via Hampel spike gate + Possession Bridge + RTS Kalman Smoother
         for s_pos, e_pos in shot_sample_ranges:
-            cand_k: List[int] = []
-            cand_x: List[float] = []
-            cand_y: List[float] = []
-            cand_r: List[float] = []
-            cand_cf: List[float] = []
+            seg_len = e_pos - s_pos + 1
+            obs_x = np.zeros(seg_len, dtype=np.float64)
+            obs_y = np.zeros(seg_len, dtype=np.float64)
+            obs_r = np.full(seg_len, max(9.0, 0.065 * median_bh), dtype=np.float64)
+            obs_cf = np.zeros(seg_len, dtype=np.float64)
+            obs_var = np.full(seg_len, 1e6, dtype=np.float64)
+            valid_ball = np.zeros(seg_len, dtype=bool)
+            obs_kind = ["none"] * seg_len
 
             prev_xy: Optional[Tuple[float, float]] = None
             for k in range(s_pos, e_pos + 1):
-                _, balls_k = all_detections[k]
+                loc = k - s_pos
+                _, balls_k, _ = norm_dets[k]
                 if not balls_k:
                     continue
                 best_b = None
@@ -645,80 +910,152 @@ class BallCentricTracker:
                 if best_b is not None:
                     bcx = float(np.clip(0.5 * (best_b[0] + best_b[2]), 0.03 * orig_w, 0.97 * orig_w))
                     bcy = float(np.clip(0.5 * (best_b[1] + best_b[3]), 0.03 * orig_h, 0.94 * orig_h))
-                    cand_k.append(k)
-                    cand_x.append(bcx)
-                    cand_y.append(bcy)
-                    cand_r.append(max(8.0, 0.5 * max(best_b[2] - best_b[0], best_b[3] - best_b[1])))
-                    cand_cf.append(float(best_b[4]))
+                    obs_x[loc] = bcx
+                    obs_y[loc] = bcy
+                    obs_r[loc] = max(8.0, 0.5 * max(best_b[2] - best_b[0], best_b[3] - best_b[1]))
+                    obs_cf[loc] = float(best_b[4])
+                    obs_var[loc] = (0.08 * median_bh / max(0.25, float(best_b[4]))) ** 2
+                    valid_ball[loc] = True
+                    obs_kind[loc] = "bball_yolo"
                     prev_xy = (bcx, bcy)
                     direct_ball_hits += 1
 
-            # Reject isolated false-positive ball spikes (> 0.14 * orig_w from local 5-point median)
-            if len(cand_k) >= 4:
-                xs_arr = np.array(cand_x, dtype=np.float64)
-                ys_arr = np.array(cand_y, dtype=np.float64)
-                keep_mask = np.ones(len(cand_k), dtype=bool)
+            # 5-point median spike rejection on direct ball hits
+            hit_locs = np.flatnonzero(valid_ball)
+            if len(hit_locs) >= 4:
                 max_spike = max(0.14 * orig_w, 1.35 * median_bh)
-                for idx_a in range(len(cand_k)):
+                drop_locs: List[int] = []
+                for idx_a in range(len(hit_locs)):
                     lo = max(0, idx_a - 2)
-                    hi = min(len(cand_k), idx_a + 3)
-                    med_x = float(np.median(xs_arr[lo:hi]))
-                    med_y = float(np.median(ys_arr[lo:hi]))
-                    if np.hypot(xs_arr[idx_a] - med_x, ys_arr[idx_a] - med_y) > max_spike:
-                        keep_mask[idx_a] = False
-                if int(keep_mask.sum()) >= 2:
-                    cand_k = [cand_k[i] for i in range(len(cand_k)) if keep_mask[i]]
-                    cand_x = [cand_x[i] for i in range(len(cand_x)) if keep_mask[i]]
-                    cand_y = [cand_y[i] for i in range(len(cand_y)) if keep_mask[i]]
-                    cand_r = [cand_r[i] for i in range(len(cand_r)) if keep_mask[i]]
-                    cand_cf = [cand_cf[i] for i in range(len(cand_cf)) if keep_mask[i]]
+                    hi = min(len(hit_locs), idx_a + 3)
+                    win_locs = hit_locs[lo:hi]
+                    med_x = float(np.median(obs_x[win_locs]))
+                    med_y = float(np.median(obs_y[win_locs]))
+                    loc_cur = int(hit_locs[idx_a])
+                    if np.hypot(obs_x[loc_cur] - med_x, obs_y[loc_cur] - med_y) > max_spike:
+                        drop_locs.append(loc_cur)
+                if len(hit_locs) - len(drop_locs) >= 2:
+                    for dl in drop_locs:
+                        valid_ball[dl] = False
+                        obs_kind[dl] = "none"
 
-            for k_i, r_i, cf_i in zip(cand_k, cand_r, cand_cf):
-                samp_rad[k_i] = r_i
-                samp_conf[k_i] = cf_i
-                samp_src[k_i] = "bball_yolo"
+            # Occlusion Bridge: when ball is hidden by arms/bodies for >= 3 sampled frames (or whole close-up shot),
+            # bridge using high-confidence `player-in-possession / jump-shot / layup-dunk` upper-gather region!
+            surviving_locs = np.flatnonzero(valid_ball)
+            for loc in range(seg_len):
+                if valid_ball[loc]:
+                    continue
+                if len(surviving_locs) > 0:
+                    nearest_dist = int(np.min(np.abs(surviving_locs - loc)))
+                    if nearest_dist < 3:
+                        continue  # Short 1-2 frame gaps are handled cleanly by Kalman velocity prediction
+                players_k, _, rims_k = norm_dets[s_pos + loc]
+                best_act: Optional[PlayerTuple] = None
+                best_act_sc = 0.28
+                ref_x = float(obs_x[surviving_locs[np.argmin(np.abs(surviving_locs - loc))]]) if len(surviving_locs) > 0 else None
+                ref_y = float(obs_y[surviving_locs[np.argmin(np.abs(surviving_locs - loc))]]) if len(surviving_locs) > 0 else None
 
-            shot_seq = np.arange(s_pos, e_pos + 1, dtype=np.float64)
-            if cand_k:
-                ix = np.interp(shot_seq, np.array(cand_k, dtype=np.float64), np.array(cand_x))
-                iy = np.interp(shot_seq, np.array(cand_k, dtype=np.float64), np.array(cand_y))
-                if len(shot_seq) >= 3:
-                    ix = _zero_phase_smooth(ix, alpha=0.36, passes=2)
-                    iy = _zero_phase_smooth(iy, alpha=0.36, passes=2)
+                for p in players_k:
+                    off_c = p[5]
+                    if off_c < 0.28:
+                        continue
+                    px = 0.5 * (p[0] + p[2])
+                    py = p[1] + 0.28 * (p[3] - p[1])  # Upper chest / shooting gather zone
+                    prox_pen = 0.0
+                    if ref_x is not None and ref_y is not None:
+                        d_ref = float(np.hypot(px - ref_x, py - ref_y))
+                        if d_ref > 2.6 * median_bh:
+                            continue
+                        prox_pen = 0.15 * (d_ref / max(40.0, median_bh))
+                    sc = off_c - prox_pen
+                    if sc > best_act_sc:
+                        best_act_sc = sc
+                        best_act = p
+
+                if best_act is not None:
+                    obs_x[loc] = float(np.clip(0.5 * (best_act[0] + best_act[2]), 0.04 * orig_w, 0.96 * orig_w))
+                    obs_y[loc] = float(np.clip(best_act[1] + 0.28 * (best_act[3] - best_act[1]), 0.04 * orig_h, 0.92 * orig_h))
+                    obs_cf[loc] = float(0.55 * best_act[5])
+                    obs_var[loc] = (0.35 * median_bh) ** 2  # Higher uncertainty than direct ball detection
+                    valid_ball[loc] = True
+                    obs_kind[loc] = "possession_bridge"
+                    possession_bridge_hits += 1
+                elif len(surviving_locs) == 0 and rims_k:
+                    # Last-resort anchor for ultra-tight rim/layup angle when ball is blurred
+                    rm = max(rims_k, key=lambda r: r[3])
+                    obs_x[loc] = float(np.clip(rm[0], 0.05 * orig_w, 0.95 * orig_w))
+                    obs_y[loc] = float(np.clip(rm[1] + 0.35 * median_bh, 0.05 * orig_h, 0.92 * orig_h))
+                    obs_cf[loc] = 0.25
+                    obs_var[loc] = (0.55 * median_bh) ** 2
+                    valid_ball[loc] = True
+                    obs_kind[loc] = "possession_bridge"
+
+            if np.any(valid_ball):
+                accel_px = max(120.0, 3.2 * median_bh)
+                kx = _kalman_rts_smooth_1d(obs_x, obs_var, valid_ball, dt=dt_sec, accel_std=accel_px)
+                ky = _kalman_rts_smooth_1d(obs_y, obs_var, valid_ball, dt=dt_sec, accel_std=accel_px)
+                if seg_len >= 3:
+                    kx = _zero_phase_smooth(kx, alpha=0.42, passes=1)
+                    ky = _zero_phase_smooth(ky, alpha=0.42, passes=1)
                 max_samp_step = 0.028 * orig_w * max(1, scan_stride)
-                samp_bx[s_pos : e_pos + 1] = _clamp_slew_rate(ix, max_step=max_samp_step)
-                samp_by[s_pos : e_pos + 1] = _clamp_slew_rate(iy, max_step=max_samp_step)
-                density = len(cand_k) / float(max(1, e_pos - s_pos + 1))
-                shot_has_ball[s_pos : e_pos + 1] = float(np.clip(0.55 + density, 0.55, 1.0))
-                for k in range(s_pos, e_pos + 1):
-                    if samp_conf[k] == 0.0:
+                samp_bx[s_pos : e_pos + 1] = np.clip(_clamp_slew_rate(kx, max_step=max_samp_step), 0.02 * orig_w, 0.98 * orig_w)
+                samp_by[s_pos : e_pos + 1] = np.clip(_clamp_slew_rate(ky, max_step=max_samp_step), 0.02 * orig_h, 0.96 * orig_h)
+
+                direct_cnt = sum(1 for kd in obs_kind if kd == "bball_yolo")
+                bridge_cnt = sum(1 for kd in obs_kind if kd == "possession_bridge")
+                eff_density = (direct_cnt + 0.65 * bridge_cnt) / float(max(1, seg_len))
+                shot_has_ball[s_pos : e_pos + 1] = float(np.clip(0.55 + eff_density, 0.55, 1.0))
+
+                for loc in range(seg_len):
+                    k = s_pos + loc
+                    if obs_kind[loc] == "bball_yolo":
+                        samp_rad[k] = obs_r[loc]
+                        samp_conf[k] = obs_cf[loc]
+                        samp_src[k] = "bball_yolo"
+                    elif obs_kind[loc] == "possession_bridge":
+                        samp_conf[k] = obs_cf[loc]
+                        samp_src[k] = "possession_bridge"
+                    else:
                         samp_conf[k] = 0.25
+                        samp_src[k] = "ball_interp"
             else:
                 shot_has_ball[s_pos : e_pos + 1] = 0.0
 
-        # Evaluate physical collisions STRICTLY INSIDE the single `ball_box` around `(bx, by)`!
+        # Stage B: Unclipped ByteTrack-style Player Tracklets + Hysteresis Offense/Defense Role Solver inside Ball Box
         samp_ball_box = np.zeros((n_samp, 4), dtype=np.float64)
         samp_bodies_cnt = np.zeros(n_samp, dtype=np.int32)
         samp_contact = np.zeros(n_samp, dtype=np.float64)
         samp_kin = np.zeros((n_samp, ROLE_KINEMATIC_DIM), dtype=np.float64)
+        samp_crop_hints = np.zeros((n_samp, 6), dtype=np.float64)
+        samp_crop_hints[:, 0] = 0.50
+        samp_crop_hints[:, 1] = 0.45
+        samp_crop_hints[:, 2:] = -1.0
 
-        dt_sec = max(1.0 / fps, scan_stride / fps)
-        prev_c1: Optional[Tuple[float, float]] = None
-        prev_c2: Optional[Tuple[float, float]] = None
+        shot_start_set = {s_pos for s_pos, _ in shot_sample_ranges}
+        active_tracks: List[_PlayerTracklet] = []
+        next_track_id = 1
+        prev_off_id: int = -1
+        prev_def_id: int = -1
         prev_patch_gray: Optional[np.ndarray] = None
 
         for s_idx in range(n_samp):
-            if sampled_indices[s_idx] in {b[0] for b in shot_boundaries}:
-                prev_c1 = None
-                prev_c2 = None
+            if s_idx in shot_start_set:
+                active_tracks = []
+                prev_off_id = -1
+                prev_def_id = -1
                 prev_patch_gray = None
 
-            bx, by = samp_bx[s_idx], samp_by[s_idx]
+            bx, by = float(samp_bx[s_idx]), float(samp_by[s_idx])
             bbox_zone = _make_ball_box(bx, by, float(ball_box_side), orig_w, orig_h)
             samp_ball_box[s_idx] = bbox_zone
-            zone_area = max(1.0, (bbox_zone[2] - bbox_zone[0]) * (bbox_zone[3] - bbox_zone[1]))
+            zone_w = max(8.0, bbox_zone[2] - bbox_zone[0])
+            zone_h = max(8.0, bbox_zone[3] - bbox_zone[1])
+            zone_area = zone_w * zone_h
 
-            # Measure pixel-level motion energy strictly inside the Ball Box!
+            samp_crop_hints[s_idx, 0] = float(np.clip((bx - bbox_zone[0]) / zone_w, 0.02, 0.98))
+            samp_crop_hints[s_idx, 1] = float(np.clip((by - bbox_zone[1]) / zone_h, 0.02, 0.98))
+
+            # Pixel-level motion energy strictly inside `ball_box`
             frm_s = sampled_frames_bgr[s_idx]
             zx1 = int(np.clip(round(bbox_zone[0] * sx_inv), 0, decoded.down_w - 2))
             zy1 = int(np.clip(round(bbox_zone[1] * sy_inv), 0, decoded.down_h - 2))
@@ -737,89 +1074,228 @@ class BallCentricTracker:
             motion_energy = float(np.clip(motion_energy, 0.0, 1.0))
             prev_patch_gray = patch_gray
 
-            # Clip all detected bodies strictly to `bbox_zone` — anything outside the ball box is ignored!
-            bodies_raw, _ = all_detections[s_idx]
-            clipped_in_box: List[Tuple[float, Tuple[float, float, float, float]]] = []
-            for b in bodies_raw:
-                clipped = _clip_box_to_zone(b, bbox_zone)
+            # Predict existing unclipped player tracklets forward
+            for trk in active_tracks:
+                trk.age += 1
+                dx_pred = trk.vx * dt_sec
+                dy_pred = trk.vy * dt_sec
+                trk.box = (
+                    trk.box[0] + dx_pred,
+                    trk.box[1] + dy_pred,
+                    trk.box[2] + dx_pred,
+                    trk.box[3] + dy_pred,
+                )
+                trk.cx += dx_pred
+                trk.cy += dy_pred
+
+            players_raw, _, _ = norm_dets[s_idx]
+            high_dets = [p for p in players_raw if p[4] >= 0.34]
+            low_dets = [p for p in players_raw if p[4] < 0.34]
+
+            matched_trk_ids: set[int] = set()
+
+            def _associate_detections(det_list: List[PlayerTuple], max_norm_dist: float) -> List[PlayerTuple]:
+                unmatched: List[PlayerTuple] = []
+                for det in det_list:
+                    dbox = det[:4]
+                    dcx, dcy = 0.5 * (det[0] + det[2]), 0.5 * (det[1] + det[3])
+                    best_trk: Optional[_PlayerTracklet] = None
+                    best_score = -1e9
+                    for trk in active_tracks:
+                        if trk.track_id in matched_trk_ids:
+                            continue
+                        iou = _box_iou(dbox, trk.box)
+                        ndist = float(np.hypot(dcx - trk.cx, dcy - trk.cy)) / max(40.0, median_bh)
+                        if iou < 0.10 and ndist > max_norm_dist:
+                            continue
+                        score = 2.0 * iou - 0.65 * ndist
+                        if score > best_score:
+                            best_score = score
+                            best_trk = trk
+
+                    if best_trk is not None:
+                        raw_vx = (dcx - (best_trk.cx - best_trk.vx * dt_sec)) / max(1e-3, best_trk.age * dt_sec)
+                        raw_vy = (dcy - (best_trk.cy - best_trk.vy * dt_sec)) / max(1e-3, best_trk.age * dt_sec)
+                        # Clamp implausible teleportation & smooth track velocity
+                        max_v = 5.5 * median_bh
+                        raw_vx = float(np.clip(raw_vx, -max_v, max_v))
+                        raw_vy = float(np.clip(raw_vy, -max_v, max_v))
+                        best_trk.vx = 0.55 * raw_vx + 0.45 * best_trk.vx if best_trk.hits >= 2 else raw_vx
+                        best_trk.vy = 0.55 * raw_vy + 0.45 * best_trk.vy if best_trk.hits >= 2 else raw_vy
+                        best_trk.box = dbox
+                        best_trk.cx = dcx
+                        best_trk.cy = dcy
+                        best_trk.age = 0
+                        best_trk.hits += 1
+                        best_trk.avg_off_cue = 0.65 * best_trk.avg_off_cue + 0.35 * det[5]
+                        best_trk.avg_def_cue = 0.65 * best_trk.avg_def_cue + 0.35 * det[6]
+                        ball_prox_now = float(np.clip(1.0 - np.hypot(dcx - bx, (det[1] + 0.32 * (det[3] - det[1])) - by) / max(40.0, 1.4 * median_bh), 0.0, 1.0))
+                        best_trk.pre_ball_prox = 0.72 * best_trk.pre_ball_prox + 0.28 * ball_prox_now
+                        matched_trk_ids.add(best_trk.track_id)
+                    else:
+                        unmatched.append(det)
+                return unmatched
+
+            unmatched_high = _associate_detections(high_dets, max_norm_dist=1.15)
+            _associate_detections(low_dets, max_norm_dist=0.75)
+
+            for det in unmatched_high:
+                dcx, dcy = 0.5 * (det[0] + det[2]), 0.5 * (det[1] + det[3])
+                ball_prox_init = float(
+                    np.clip(1.0 - np.hypot(dcx - bx, (det[1] + 0.32 * (det[3] - det[1])) - by) / max(40.0, 1.4 * median_bh), 0.0, 1.0)
+                )
+                active_tracks.append(
+                    _PlayerTracklet(
+                        track_id=next_track_id,
+                        box=det[:4],
+                        cx=dcx,
+                        cy=dcy,
+                        vx=0.0,
+                        vy=0.0,
+                        age=0,
+                        hits=1,
+                        avg_off_cue=det[5],
+                        avg_def_cue=det[6],
+                        pre_ball_prox=ball_prox_init,
+                    )
+                )
+                next_track_id += 1
+
+            # Prune stale tracks (> 2 missed frames)
+            active_tracks = [t for t in active_tracks if t.age <= 2]
+
+            # Filter tracks interacting inside `ball_box` (evaluating overlap strictly inside `ball_box`,
+            # while keeping full unclipped tracklet kinematics for true velocities!)
+            in_box_candidates: List[Tuple[_PlayerTracklet, Tuple[float, float, float, float], float]] = []
+            for trk in active_tracks:
+                if trk.age > 1:
+                    continue
+                clipped = _clip_box_to_zone(trk.box, bbox_zone)
                 if clipped is None:
                     continue
                 c_area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-                if c_area >= 0.05 * zone_area:
-                    d_to_ball = float(np.hypot(0.5 * (clipped[0] + clipped[2]) - bx, 0.5 * (clipped[1] + clipped[3]) - by))
-                    clipped_in_box.append((d_to_ball, clipped))
+                if c_area >= 0.045 * zone_area:
+                    # Measure ball distance to player's upper-body/hand zone inside the box
+                    hand_x = 0.5 * (clipped[0] + clipped[2])
+                    hand_y = clipped[1] + 0.35 * (clipped[3] - clipped[1])
+                    d_to_ball = float(np.hypot(hand_x - bx, hand_y - by))
+                    in_box_candidates.append((trk, clipped, d_to_ball))
 
-            clipped_in_box.sort(key=lambda item: item[0])
-            samp_bodies_cnt[s_idx] = len(clipped_in_box)
+            in_box_candidates.sort(key=lambda item: item[2])
+            samp_bodies_cnt[s_idx] = len(in_box_candidates)
 
             norm_s = float(max(32, ball_box_side))
-            if len(clipped_in_box) >= 2 and shot_has_ball[s_idx] > 0.0:
-                d1, b1 = clipped_in_box[0]  # Body closest to ball inside the box
-                d2, b2 = clipped_in_box[1]  # Contesting body inside the box
-                c1x, c1y = 0.5 * (b1[0] + b1[2]), 0.5 * (b1[1] + b1[3])
-                c2x, c2y = 0.5 * (b2[0] + b2[2]), 0.5 * (b2[1] + b2[3])
+            vel_norm_unit = float(max(40.0, median_bh))
 
-                in_box_iou = _box_iou(b1, b2)
-                sep_norm = float(np.hypot(c1x - c2x, c1y - c2y) / norm_s)
-                d1_norm = float(d1 / norm_s)
-                d2_norm = float(d2 / norm_s)
+            if len(in_box_candidates) >= 2 and shot_has_ball[s_idx] > 0.0:
+                # Consider up to top 3 closest tracks in the ball box and solve (Offense, Defense) assignment
+                pool_cands = in_box_candidates[:3]
 
-                v1x = (c1x - prev_c1[0]) / (norm_s * dt_sec) if prev_c1 is not None else 0.0
-                v1y = (c1y - prev_c1[1]) / (norm_s * dt_sec) if prev_c1 is not None else 0.0
-                v2x = (c2x - prev_c2[0]) / (norm_s * dt_sec) if prev_c2 is not None else 0.0
-                v2y = (c2y - prev_c2[1]) / (norm_s * dt_sec) if prev_c2 is not None else 0.0
+                def _offense_affinity(item: Tuple[_PlayerTracklet, Tuple[float, float, float, float], float]) -> float:
+                    t_cand, _, d_b = item
+                    hysteresis = 0.0
+                    if t_cand.track_id == prev_off_id:
+                        hysteresis += 0.70
+                    if t_cand.track_id == prev_def_id:
+                        hysteresis -= 0.70
+                    return (
+                        1.75 * t_cand.avg_off_cue
+                        - 1.75 * t_cand.avg_def_cue
+                        + 0.85 * t_cand.pre_ball_prox
+                        + 0.55 * float(np.clip(1.0 - d_b / norm_s, 0.0, 1.0))
+                        + hysteresis
+                    )
 
-                sp1 = float(np.clip(np.hypot(v1x, v1y) / 3.5, 0.0, 2.0))
-                sp2 = float(np.clip(np.hypot(v2x, v2y) / 3.5, 0.0, 2.0))
+                best_pair_idx = (0, 1)
+                best_pair_margin = -1e9
+                for i_c in range(len(pool_cands)):
+                    for j_c in range(len(pool_cands)):
+                        if i_c == j_c:
+                            continue
+                        # Combine Offense-vs-Defense role separation with ball-proximity relevance
+                        prox_sum = (pool_cands[i_c][2] + pool_cands[j_c][2]) / norm_s
+                        margin = (_offense_affinity(pool_cands[i_c]) - _offense_affinity(pool_cands[j_c])) - 0.45 * prox_sum
+                        if margin > best_pair_margin:
+                            best_pair_margin = margin
+                            best_pair_idx = (i_c, j_c)
 
-                u_vec = np.array([c2x - c1x, c2y - c1y], dtype=np.float64)
-                u_norm = float(np.linalg.norm(u_vec))
-                u_hat = (u_vec / u_norm) if u_norm > 1e-4 else np.array([1.0, 0.0])
+                t_off, b_off_clip, d_off = pool_cands[best_pair_idx[0]]
+                t_def, b_def_clip, d_def = pool_cands[best_pair_idx[1]]
+                prev_off_id = t_off.track_id
+                prev_def_id = t_def.track_id
 
-                closing_v = float(np.clip(np.dot(np.array([v1x - v2x, v1y - v2y]) / 3.5, u_hat), -1.5, 1.5))
-                contester_stationary = float(np.exp(-2.8 * sp2))
+                # Record crop-relative centers of Offense & Defense inside `ball_box` for Pose alignment
+                off_cx_clip = 0.5 * (b_off_clip[0] + b_off_clip[2])
+                off_cy_clip = 0.5 * (b_off_clip[1] + b_off_clip[3])
+                def_cx_clip = 0.5 * (b_def_clip[0] + b_def_clip[2])
+                def_cy_clip = 0.5 * (b_def_clip[1] + b_def_clip[3])
+                samp_crop_hints[s_idx, 2] = float(np.clip((off_cx_clip - bbox_zone[0]) / zone_w, 0.0, 1.0))
+                samp_crop_hints[s_idx, 3] = float(np.clip((off_cy_clip - bbox_zone[1]) / zone_h, 0.0, 1.0))
+                samp_crop_hints[s_idx, 4] = float(np.clip((def_cx_clip - bbox_zone[0]) / zone_w, 0.0, 1.0))
+                samp_crop_hints[s_idx, 5] = float(np.clip((def_cy_clip - bbox_zone[1]) / zone_h, 0.0, 1.0))
+
+                in_box_iou = _box_iou(b_off_clip, b_def_clip)
+                full_iou = _box_iou(t_off.box, t_def.box)
+                eff_iou = max(in_box_iou, full_iou)
+
+                # Unclipped center separation & true unclipped speeds (body-heights / sec)!
+                u_vec = np.array([t_def.cx - t_off.cx, t_def.cy - t_off.cy], dtype=np.float64)
+                u_norm_px = float(np.linalg.norm(u_vec))
+                sep_norm = float(u_norm_px / norm_s)
+                u_hat = (u_vec / u_norm_px) if u_norm_px > 1e-4 else np.array([1.0, 0.0])
+
+                d_off_norm = float(d_off / norm_s)
+                d_def_norm = float(d_def / norm_s)
+
+                v1x, v1y = t_off.vx / vel_norm_unit, t_off.vy / vel_norm_unit
+                v2x, v2y = t_def.vx / vel_norm_unit, t_def.vy / vel_norm_unit
+                sp_off = float(np.clip(np.hypot(v1x, v1y) / 2.8, 0.0, 2.0))
+                sp_def = float(np.clip(np.hypot(v2x, v2y) / 2.8, 0.0, 2.0))
+
+                closing_v = float(np.clip(np.dot(np.array([v1x - v2x, v1y - v2y]) / 2.8, u_hat), -1.5, 1.5))
+                defender_stationary = float(np.exp(-2.4 * sp_def))
                 v1_mag = float(np.hypot(v1x, v1y))
-                into_align = float(np.dot(np.array([v1x, v1y]) / v1_mag, u_hat)) if v1_mag > 0.10 else 0.0
-                vert_diff = float(np.clip((b2[1] - b1[1]) / norm_s, -1.0, 1.0))
+                into_align = float(np.dot(np.array([v1x, v1y]) / v1_mag, u_hat)) if v1_mag > 0.12 else 0.0
+                vert_diff = float(np.clip((t_def.box[1] - t_off.box[1]) / vel_norm_unit, -1.0, 1.0))
 
                 samp_kin[s_idx, :10] = [
-                    float(np.clip(d1_norm, 0.0, 2.0)),
-                    float(np.clip(d2_norm, 0.0, 2.0)),
-                    in_box_iou,
+                    float(np.clip(d_off_norm, 0.0, 2.0)),
+                    float(np.clip(d_def_norm, 0.0, 2.0)),
+                    eff_iou,
                     float(np.clip(sep_norm, 0.0, 2.0)),
-                    sp1,
-                    sp2,
+                    sp_off,
+                    sp_def,
                     closing_v,
-                    contester_stationary,
+                    defender_stationary,
                     into_align,
                     vert_diff,
                 ]
+                # Clean fallback initialization for [10..15] (overwritten by confidence-gated YOLOv11-Pose on crops)
                 samp_kin[s_idx, 10:16] = [
                     float(np.clip(sep_norm * 0.75, 0.0, 2.0)),
-                    float(np.clip(d2_norm, 0.0, 2.0)),
+                    float(np.clip(d_def_norm, 0.0, 2.0)),
                     float(np.clip(1.0 - sep_norm, 0.0, 1.0)),
-                    float(np.clip(1.0 - 0.35 * sp2, 0.0, 1.0)),
-                    float(np.clip(max(0.0, into_align) * in_box_iou, 0.0, 1.0)),
-                    float(np.clip(in_box_iou * max(0.0, vert_diff + 0.3), 0.0, 1.0)),
+                    float(np.clip(1.0 - 0.35 * sp_def, 0.0, 1.0)),
+                    float(np.clip(max(0.0, into_align) * eff_iou, 0.0, 1.0)),
+                    float(np.clip(eff_iou * max(0.0, vert_diff + 0.3), 0.0, 1.0)),
                 ]
 
-                tightness = float(np.clip(1.10 - 0.90 * sep_norm, 0.0, 1.0))
-                ball_prox = float(np.clip(1.10 - 0.75 * (d1_norm + d2_norm), 0.0, 1.0))
+                tightness = float(np.clip(1.12 - 0.88 * sep_norm, 0.0, 1.0))
+                ball_prox = float(np.clip(1.12 - 0.72 * (d_off_norm + d_def_norm), 0.0, 1.0))
+                closing_boost = float(np.clip(0.18 * max(0.0, closing_v), 0.0, 0.20))
                 samp_contact[s_idx] = float(
                     np.clip(
-                        (0.38 * tightness + 0.30 * ball_prox + 0.38 * in_box_iou + 0.16 * motion_energy)
+                        (0.36 * tightness + 0.28 * ball_prox + 0.36 * eff_iou + 0.14 * motion_energy + closing_boost)
                         * shot_has_ball[s_idx],
                         0.0,
                         1.0,
                     )
                 )
-                prev_c1 = (c1x, c1y)
-                prev_c2 = (c2x, c2y)
-            elif len(clipped_in_box) == 1 and shot_has_ball[s_idx] > 0.0:
-                # Single or NMS-merged colliding silhouette inside the Ball Box
-                d1, b1 = clipped_in_box[0]
-                c_area_frac = ((b1[2] - b1[0]) * (b1[3] - b1[1])) / zone_area
-                w_frac = (b1[2] - b1[0]) / norm_s
+            elif len(in_box_candidates) == 1 and shot_has_ball[s_idx] > 0.0:
+                # Heavily occluded / NMS-merged colliding silhouette inside the Ball Box
+                t_one, b1_clip, d1 = in_box_candidates[0]
+                c_area_frac = ((b1_clip[2] - b1_clip[0]) * (b1_clip[3] - b1_clip[1])) / zone_area
+                w_frac = (b1_clip[2] - b1_clip[0]) / norm_s
                 samp_kin[s_idx, 0] = float(np.clip(d1 / norm_s, 0.0, 2.0))
                 samp_kin[s_idx, 2] = float(np.clip(0.5 * w_frac, 0.0, 0.6))
                 samp_contact[s_idx] = float(
@@ -829,13 +1305,8 @@ class BallCentricTracker:
                         0.68,
                     )
                 )
-                prev_c1 = (0.5 * (b1[0] + b1[2]), 0.5 * (b1[1] + b1[3]))
-                prev_c2 = None
             else:
-                # Close-up / occluded bodies: rely strictly on pixel motion energy inside the Ball Box
                 samp_contact[s_idx] = float(0.24 * motion_energy * shot_has_ball[s_idx])
-                prev_c1 = None
-                prev_c2 = None
 
         samp_arr = np.array(sampled_indices, dtype=np.int32)
         smooth_box = samp_ball_box.copy()
@@ -866,8 +1337,11 @@ class BallCentricTracker:
         )
 
         frame_tracks: List[FrameBallTrack] = []
+        frame_crop_hints: List[Tuple[float, float, float, float, float, float]] = []
         for f_i in range(n_full):
             s_ref = int(nearest_samp[f_i])
+            ch = samp_crop_hints[s_ref]
+            frame_crop_hints.append((float(ch[0]), float(ch[1]), float(ch[2]), float(ch[3]), float(ch[4]), float(ch[5])))
             frame_tracks.append(
                 FrameBallTrack(
                     frame_idx=f_i,
@@ -905,6 +1379,7 @@ class BallCentricTracker:
         if shot_peaks and shot_peaks[0][1] > float(full_contact[peak_frame_idx]):
             peak_frame_idx = shot_peaks[0][0]
 
+        eff_ball_hits = direct_ball_hits + 0.5 * possession_bridge_hits
         return VideoTrackingResult(
             video_path=decoded.video_path,
             total_frames=n_full,
@@ -914,11 +1389,12 @@ class BallCentricTracker:
             peak_frame_idx=peak_frame_idx,
             peak_timestamp_sec=float(peak_frame_idx / fps),
             peak_contact_score=float(full_contact[peak_frame_idx]),
-            ball_detection_rate=float(direct_ball_hits / max(1, n_samp)),
+            ball_detection_rate=float(min(1.0, eff_ball_hits / max(1, n_samp))),
             ball_box_side=ball_box_side,
             shot_boundaries=shot_boundaries,
             shot_peaks=shot_peaks,
             frame_tracks=frame_tracks,
+            frame_crop_hints=frame_crop_hints,
         )
 
     def analyze_video(
@@ -937,7 +1413,9 @@ class BallCentricTracker:
             end_sec=end_sec,
         )
         dets = self.detect_super_batch_clips([decoded])[0]
-        return self.build_tracking_from_decoded(decoded, dets, ball_box_scale=ball_box_scale)
+        res = self.build_tracking_from_decoded(decoded, dets, ball_box_scale=ball_box_scale)
+        del decoded
+        return res
 
     def select_multi_angle_peaks(
         self,
@@ -954,12 +1432,28 @@ class BallCentricTracker:
         num_windows: Optional[int] = None,
         manual_center_frame: Optional[int] = None,
     ) -> List[int]:
+        """
+        Select up to `k` candidate windows for VARS multi-view inference:
+          1. Prioritizes distinct high-contact camera angles (`shot_peaks`) if the clip is a multi-angle replay.
+          2. Fills remaining slots with temporal offsets around the primary peak inside the best angle.
+        """
         k = num_windows if num_windows is not None else self.profile.inference_windows
-        peak = track_result.peak_frame_idx if manual_center_frame is None else int(
-            np.clip(manual_center_frame, 0, max(0, track_result.total_frames - 1))
+        peak = (
+            track_result.peak_frame_idx
+            if manual_center_frame is None
+            else int(np.clip(manual_center_frame, 0, max(0, track_result.total_frames - 1)))
         )
         if k <= 1 or track_result.total_frames < 8:
             return [peak]
+
+        centers: List[int] = [peak]
+        if manual_center_frame is None and len(track_result.shot_peaks) >= 2:
+            top_sc = max(1e-4, track_result.shot_peaks[0][1])
+            for pk_f, sc in track_result.shot_peaks:
+                if len(centers) >= k:
+                    break
+                if sc >= max(0.14, 0.55 * top_sc) and all(abs(pk_f - c) >= 8 for c in centers):
+                    centers.append(int(pk_f))
 
         delta = max(2, int(round(0.28 * track_result.fps)))
         shot_s, shot_e = 0, track_result.total_frames - 1
@@ -968,7 +1462,6 @@ class BallCentricTracker:
                 shot_s, shot_e = s, e
                 break
 
-        centers = [peak]
         for mult in (-1, 1, -2, 2):
             if len(centers) >= k:
                 break
@@ -1011,7 +1504,7 @@ class BallCentricTracker:
         tube_size: Optional[int] = None,
         window_duration_sec: float = 1.25,
     ) -> Tuple[List[np.ndarray], np.ndarray]:
-        """Crop 1:1 from the exact `ball_box` directly out of the High-RAM scan buffer."""
+        """Fallback RAM cropper preserving backward compatibility."""
         spatial = tube_size or self.profile.tube_size
         target_indices = self._compute_window_indices(
             track_result,
@@ -1051,33 +1544,41 @@ class BallCentricTracker:
         self,
         tube_crop_sequences: List[List[np.ndarray]],
         base_kin_sequences: List[np.ndarray],
+        crop_hint_sequences: Optional[List[List[Tuple[float, float, float, float, float, float]]]] = None,
     ) -> List[np.ndarray]:
+        """
+        Run confidence-gated (`conf >= 0.30`), role-aligned `YOLOv11-Pose` in bounded mini-batches
+        without duplicating the entire crop corpus in RAM.
+        """
         pose_model = self._ensure_pose_yolo()
         if pose_model is None or not tube_crop_sequences:
             return [bk.copy() for bk in base_kin_sequences]
 
-        flat_bgr: List[np.ndarray] = []
         index_map: List[Tuple[int, int]] = []
         for t_seq_i, seq_rgb in enumerate(tube_crop_sequences):
-            for f_i, rgb in enumerate(seq_rgb):
-                flat_bgr.append(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            for f_i in range(len(seq_rgb)):
                 index_map.append((t_seq_i, f_i))
 
-        if not flat_bgr:
+        if not index_map:
             return [bk.copy() for bk in base_kin_sequences]
 
-        crop_h, crop_w = flat_bgr[0].shape[:2]
+        first_crop = tube_crop_sequences[0][0]
+        crop_h, crop_w = first_crop.shape[:2]
         pose_imgsz = max(224, min(320, crop_h))
         extra_kwargs = self._cuda_predict_kwargs()
 
         refined = [bk.copy() for bk in base_kin_sequences]
         idx = 0
-        total = len(flat_bgr)
+        total = len(index_map)
 
         try:
             while idx < total:
                 bsize = min(self._active_pose_batch, total - idx)
-                sub_bgr = flat_bgr[idx : idx + bsize]
+                sub_map = index_map[idx : idx + bsize]
+                sub_bgr = [
+                    cv2.cvtColor(tube_crop_sequences[s_i][f_i], cv2.COLOR_RGB2BGR)
+                    for s_i, f_i in sub_map
+                ]
                 try:
                     results = pose_model.predict(
                         sub_bgr,
@@ -1088,27 +1589,151 @@ class BallCentricTracker:
                         verbose=False,
                         **extra_kwargs,
                     )
-                    for offset, res in enumerate(results):
+                    for (seq_idx, frame_pos), res in zip(sub_map, results):
                         if res.keypoints is None or res.boxes is None or len(res.boxes) < 2:
                             continue
-                        kpts = res.keypoints.xy.detach().cpu().numpy()
-                        seq_idx, frame_pos = index_map[idx + offset]
-                        refined[seq_idx][frame_pos] = _compute_single_crop_pose_features(
-                            kpts, crop_w, crop_h, refined[seq_idx][frame_pos]
+                        kpts_xy = res.keypoints.xy.detach().cpu().numpy()
+                        kpts_cf = (
+                            res.keypoints.conf.detach().cpu().numpy()
+                            if getattr(res.keypoints, "conf", None) is not None
+                            else None
                         )
+                        hint = (
+                            crop_hint_sequences[seq_idx][frame_pos]
+                            if (
+                                crop_hint_sequences is not None
+                                and seq_idx < len(crop_hint_sequences)
+                                and frame_pos < len(crop_hint_sequences[seq_idx])
+                            )
+                            else None
+                        )
+                        refined[seq_idx][frame_pos] = _compute_single_crop_pose_features(
+                            kpts_xy=kpts_xy,
+                            kpts_conf=kpts_cf,
+                            crop_w=crop_w,
+                            crop_h=crop_h,
+                            base_row=refined[seq_idx][frame_pos],
+                            crop_hint=hint,
+                        )
+                    del results
+                    del sub_bgr
                     idx += bsize
                 except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and self._active_pose_batch > 16:
-                        self._active_pose_batch = max(16, self._active_pose_batch // 2)
+                    if "out of memory" in str(exc).lower() and self._active_pose_batch > 8:
+                        self._active_pose_batch = max(8, self._active_pose_batch // 2)
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
-                        logger.warning("CUDA OOM in Pose super-batch -> backed off to %d", self._active_pose_batch)
+                        logger.warning("CUDA OOM in Pose batch -> backed off to %d", self._active_pose_batch)
                     else:
                         raise
         except Exception as exc:
-            logger.debug("Pose super-batch skipped: %s", exc)
+            logger.debug("Pose refinement skipped: %s", exc)
 
         return refined
+
+    def extract_multi_window_tubes_and_poses(
+        self,
+        video_path: str | Path,
+        track_result: VideoTrackingResult,
+        center_frames: Sequence[int],
+        tube_frames: Optional[int] = None,
+        tube_size: Optional[int] = None,
+        window_duration_sec: float = 1.25,
+        run_pose: bool = True,
+    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Single-pass exact full-resolution extractor across ALL requested `center_frames`!
+          - Opens `video_path` ONCE, uses fast C++ `cap.grab()` sequential scan, and decodes ONLY
+            the union of target frame indices across all windows/angles.
+          - Guarantees 100% identical crop sharpness & temporal cadence between Training and Inference.
+        """
+        if not center_frames:
+            return []
+
+        spatial = tube_size or self.profile.tube_size
+        per_window_indices: List[np.ndarray] = [
+            self._compute_window_indices(
+                track_result,
+                center_frame=int(cf),
+                tube_frames=tube_frames,
+                window_duration_sec=window_duration_sec,
+            )
+            for cf in center_frames
+        ]
+        needed_set = {int(x) for arr in per_window_indices for x in arr}
+        max_f = max(needed_set)
+        decoded_rgb: Dict[int, np.ndarray] = {}
+
+        cap = cv2.VideoCapture(str(video_path))
+        cur_f = 0
+        last_valid_rgb: Optional[np.ndarray] = None
+        while cur_f <= max_f:
+            if not cap.grab():
+                break
+            if cur_f in needed_set:
+                ok, frm_bgr = cap.retrieve()
+                if ok and frm_bgr is not None:
+                    rgb = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
+                    decoded_rgb[cur_f] = rgb
+                    last_valid_rgb = rgb
+            cur_f += 1
+        cap.release()
+
+        if last_valid_rgb is None:
+            raise RuntimeError(f"Failed decoding action-tube frames from {video_path}")
+
+        orig_h, orig_w = last_valid_rgb.shape[:2]
+        crop_sequences_rgb: List[List[np.ndarray]] = []
+        base_kin_sequences: List[np.ndarray] = []
+        hint_sequences: List[List[Tuple[float, float, float, float, float, float]]] = []
+        has_hints = len(track_result.frame_crop_hints) == len(track_result.frame_tracks)
+
+        for target_indices in per_window_indices:
+            cropped_frames: List[np.ndarray] = []
+            win_hints: List[Tuple[float, float, float, float, float, float]] = []
+            base_kin = np.array(
+                [track_result.frame_tracks[int(i)].role_kinematics for i in target_indices],
+                dtype=np.float32,
+            )
+
+            for f_idx in target_indices:
+                fi = int(f_idx)
+                rgb = decoded_rgb.get(fi, last_valid_rgb)
+                bx1, by1, bx2, by2 = track_result.frame_tracks[fi].ball_box
+                x1 = int(np.clip(bx1, 0, orig_w - 2))
+                y1 = int(np.clip(by1, 0, orig_h - 2))
+                x2 = int(np.clip(bx2, x1 + 2, orig_w))
+                y2 = int(np.clip(by2, y1 + 2, orig_h))
+
+                patch = rgb[y1:y2, x1:x2]
+                if patch.size == 0:
+                    patch = rgb
+                resized = cv2.resize(patch, (spatial, spatial), interpolation=cv2.INTER_LINEAR)
+                cropped_frames.append(resized)
+                win_hints.append(
+                    track_result.frame_crop_hints[fi] if has_hints else (0.50, 0.45, -1.0, -1.0, -1.0, -1.0)
+                )
+
+            crop_sequences_rgb.append(cropped_frames)
+            base_kin_sequences.append(base_kin)
+            hint_sequences.append(win_hints)
+
+        del decoded_rgb
+
+        if run_pose:
+            refined_kins = self.refine_pose_super_batch(
+                crop_sequences_rgb, base_kin_sequences, crop_hint_sequences=hint_sequences
+            )
+        else:
+            refined_kins = base_kin_sequences
+
+        outputs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for crops_rgb, r_kin in zip(crop_sequences_rgb, refined_kins):
+            arr = np.stack(crops_rgb, axis=0)
+            rgb_tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).contiguous()
+            kin_tensor = torch.from_numpy(r_kin.astype(np.float32)).contiguous()
+            outputs.append((rgb_tensor, kin_tensor))
+        return outputs
 
     def extract_role_kinematics_sequence(
         self,
@@ -1131,65 +1756,16 @@ class BallCentricTracker:
         run_pose: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Crop 1:1 from `track_result.frame_tracks[i].ball_box` so model input == visible Ball Box!"""
-        spatial = tube_size or self.profile.tube_size
-        target_indices = self._compute_window_indices(
-            track_result,
-            center_frame=center_frame,
+        c_idx = track_result.peak_frame_idx if center_frame is None else int(center_frame)
+        return self.extract_multi_window_tubes_and_poses(
+            video_path=video_path,
+            track_result=track_result,
+            center_frames=[c_idx],
             tube_frames=tube_frames,
+            tube_size=tube_size,
             window_duration_sec=window_duration_sec,
-        )
-        needed_set = set(int(x) for x in target_indices)
-        max_f = int(target_indices.max())
-        decoded_rgb: Dict[int, np.ndarray] = {}
-
-        cap = cv2.VideoCapture(str(video_path))
-        cur_f = 0
-        last_valid_rgb: Optional[np.ndarray] = None
-        while cur_f <= max_f:
-            if not cap.grab():
-                break
-            if cur_f in needed_set:
-                ok, frm_bgr = cap.retrieve()
-                if ok and frm_bgr is not None:
-                    rgb = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
-                    decoded_rgb[cur_f] = rgb
-                    last_valid_rgb = rgb
-            cur_f += 1
-        cap.release()
-
-        if last_valid_rgb is None:
-            raise RuntimeError(f"Failed decoding action-tube frames from {video_path}")
-
-        orig_h, orig_w = last_valid_rgb.shape[:2]
-        cropped_frames: List[np.ndarray] = []
-        base_kin = np.array(
-            [track_result.frame_tracks[int(i)].role_kinematics for i in target_indices],
-            dtype=np.float32,
-        )
-
-        for f_idx in target_indices:
-            rgb = decoded_rgb.get(int(f_idx), last_valid_rgb)
-            bx1, by1, bx2, by2 = track_result.frame_tracks[int(f_idx)].ball_box
-            x1 = int(np.clip(bx1, 0, orig_w - 2))
-            y1 = int(np.clip(by1, 0, orig_h - 2))
-            x2 = int(np.clip(bx2, x1 + 2, orig_w))
-            y2 = int(np.clip(by2, y1 + 2, orig_h))
-
-            patch = rgb[y1:y2, x1:x2]
-            if patch.size == 0:
-                patch = rgb
-            resized = cv2.resize(patch, (spatial, spatial), interpolation=cv2.INTER_LINEAR)
-            cropped_frames.append(resized)
-
-        if run_pose:
-            refined_kin = self.refine_pose_super_batch([cropped_frames], [base_kin])[0]
-        else:
-            refined_kin = base_kin
-
-        arr = np.stack(cropped_frames, axis=0)
-        rgb_tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).contiguous()
-        kin_tensor = torch.from_numpy(refined_kin.astype(np.float32)).contiguous()
-        return rgb_tensor, kin_tensor
+            run_pose=run_pose,
+        )[0]
 
     def extract_ball_centered_tube(
         self,

@@ -98,6 +98,12 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
     p_no = float(probs.get("no_foul", 0.0)) * 100.0
     p_def = float(probs.get("defensive_foul", 0.0)) * 100.0
     p_off = float(probs.get("offensive_foul", 0.0)) * 100.0
+    v_attn = ruling_dict.get("view_attention_weights") or []
+    attn_str = (
+        f" &bull; VARS View Attn: <b>[{' / '.join(f'{w * 100:.0f}%' for w in v_attn)}]</b>"
+        if len(v_attn) > 1
+        else ""
+    )
 
     return (
         f"<div style='padding:16px 20px;border-radius:12px;border-left:6px solid {color};"
@@ -111,6 +117,7 @@ def _format_ruling_markdown(ruling_dict: Dict[str, Any]) -> str:
         f"<div style='font-size:13px;color:#64dfdf;margin-bottom:6px;'>"
         f"Single Ball Watch Box: <b>{ruling_dict.get('ball_box_side', 0)}px</b> &nbsp;|&nbsp; "
         f"<span style='color:#ffd166;'>Bodies Inside Ball Box @ Peak: <b>{ruling_dict.get('bodies_in_ball_box', 0)}</b></span>"
+        f"{attn_str}"
         f"</div>"
         f"<div style='font-size:13px;color:#cfd6e4;margin-bottom:8px;'>"
         f"No Foul: <b>{p_no:.1f}%</b> &bull; Defensive Foul: <b>{p_def:.1f}%</b> &bull; Offensive Foul: <b>{p_off:.1f}%</b>"
@@ -885,6 +892,7 @@ def _launch_tornado_fallback_server(
                     lr = float(params.get("lr") or 3e-4)
                     gamma = float(params.get("focal_gamma") or 1.5)
                     drop = float(params.get("dropout") or 0.35)
+                    max_samples = int(params.get("max_samples") or 0)
                     raw_name = Path(str(params.get("save_name") or "tuned_ai_ref.pt").strip()).name
                     if not raw_name.endswith(".pt"):
                         raw_name += ".pt"
@@ -913,6 +921,7 @@ def _launch_tornado_fallback_server(
                         backbone_mode=bmode,
                         focal_gamma=gamma,
                         dropout=drop,
+                        max_samples=max_samples,
                         progress_callback=_on_epoch,
                     )
                     _invalidate_engine_cache()

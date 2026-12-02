@@ -1,4 +1,4 @@
-"""End-to-End AI Referee Video Inference Engine: Single Ball-Box Tracking & In-Box Foul Detection."""
+"""End-to-End AI Referee Video Inference Engine: Single Ball-Box Lock & VARS Multi-View Foul Detection."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -68,6 +68,7 @@ class RefereeRuling:
     ball_detection_rate: float
     inference_windows_evaluated: int
     latency_sec: float
+    view_attention_weights: List[float] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -161,9 +162,9 @@ def _remux_h264_for_browsers(mp4_path: Path) -> None:
 
 class AIRefereeEngine:
     """
-    Pure Ball-Box Referee Engine (`Basketball-YOLO11s` + `Swin3D-S` / `R(2+1)D-18` + `YOLOv11-Pose`):
-      - Tracks ONLY a single smooth bounding box around the basketball (`ball_box`).
-      - Evaluates whether and when an on-ball foul occurs strictly inside that `ball_box`.
+    Pure Single Ball-Box Referee Engine (`Basketball-YOLO11s` + `Swin3D-S` + `YOLOv11-Pose` + VARS Attention):
+      - Renders ONLY ONE smooth bounding box around the basketball (`ball_box`).
+      - Aggregates multiple replay angles / temporal windows via VARS Gated Attention Pooling.
     """
 
     def __init__(
@@ -216,73 +217,121 @@ class AIRefereeEngine:
         )
         centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
 
-        tubes_norm: List[torch.Tensor] = []
-        roles_seq: List[torch.Tensor] = []
-        win_weights: List[float] = []
-        use_tta = self.profile.name == "colab-t4"
+        # Single-pass full-res multi-window extraction + batched Pose refinement
+        extracted_windows = self.tracker.extract_multi_window_tubes_and_poses(
+            video_path=vpath,
+            track_result=track_res,
+            center_frames=centers,
+            tube_frames=self.profile.tube_frames,
+            tube_size=self.profile.tube_size,
+            run_pose=True,
+        )
 
-        for c_idx in centers:
-            raw_tube, role_kin = self.tracker.extract_tube_and_role_pose(
-                vpath,
-                track_res,
-                center_frame=c_idx,
-                tube_frames=self.profile.tube_frames,
-                tube_size=self.profile.tube_size,
-                run_pose=True,
-            )
+        norm_views: List[torch.Tensor] = []
+        role_views: List[torch.Tensor] = []
+        contact_priors: List[float] = []
+
+        for c_idx, (raw_tube, role_kin) in zip(centers, extracted_windows):
             norm_t = normalize_rgb_tube(
                 raw_tube,
                 target_size=self.profile.tube_size,
                 backbone_arch=self.backbone_arch,
             )
+            norm_views.append(norm_t)
+            role_views.append(role_kin)
             c_score = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)].contact_score
-            w_val = max(0.15, float(c_score))
+            contact_priors.append(max(0.15, float(c_score)))
 
-            tubes_norm.append(norm_t)
-            roles_seq.append(role_kin)
-            win_weights.append(w_val)
-
-            if use_tta:
-                tubes_norm.append(torch.flip(norm_t, dims=[-1]))
-                roles_seq.append(role_kin)
-                win_weights.append(w_val * 0.85)
-
-        batch_tubes = torch.stack(tubes_norm, dim=0).to(self._exec_device)
-        batch_roles = torch.stack(roles_seq, dim=0).to(self._exec_device)
+        use_tta = self.profile.name == "colab-t4"
+        use_vars = bool(self.model_meta.get("use_vars_multiview", False))
         use_amp = bool(self.profile.amp_fp16 and self._exec_device.startswith("cuda"))
         amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
 
-        with torch.amp.autocast(
-            device_type="cuda" if use_amp else "cpu",
-            dtype=amp_dtype if use_amp else torch.float32,
-            enabled=use_amp,
-        ):
-            probs_batch = (
-                self.model.predict_proba(
-                    batch_tubes,
-                    role_kinematics=batch_roles,
+        if use_vars and len(norm_views) >= 1:
+            bag_orig = torch.stack(norm_views, dim=0)  # (V, 3, T, S, S)
+            rk_orig = torch.stack(role_views, dim=0)   # (V, T, 16)
+            if use_tta:
+                bag_flip = torch.flip(bag_orig, dims=[-1])
+                batch_bags = torch.stack([bag_orig, bag_flip], dim=0).to(self._exec_device)  # (2, V, 3, T, S, S)
+                batch_rks = torch.stack([rk_orig, rk_orig], dim=0).to(self._exec_device)
+            else:
+                batch_bags = bag_orig.unsqueeze(0).to(self._exec_device)
+                batch_rks = rk_orig.unsqueeze(0).to(self._exec_device)
+
+            with torch.amp.autocast(
+                device_type="cuda" if use_amp else "cpu",
+                dtype=amp_dtype if use_amp else torch.float32,
+                enabled=use_amp,
+            ):
+                probs_out, attn_out = self.model.predict_proba_with_attention(
+                    batch_bags,
+                    role_kinematics=batch_rks,
                     temperature_override=temperature_override,
                 )
-                .float()
-                .cpu()
-                .numpy()
-            )
 
-        weights_arr = np.array(win_weights, dtype=np.float64)
-        weights_arr = weights_arr / weights_arr.sum()
-        avg_probs = (probs_batch * weights_arr[:, None]).sum(axis=0)
+            probs_np = probs_out.float().cpu().numpy()
+            attn_np = attn_out.float().cpu().numpy()
+            if use_tta and probs_np.shape[0] == 2:
+                avg_probs = 0.54 * probs_np[0] + 0.46 * probs_np[1]
+                view_weights_arr = 0.54 * attn_np[0] + 0.46 * attn_np[1]
+            else:
+                avg_probs = probs_np[0]
+                view_weights_arr = attn_np[0]
+        else:
+            # Backward-compatible saliency-weighted evaluation for legacy single-view checkpoints
+            tubes_flat: List[torch.Tensor] = []
+            roles_flat: List[torch.Tensor] = []
+            win_weights: List[float] = []
+            for norm_t, role_kin, w_val in zip(norm_views, role_views, contact_priors):
+                tubes_flat.append(norm_t)
+                roles_flat.append(role_kin)
+                win_weights.append(w_val)
+                if use_tta:
+                    tubes_flat.append(torch.flip(norm_t, dims=[-1]))
+                    roles_flat.append(role_kin)
+                    win_weights.append(w_val * 0.85)
 
-        # Rule-12 in-box collision prior + user Charge/Block bias slider
-        peak_ft = track_res.frame_tracks[min(track_res.peak_frame_idx, len(track_res.frame_tracks) - 1)]
-        peak_kin = np.array(peak_ft.role_kinematics, dtype=np.float64)
-        carrier_speed, contester_speed = float(peak_kin[4]), float(peak_kin[5])
-        contester_stationary, carrier_into_contester = float(peak_kin[7]), float(peak_kin[8])
+            batch_tubes = torch.stack(tubes_flat, dim=0).to(self._exec_device)
+            batch_roles = torch.stack(roles_flat, dim=0).to(self._exec_device)
+            with torch.amp.autocast(
+                device_type="cuda" if use_amp else "cpu",
+                dtype=amp_dtype if use_amp else torch.float32,
+                enabled=use_amp,
+            ):
+                probs_batch = (
+                    self.model.predict_proba(
+                        batch_tubes,
+                        role_kinematics=batch_roles,
+                        temperature_override=temperature_override,
+                    )
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+            weights_arr = np.array(win_weights, dtype=np.float64)
+            weights_arr = weights_arr / weights_arr.sum()
+            avg_probs = (probs_batch * weights_arr[:, None]).sum(axis=0)
+            cp_arr = np.array(contact_priors, dtype=np.float64)
+            view_weights_arr = cp_arr / cp_arr.sum()
 
-        prior_weight = 0.06 if self.model_meta.get("use_role_kinematics") else 0.16
-        if contester_stationary >= 0.72 and carrier_into_contester >= 0.50 and carrier_speed >= 0.30:
-            avg_probs[2] += prior_weight
-        elif contester_speed >= 0.32 and contester_stationary <= 0.48:
-            avg_probs[1] += prior_weight * 0.75
+        # Select decisive whistle frame guided by VARS view attention * contact intensity
+        decisive_view_idx = int(np.argmax(view_weights_arr * np.array(contact_priors)))
+        decisive_center = int(centers[decisive_view_idx])
+        win_indices = self.tracker._compute_window_indices(track_res, center_frame=decisive_center)
+        win_contacts = [track_res.frame_tracks[int(fi)].contact_score for fi in win_indices]
+        whistle_frame = int(win_indices[int(np.argmax(win_contacts))]) if win_contacts else int(track_res.peak_frame_idx)
+
+        peak_ft = track_res.frame_tracks[min(whistle_frame, len(track_res.frame_tracks) - 1)]
+
+        # Apply biomechanical heuristic prior ONLY when no trained foul checkpoint is loaded (untrained baseline)
+        if not self.model_meta.get("checkpoint_loaded", False):
+            peak_kin = np.array(peak_ft.role_kinematics, dtype=np.float64)
+            carrier_speed, contester_speed = float(peak_kin[4]), float(peak_kin[5])
+            contester_stationary, carrier_into_contester = float(peak_kin[7]), float(peak_kin[8])
+            if contester_stationary >= 0.75 and carrier_into_contester >= 0.55 and carrier_speed >= 0.32:
+                avg_probs[2] += 0.10
+            elif contester_speed >= 0.35 and contester_stationary <= 0.45:
+                avg_probs[1] += 0.08
 
         if abs(charge_block_bias) > 1e-4:
             shift = float(np.clip(charge_block_bias, -0.40, 0.40)) * float(avg_probs[1] + avg_probs[2]) * 0.5
@@ -294,7 +343,10 @@ class AIRefereeEngine:
 
         foul_prob_total = float(avg_probs[1] + avg_probs[2])
         foul_threshold = float(np.clip(1.0 - foul_sensitivity, 0.18, 0.82))
-        if foul_prob_total >= foul_threshold and max(avg_probs[1], avg_probs[2]) >= 0.22:
+        if abs(foul_sensitivity - 0.50) < 1e-4 and self.model_meta.get("checkpoint_loaded", False):
+            # Respect calibrated 3-class argmax when user leaves sensitivity at neutral 0.50
+            pred_id = int(np.argmax(avg_probs))
+        elif foul_prob_total >= foul_threshold and max(avg_probs[1], avg_probs[2]) >= 0.22:
             pred_id = 1 if avg_probs[1] >= avg_probs[2] else 2
         else:
             pred_id = int(np.argmax(avg_probs))
@@ -302,7 +354,6 @@ class AIRefereeEngine:
                 pred_id = 0
 
         probs_dict = {CLASS_NAMES[i]: round(float(avg_probs[i]), 4) for i in range(len(CLASS_NAMES))}
-        whistle_frame = int(track_res.peak_frame_idx)
 
         annotated_str: Optional[str] = None
         if render_annotated:
@@ -347,11 +398,12 @@ class AIRefereeEngine:
             confidence=round(float(avg_probs[pred_id]), 4),
             probabilities=probs_dict,
             whistle_frame_idx=whistle_frame,
-            whistle_timestamp_sec=round(float(track_res.peak_timestamp_sec), 2),
+            whistle_timestamp_sec=round(float(whistle_frame / max(1.0, track_res.fps)), 2),
             peak_contact_score=round(float(track_res.peak_contact_score), 3),
             ball_detection_rate=round(float(track_res.ball_detection_rate), 3),
             inference_windows_evaluated=len(centers),
             latency_sec=elapsed,
+            view_attention_weights=[round(float(w), 4) for w in view_weights_arr.tolist()],
         )
 
     def render_annotated_video(
@@ -418,7 +470,7 @@ class AIRefereeEngine:
             ix2 = int(np.clip(ix2, ix1 + 2, even_w))
             iy2 = int(np.clip(iy2, iy1 + 2, even_h))
 
-            # 1. Ball-Zone Spotlight & Smooth Ball Trajectory Trail (keeps the Ball Box 100% crisp & bright)
+            # 1. Ball-Zone Spotlight & Smooth Ball Trajectory Trail
             if show_ball_spotlight:
                 dark = (frame * 0.76).astype(np.uint8)
                 mask = np.zeros((even_h, even_w), dtype=np.uint8)
@@ -452,7 +504,6 @@ class AIRefereeEngine:
                 box_thick = max(2, int(round((4 if is_foul_active else 2) * scale)))
                 cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick)
 
-                # Corner brackets emphasizing the active Ball Watch Zone
                 corner_len = max(12, int(round(0.14 * (ix2 - ix1))))
                 c_thick = max(3, int(round((5 if is_foul_active else 3) * scale)))
                 for (cx, cy), (dx, dy) in (
