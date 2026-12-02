@@ -75,8 +75,9 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
             self.assertEqual(t4_norm.backbone_arch, "swin3d_s")
             self.assertEqual(t4_norm.detector_mode, "basketball_yolo11s")
             self.assertEqual(t4_norm.tube_size, 224)
-            self.assertLessEqual(t4_norm.preprocess_chunk_clips, 5)
-            self.assertLessEqual(t4_norm.yolo_batch_size, 64)
+            self.assertEqual(t4_norm.preprocess_chunk_clips, 8)
+            self.assertGreaterEqual(t4_norm.yolo_batch_size, 192)
+            self.assertGreaterEqual(t4_norm.pose_batch_size, 256)
             self.assertEqual(t4_norm.batch_size * t4_norm.accum_steps, 16)
 
         lite = get_hardware_profile("local-lite", device_override="cpu")

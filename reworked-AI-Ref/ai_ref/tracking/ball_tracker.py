@@ -14,6 +14,7 @@ os.environ.setdefault("YOLO_VERBOSE", "False")
 import cv2
 import numpy as np
 import torch
+import torchvision  # noqa: F401 — registers torchvision in sys.modules so Ultralytics NMS uses compiled C++/CUDA ops!
 
 from ai_ref.constants import (
     BBALL_BALL_CLASS_IDS,
@@ -129,6 +130,7 @@ def decode_video_scan_frames(
     yolo_imgsz: int,
     start_sec: float = 0.0,
     end_sec: float = 0.0,
+    compute_cpu_hists: bool = True,
 ) -> DecodedClipScan:
     """Thread-safe C++ OpenCV decoder preparing downscaled scan frames & shot-cut histograms."""
     vpath = Path(video_path)
@@ -149,8 +151,9 @@ def decode_video_scan_frames(
         max_frame_excl = start_frame + int(round(max_live_play_sec * fps))
 
     scan_stride = max(1, int(round(fps / max(1.0, scan_fps))))
-    down_w = min(orig_w, max(640, yolo_imgsz))
-    down_h = max(2, int(round(orig_h * (down_w / max(1, orig_w)))))
+    raw_w = min(orig_w, max(640, yolo_imgsz))
+    down_w = max(32, int(round(raw_w / 32.0)) * 32)
+    down_h = max(32, int(round((orig_h * (down_w / max(1, orig_w))) / 32.0)) * 32)
 
     sampled_indices: List[int] = []
     sampled_frames: List[np.ndarray] = []
@@ -174,10 +177,11 @@ def decode_video_scan_frames(
                 )
                 sampled_indices.append(frame_idx)
                 sampled_frames.append(small)
-                hsv_small = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-                hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                cv2.normalize(hist, hist)
-                sampled_hists.append(hist.flatten())
+                if compute_cpu_hists:
+                    hsv_small = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                    cv2.normalize(hist, hist)
+                    sampled_hists.append(hist.flatten())
         frame_idx += 1
     cap.release()
 
@@ -543,19 +547,8 @@ class BallCentricTracker:
         self._pose_attempted = False
         release_gpu_memory()
 
-    def _cuda_predict_kwargs(self) -> Dict[str, Any]:
-        extra: Dict[str, Any] = {}
-        if self.profile.amp_fp16 and self.profile.device.startswith("cuda"):
-            try:
-                from ultralytics.cfg import DEFAULT_CFG_DICT
-
-                if "quantize" in DEFAULT_CFG_DICT:
-                    extra["quantize"] = 16
-                else:
-                    extra["half"] = True
-            except Exception:
-                extra["quantize"] = 16
-        return extra
+    def _use_cuda_fp16(self) -> bool:
+        return bool(self.profile.amp_fp16 and self.profile.device.startswith("cuda") and torch.cuda.is_available())
 
     def _ensure_yolo(self) -> Any:
         if self._load_attempted:
@@ -564,6 +557,7 @@ class BallCentricTracker:
 
         try:
             from ultralytics import YOLO
+            from ultralytics.nn.autobackend import AutoBackend
 
             chosen_path = self.profile.resolve_yolo_weights(allow_download=self.allow_hf_download)
             if not Path(chosen_path).exists():
@@ -576,14 +570,30 @@ class BallCentricTracker:
                         chosen_path = str(cand)
                         break
 
-            self._yolo = YOLO(chosen_path)
+            if not Path(chosen_path).exists():
+                if not self.allow_hf_download:
+                    raise FileNotFoundError(f"YOLO weights not cached locally: {chosen_path}")
+                tmp_yolo = YOLO(chosen_path)
+                chosen_path = str(getattr(tmp_yolo, "ckpt_path", chosen_path))
+                del tmp_yolo
+
+            self._yolo = AutoBackend(
+                chosen_path,
+                device=torch.device(self.profile.device),
+                fp16=self._use_cuda_fp16(),
+                fuse=True,
+                verbose=False,
+            )
+            self._yolo.eval()
             names_map = getattr(self._yolo, "names", {}) or {}
             names_vals = {str(v).lower() for v in names_map.values()}
             self._is_bball_yolo = ("ball_vis_full" in names_vals) or ("player-in-possession" in names_vals)
             logger.info(
-                "Loaded ball detector %s (basketball_specialized=%s, batch=%d)",
+                "Loaded ball detector %s on %s (basketball_specialized=%s, fp16=%s, batch=%d)",
                 Path(chosen_path).name,
+                self.profile.device,
                 self._is_bball_yolo,
+                bool(getattr(self._yolo, "fp16", False)),
                 self._active_yolo_batch,
             )
         except Exception as exc:
@@ -601,10 +611,25 @@ class BallCentricTracker:
         self._pose_attempted = True
         try:
             from ultralytics import YOLO
+            from ultralytics.nn.autobackend import AutoBackend
 
             pose_path = self.profile.resolve_pose_weights()
-            if Path(pose_path).exists() or self.allow_hf_download:
-                self._pose_yolo = YOLO(pose_path)
+            if not Path(pose_path).exists():
+                if not self.allow_hf_download:
+                    self._pose_yolo = None
+                    return None
+                tmp_pose = YOLO(pose_path)
+                pose_path = str(getattr(tmp_pose, "ckpt_path", pose_path))
+                del tmp_pose
+
+            self._pose_yolo = AutoBackend(
+                pose_path,
+                device=torch.device(self.profile.device),
+                fp16=self._use_cuda_fp16(),
+                fuse=True,
+                verbose=False,
+            )
+            self._pose_yolo.eval()
         except Exception as exc:
             logger.debug("Optional YOLOv11-Pose unavailable (%s).", exc)
             self._pose_yolo = None
@@ -631,14 +656,27 @@ class BallCentricTracker:
         balls: List[BallTuple] = []
         rims: List[RimTuple] = []
 
-        if res is not None and getattr(res, "boxes", None) is not None and len(res.boxes) > 0:
+        xyxy: Optional[np.ndarray] = None
+        confs: Optional[np.ndarray] = None
+        clss: Optional[np.ndarray] = None
+        if isinstance(res, torch.Tensor):
+            if res.numel() > 0:
+                det_np = res.detach().cpu().numpy()
+                xyxy = det_np[:, :4]
+                confs = det_np[:, 4]
+                clss = det_np[:, 5].astype(int)
+        elif res is not None and getattr(res, "boxes", None) is not None and len(res.boxes) > 0:
             boxes = res.boxes
             xyxy = boxes.xyxy.detach().cpu().numpy()
             confs = boxes.conf.detach().cpu().numpy()
             clss = boxes.cls.detach().cpu().numpy().astype(int)
 
+        if xyxy is not None and confs is not None and clss is not None:
             for (bx1, by1, bx2, by2), cf, cid in zip(xyxy, confs, clss):
-                x1, y1, x2, y2 = float(bx1 * sx), float(by1 * sy), float(bx2 * sx), float(by2 * sy)
+                x1 = float(np.clip(bx1, 0.0, w_in) * sx)
+                y1 = float(np.clip(by1, 0.0, h_in) * sy)
+                x2 = float(np.clip(bx2, 0.0, w_in) * sx)
+                y2 = float(np.clip(by2, 0.0, h_in) * sy)
                 bw = max(1.0, x2 - x1)
                 bh = max(1.0, y2 - y1)
                 cf_f = float(cf)
@@ -733,8 +771,9 @@ class BallCentricTracker:
         decoded_clips: Sequence[DecodedClipScan],
     ) -> List[List[FrameDetections]]:
         """
-        Stream mini-batches through `Basketball-YOLO11s` and parse + free Ultralytics `Results`
-        immediately after each mini-batch so `orig_img` copies never accumulate in host RAM.
+        Direct GPU `AutoBackend` + `nms.non_max_suppression` super-batcher:
+          - Transfers compact `uint8` BGR frames directly to GPU, converts BGR->RGB + `/255.0` FP16/FP32
+            in GPU VRAM, and bypasses single-threaded Ultralytics CPU `LetterBox` & `Results` overhead.
         """
         yolo = self._ensure_yolo()
         per_clip_dets: List[List[Any]] = [[None] * len(dc.sampled_frames_bgr) for dc in decoded_clips]
@@ -745,6 +784,8 @@ class BallCentricTracker:
                     per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(None, frm, dc.orig_w, dc.orig_h)
             return per_clip_dets
 
+        from ultralytics.utils import nms
+
         target_classes = (
             list(
                 BBALL_BALL_CLASS_IDS
@@ -754,48 +795,64 @@ class BallCentricTracker:
             if self._is_bball_yolo
             else [COCO_PERSON_CLASS_ID, COCO_SPORTS_BALL_CLASS_ID]
         )
-        extra_kwargs = self._cuda_predict_kwargs()
         conf_th = 0.13 if self._is_bball_yolo else 0.15
+        dev_obj = torch.device(self.profile.device)
+        is_cuda = self.profile.device.startswith("cuda") and torch.cuda.is_available()
+        actual_fp16 = bool(getattr(yolo, "fp16", False))
 
         buckets: Dict[Tuple[int, int], List[Tuple[int, int, np.ndarray]]] = defaultdict(list)
         for c_i, dc in enumerate(decoded_clips):
             for f_i, frm in enumerate(dc.sampled_frames_bgr):
                 buckets[(frm.shape[0], frm.shape[1])].append((c_i, f_i, frm))
 
-        for _, items in buckets.items():
-            idx = 0
-            total = len(items)
-            while idx < total:
-                bsize = min(self._active_yolo_batch, total - idx)
-                sub_items = items[idx : idx + bsize]
-                sub_frames = [it[2] for it in sub_items]
-                try:
-                    preds = yolo.predict(
-                        sub_frames,
-                        classes=target_classes,
-                        conf=conf_th,
-                        iou=0.52,
-                        imgsz=self.profile.yolo_imgsz,
-                        batch=len(sub_frames),
-                        device=self.profile.device,
-                        verbose=False,
-                        **extra_kwargs,
-                    )
-                    for (c_i, f_i, frm), res in zip(sub_items, preds):
-                        dc = decoded_clips[c_i]
-                        per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(
-                            res, frm, dc.orig_w, dc.orig_h
+        with torch.no_grad():
+            for (h_in, w_in), items in buckets.items():
+                pad_h = (32 - (h_in % 32)) % 32
+                pad_w = (32 - (w_in % 32)) % 32
+                idx = 0
+                total = len(items)
+                while idx < total:
+                    bsize = min(self._active_yolo_batch, total - idx)
+                    sub_items = items[idx : idx + bsize]
+                    sub_frames = [it[2] for it in sub_items]
+                    try:
+                        arr_u8 = np.stack(sub_frames, axis=0)
+                        im = torch.from_numpy(arr_u8).to(device=dev_obj, non_blocking=is_cuda)
+                        im = im.permute(0, 3, 1, 2).flip(1).contiguous()
+                        if pad_h > 0 or pad_w > 0:
+                            im = torch.nn.functional.pad(im, (0, pad_w, 0, pad_h), value=114)
+                        im = im.half() if actual_fp16 else im.float()
+                        im.div_(255.0)
+
+                        raw_preds = yolo(im)
+                        nms_input = (
+                            (raw_preds[0] if isinstance(raw_preds, (list, tuple)) else raw_preds).cpu()
+                            if self.profile.device == "mps"
+                            else raw_preds
                         )
-                    del preds
-                    idx += bsize
-                except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and self._active_yolo_batch > 4:
-                        self._active_yolo_batch = max(4, self._active_yolo_batch // 2)
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        logger.warning("CUDA OOM -> backed off YOLO batch to %d", self._active_yolo_batch)
-                    else:
-                        raise
+                        preds = nms.non_max_suppression(
+                            nms_input,
+                            conf_thres=conf_th,
+                            iou_thres=0.52,
+                            classes=target_classes,
+                            max_det=40,
+                            max_time_img=0.50,
+                        )
+                        for (c_i, f_i, frm), det_t in zip(sub_items, preds):
+                            dc = decoded_clips[c_i]
+                            per_clip_dets[c_i][f_i] = self._parse_single_frame_yolo_result(
+                                det_t, frm, dc.orig_w, dc.orig_h
+                            )
+                        del arr_u8, im, raw_preds, preds
+                        idx += bsize
+                    except RuntimeError as exc:
+                        if "out of memory" in str(exc).lower() and self._active_yolo_batch > 4:
+                            self._active_yolo_batch = max(4, self._active_yolo_batch // 2)
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            logger.warning("CUDA OOM -> backed off YOLO batch to %d", self._active_yolo_batch)
+                        else:
+                            raise
 
         return per_clip_dets
 
@@ -837,10 +894,29 @@ class BallCentricTracker:
                 norm_dets.append((p_typed, balls_raw, []))
 
         cut_positions: List[int] = [0]
-        for i in range(1, len(sampled_hists)):
-            corr = float(cv2.compareHist(sampled_hists[i - 1], sampled_hists[i], cv2.HISTCMP_CORREL))
-            if corr < 0.54:
-                cut_positions.append(i)
+        if sampled_hists:
+            for i in range(1, len(sampled_hists)):
+                corr = float(cv2.compareHist(sampled_hists[i - 1], sampled_hists[i], cv2.HISTCMP_CORREL))
+                if corr < 0.54:
+                    cut_positions.append(i)
+        elif len(sampled_frames_bgr) >= 2:
+            # GPU-accelerated 512-bin 3D color histogram Pearson correlation for shot-cut detection
+            dev = self.profile.device if self.profile.device.startswith("cuda") and torch.cuda.is_available() else "cpu"
+            with torch.no_grad():
+                sub_arr = np.stack([f[::4, ::4] for f in sampled_frames_bgr], axis=0)
+                t_bgr = torch.from_numpy(sub_arr).to(device=dev, dtype=torch.long)
+                bins = ((t_bgr[..., 0] >> 5) << 6) | ((t_bgr[..., 1] >> 5) << 3) | (t_bgr[..., 2] >> 5)
+                flat_bins = bins.reshape(bins.shape[0], -1)
+                hists = torch.zeros((bins.shape[0], 512), dtype=torch.float32, device=dev)
+                hists.scatter_add_(1, flat_bins, torch.ones_like(flat_bins, dtype=torch.float32))
+                centered = hists - hists.mean(dim=1, keepdim=True)
+                norms = torch.clamp(torch.linalg.norm(centered, dim=1, keepdim=True), min=1e-6)
+                normed = centered / norms
+                corrs = (normed[:-1] * normed[1:]).sum(dim=1).cpu().numpy()
+                for i, c_val in enumerate(corrs, start=1):
+                    if float(c_val) < 0.54:
+                        cut_positions.append(i)
+                del t_bgr, bins, flat_bins, hists, centered, normed
         cut_positions.append(len(sampled_indices))
 
         shot_boundaries: List[Tuple[int, int]] = []
@@ -1516,12 +1592,39 @@ class BallCentricTracker:
         sx = decoded.down_w / max(1.0, float(decoded.orig_w))
         sy = decoded.down_h / max(1.0, float(decoded.orig_h))
 
-        cropped_rgb: List[np.ndarray] = []
         base_kin = np.array(
             [track_result.frame_tracks[int(i)].role_kinematics for i in target_indices],
             dtype=np.float32,
         )
 
+        # On CUDA, execute BGR->RGB + crop + bilinear resize directly on the GPU!
+        if self.profile.device.startswith("cuda") and torch.cuda.is_available():
+            cropped_rgb: List[np.ndarray] = []
+            with torch.no_grad():
+                gpu_crops: List[torch.Tensor] = []
+                for f_idx in target_indices:
+                    nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
+                    bgr = decoded.sampled_frames_bgr[nearest_s]
+                    bx1, by1, bx2, by2 = track_result.frame_tracks[int(f_idx)].ball_box
+                    x1 = int(np.clip(round(bx1 * sx), 0, decoded.down_w - 2))
+                    y1 = int(np.clip(round(by1 * sy), 0, decoded.down_h - 2))
+                    x2 = int(np.clip(round(bx2 * sx), x1 + 2, decoded.down_w))
+                    y2 = int(np.clip(round(by2 * sy), y1 + 2, decoded.down_h))
+                    patch_bgr = bgr[y1:y2, x1:x2]
+                    if patch_bgr.size == 0:
+                        patch_bgr = bgr
+                    t_patch = torch.from_numpy(patch_bgr).to(device=self.profile.device, dtype=torch.float32)
+                    # BGR (H,W,3) -> RGB (1,3,H,W)
+                    t_rgb = t_patch[..., [2, 1, 0]].permute(2, 0, 1).unsqueeze(0)
+                    t_res = torch.nn.functional.interpolate(
+                        t_rgb, size=(spatial, spatial), mode="bilinear", align_corners=False
+                    )
+                    gpu_crops.append(t_res.squeeze(0).clamp(0, 255).to(torch.uint8).permute(1, 2, 0))
+                stacked_cpu = torch.stack(gpu_crops, dim=0).cpu().numpy()
+                cropped_rgb = [stacked_cpu[i] for i in range(stacked_cpu.shape[0])]
+            return cropped_rgb, base_kin
+
+        cropped_rgb = []
         for f_idx in target_indices:
             nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
             bgr = decoded.sampled_frames_bgr[nearest_s]
@@ -1547,8 +1650,8 @@ class BallCentricTracker:
         crop_hint_sequences: Optional[List[List[Tuple[float, float, float, float, float, float]]]] = None,
     ) -> List[np.ndarray]:
         """
-        Run confidence-gated (`conf >= 0.30`), role-aligned `YOLOv11-Pose` in bounded mini-batches
-        without duplicating the entire crop corpus in RAM.
+        Direct GPU `AutoBackend` + `NMS` confidence-gated (`conf >= 0.30`), role-aligned `YOLOv11-Pose`:
+          - Feeds already-RGB `224x224` (`7*32`) crops directly to GPU without CPU `cvtColor` or `LetterBox`.
         """
         pose_model = self._ensure_pose_yolo()
         if pose_model is None or not tube_crop_sequences:
@@ -1562,70 +1665,89 @@ class BallCentricTracker:
         if not index_map:
             return [bk.copy() for bk in base_kin_sequences]
 
+        from ultralytics.utils import nms
+
         first_crop = tube_crop_sequences[0][0]
         crop_h, crop_w = first_crop.shape[:2]
-        pose_imgsz = max(224, min(320, crop_h))
-        extra_kwargs = self._cuda_predict_kwargs()
+        target_sz = max(224, ((max(crop_h, crop_w) + 31) // 32) * 32)
+        scale_x = float(crop_w) / float(target_sz)
+        scale_y = float(crop_h) / float(target_sz)
+        dev_obj = torch.device(self.profile.device)
+        is_cuda = self.profile.device.startswith("cuda") and torch.cuda.is_available()
+        actual_fp16 = bool(getattr(pose_model, "fp16", False))
+        num_pose_cls = max(1, len(getattr(pose_model, "names", None) or {0: "person"}))
 
         refined = [bk.copy() for bk in base_kin_sequences]
         idx = 0
         total = len(index_map)
 
         try:
-            while idx < total:
-                bsize = min(self._active_pose_batch, total - idx)
-                sub_map = index_map[idx : idx + bsize]
-                sub_bgr = [
-                    cv2.cvtColor(tube_crop_sequences[s_i][f_i], cv2.COLOR_RGB2BGR)
-                    for s_i, f_i in sub_map
-                ]
-                try:
-                    results = pose_model.predict(
-                        sub_bgr,
-                        conf=0.25,
-                        imgsz=pose_imgsz,
-                        batch=len(sub_bgr),
-                        device=self.profile.device,
-                        verbose=False,
-                        **extra_kwargs,
-                    )
-                    for (seq_idx, frame_pos), res in zip(sub_map, results):
-                        if res.keypoints is None or res.boxes is None or len(res.boxes) < 2:
-                            continue
-                        kpts_xy = res.keypoints.xy.detach().cpu().numpy()
-                        kpts_cf = (
-                            res.keypoints.conf.detach().cpu().numpy()
-                            if getattr(res.keypoints, "conf", None) is not None
-                            else None
-                        )
-                        hint = (
-                            crop_hint_sequences[seq_idx][frame_pos]
-                            if (
-                                crop_hint_sequences is not None
-                                and seq_idx < len(crop_hint_sequences)
-                                and frame_pos < len(crop_hint_sequences[seq_idx])
+            with torch.no_grad():
+                while idx < total:
+                    bsize = min(self._active_pose_batch, total - idx)
+                    sub_map = index_map[idx : idx + bsize]
+                    sub_rgb = [tube_crop_sequences[s_i][f_i] for s_i, f_i in sub_map]
+                    try:
+                        arr_u8 = np.stack(sub_rgb, axis=0)
+                        im = torch.from_numpy(arr_u8).to(device=dev_obj, non_blocking=is_cuda)
+                        im = im.permute(0, 3, 1, 2).contiguous()
+                        im = im.half() if actual_fp16 else im.float()
+                        im.div_(255.0)
+                        if crop_h != target_sz or crop_w != target_sz:
+                            im = torch.nn.functional.interpolate(
+                                im, size=(target_sz, target_sz), mode="bilinear", align_corners=False
                             )
-                            else None
+
+                        raw_pose = pose_model(im)
+                        pose_nms_input = (
+                            (raw_pose[0] if isinstance(raw_pose, (list, tuple)) else raw_pose).cpu()
+                            if self.profile.device == "mps"
+                            else raw_pose
                         )
-                        refined[seq_idx][frame_pos] = _compute_single_crop_pose_features(
-                            kpts_xy=kpts_xy,
-                            kpts_conf=kpts_cf,
-                            crop_w=crop_w,
-                            crop_h=crop_h,
-                            base_row=refined[seq_idx][frame_pos],
-                            crop_hint=hint,
+                        results = nms.non_max_suppression(
+                            pose_nms_input,
+                            conf_thres=0.25,
+                            iou_thres=0.50,
+                            max_det=8,
+                            nc=num_pose_cls,
+                            max_time_img=0.50,
                         )
-                    del results
-                    del sub_bgr
-                    idx += bsize
-                except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and self._active_pose_batch > 8:
-                        self._active_pose_batch = max(8, self._active_pose_batch // 2)
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        logger.warning("CUDA OOM in Pose batch -> backed off to %d", self._active_pose_batch)
-                    else:
-                        raise
+                        for (seq_idx, frame_pos), det_t in zip(sub_map, results):
+                            if det_t is None or det_t.shape[0] < 2 or det_t.shape[1] < 57:
+                                continue
+                            kpts_np = det_t[:, 6:57].detach().cpu().numpy().reshape(-1, 17, 3)
+                            kpts_xy = kpts_np[:, :, :2].copy()
+                            if crop_h != target_sz or crop_w != target_sz:
+                                kpts_xy[:, :, 0] *= scale_x
+                                kpts_xy[:, :, 1] *= scale_y
+                            kpts_cf = kpts_np[:, :, 2]
+                            hint = (
+                                crop_hint_sequences[seq_idx][frame_pos]
+                                if (
+                                    crop_hint_sequences is not None
+                                    and seq_idx < len(crop_hint_sequences)
+                                    and frame_pos < len(crop_hint_sequences[seq_idx])
+                                )
+                                else None
+                            )
+                            refined[seq_idx][frame_pos] = _compute_single_crop_pose_features(
+                                kpts_xy=kpts_xy,
+                                kpts_conf=kpts_cf,
+                                crop_w=crop_w,
+                                crop_h=crop_h,
+                                base_row=refined[seq_idx][frame_pos],
+                                crop_hint=hint,
+                            )
+                        del arr_u8, im, raw_pose, results, sub_rgb
+                        idx += bsize
+                    except RuntimeError as exc:
+                        if "out of memory" in str(exc).lower() and self._active_pose_batch > 8:
+                            self._active_pose_batch = max(8, self._active_pose_batch // 2)
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            logger.warning("CUDA OOM in Pose batch -> backed off to %d", self._active_pose_batch)
+                        else:
+                            raise
         except Exception as exc:
             logger.debug("Pose refinement skipped: %s", exc)
 

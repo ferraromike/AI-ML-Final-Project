@@ -304,6 +304,10 @@ def train_ai_referee(
     epochs_since_improve = 0
     t_start = time.perf_counter()
     nb_copy = bool(device.startswith("cuda") and profile.high_ram)
+    max_micro_bs = max(1, bsize)
+    peak_vram_gb = 0.0
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
 
     try:
         for epoch in range(1, num_epochs + 1):
@@ -313,20 +317,49 @@ def train_ai_referee(
             n_batches = 0
 
             for step, batch in enumerate(train_loader, start=1):
-                inputs, role_kin, vmask, targets, _ = _unpack_loader_batch(batch, device, nb_copy)
-
-                with torch.amp.autocast(
-                    device_type="cuda" if use_cuda_amp else "cpu",
-                    dtype=amp_dtype if use_cuda_amp else torch.float32,
-                    enabled=use_cuda_amp,
-                ):
-                    logits = model(inputs, role_kinematics=role_kin, view_mask=vmask)
-                    loss = criterion(logits, targets) / accum
-
-                if use_grad_scaler:
-                    scaler.scale(loss).backward()
+                if len(batch) == 5:
+                    in_cpu, rk_cpu, vm_cpu, tgt_cpu, _ = batch
                 else:
-                    loss.backward()
+                    in_cpu, rk_cpu, tgt_cpu, _ = batch
+                    vm_cpu = None
+
+                cur_bs = int(in_cpu.shape[0])
+                step_done = False
+                while not step_done:
+                    try:
+                        batch_loss_val = 0.0
+                        sub_slices = list(range(0, cur_bs, max_micro_bs))
+                        for s_lo in sub_slices:
+                            s_hi = min(cur_bs, s_lo + max_micro_bs)
+                            weight_frac = float(s_hi - s_lo) / float(max(1, cur_bs))
+                            sub_in = in_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
+                            sub_rk = rk_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
+                            sub_tg = tgt_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
+                            sub_vm = vm_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if vm_cpu is not None else None
+
+                            with torch.amp.autocast(
+                                device_type="cuda" if use_cuda_amp else "cpu",
+                                dtype=amp_dtype if use_cuda_amp else torch.float32,
+                                enabled=use_cuda_amp,
+                            ):
+                                logits = model(sub_in, role_kinematics=sub_rk, view_mask=sub_vm)
+                                sub_loss = criterion(logits, sub_tg) * (weight_frac / accum)
+
+                            if use_grad_scaler:
+                                scaler.scale(sub_loss).backward()
+                            else:
+                                sub_loss.backward()
+                            batch_loss_val += float(sub_loss.item()) * accum
+                        step_done = True
+                    except RuntimeError as exc:
+                        if "out of memory" in str(exc).lower() and max_micro_bs > 2:
+                            max_micro_bs = max(2, max_micro_bs // 2)
+                            optimizer.zero_grad(set_to_none=True)
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            logger.warning("CUDA OOM in Stage 3 -> split micro-batch to %d plays/sub-step", max_micro_bs)
+                        else:
+                            raise
 
                 if step % accum == 0 or step == len(train_loader):
                     if use_grad_scaler:
@@ -339,7 +372,7 @@ def train_ai_referee(
                         optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
 
-                running_loss += float(loss.item()) * accum
+                running_loss += batch_loss_val
                 n_batches += 1
 
             scheduler.step()
@@ -426,6 +459,31 @@ def train_ai_referee(
                 best_val_targets = all_targets
                 best_metrics = epoch_record
                 epochs_since_improve = 0
+                if drive_export_dir is not None:
+                    try:
+                        drv = Path(drive_export_dir)
+                        drv.mkdir(parents=True, exist_ok=True)
+                        live_meta = {
+                            "profile_trained": profile.name,
+                            "backbone_arch": b_arch,
+                            "backbone_mode": b_mode,
+                            "use_vars_multiview": True,
+                            "tube_frames": profile.tube_frames,
+                            "tube_size_trained": profile.tube_size,
+                            "epochs_completed": epoch,
+                            "best_metrics": best_metrics,
+                            "history": history,
+                        }
+                        if local_lite_path is not None:
+                            lite_tmp = resolve_path(local_lite_path)
+                            save_referee_checkpoint(model, lite_tmp, metadata=live_meta, fp16_storage=True)
+                            shutil.copy2(lite_tmp, drv / lite_tmp.name)
+                        else:
+                            ckpt_tmp = resolve_path(checkpoint_path)
+                            save_referee_checkpoint(model, ckpt_tmp, metadata=live_meta, fp16_storage=False)
+                            shutil.copy2(ckpt_tmp, drv / ckpt_tmp.name)
+                    except Exception as drv_exc:
+                        logger.warning("Live Drive epoch checkpoint mirror skipped: %s", drv_exc)
             else:
                 epochs_since_improve += 1
                 if (
@@ -442,6 +500,8 @@ def train_ai_referee(
         optimal_temp = calibrate_temperature(best_val_logits, best_val_targets, class_weights=class_weights)
         model.temperature.fill_(optimal_temp)
         elapsed_sec = round(time.perf_counter() - t_start, 2)
+        if torch.cuda.is_available():
+            peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
 
         ckpt_meta = {
             "profile_trained": profile.name,
@@ -456,6 +516,7 @@ def train_ai_referee(
             "train_samples": len(train_files),
             "val_samples": len(val_files),
             "elapsed_sec": elapsed_sec,
+            "peak_vram_gb": peak_vram_gb,
             "optimal_temperature": round(optimal_temp, 3),
             "best_metrics": best_metrics,
             "history": history,
@@ -485,6 +546,7 @@ def train_ai_referee(
             "local_lite_checkpoint_path": lite_out_str or str(ckpt_out),
             "backbone_arch": b_arch,
             "elapsed_sec": elapsed_sec,
+            "peak_vram_gb": peak_vram_gb,
             "temperature": optimal_temp,
             "best_metrics": best_metrics,
             "history": history,

@@ -47,17 +47,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--backbone-arch", default="swin3d_s", choices=["swin3d_s", "swin3d_b", "r2plus1d_18"])
 
     p_scrape = sub.add_parser("scrape", help="Scrape NBA Replay Archive & L2M Reports strictly for on-ball fouls.")
-    p_scrape.add_argument("--l2m-games", type=int, default=120, help="Max L2M game reports to inspect.")
-    p_scrape.add_argument("--l2m-archive", action="store_true", help="Include historical L2M archive seasons.")
+    p_scrape.add_argument("--l2m-games", type=int, default=350, help="Max L2M game reports to inspect.")
+    p_scrape.add_argument("--l2m-archive", action="store_true", default=True, help="Include historical L2M archive seasons.")
     p_scrape.add_argument(
         "--replay-seasons",
         nargs="+",
         default=list(DEFAULT_REPLAY_SEASONS),
         help="Replay Archive seasons to query (default: all 8 seasons 2019-27).",
     )
-    p_scrape.add_argument("--replay-max-inspect", type=int, default=2000, help="Max replay items to inspect.")
+    p_scrape.add_argument("--replay-max-inspect", type=int, default=0, help="Max replay items to inspect (0 = all).")
     p_scrape.add_argument("--replay-quality", choices=["hd", "sd"], default="hd", help="Replay MP4 quality.")
-    p_scrape.add_argument("--max-clips", type=int, default=1000, help="Max MP4 clips to download (0 = all).")
+    p_scrape.add_argument("--max-clips", type=int, default=1850, help="Max MP4 clips to download (0 = all 7,944+).")
     p_scrape.add_argument("--metadata-only", action="store_true", help="Scrape CSV metadata without downloading MP4s.")
     p_scrape.add_argument(
         "--seed-only",
@@ -69,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ignore pre-seeded repo CSVs and scrape strictly fresh from official.nba.com.",
     )
-    p_scrape.add_argument("--workers", type=int, default=10, help="Concurrent HTTP workers.")
+    p_scrape.add_argument("--workers", type=int, default=16, help="Concurrent HTTP workers.")
 
     p_prep = sub.add_parser("preprocess", help="Lock onto ball & extract multi-angle ball-focused tubes + Pose.")
     p_prep.add_argument("--profile", default="auto", choices=["auto", "colab-t4", "local-lite"])

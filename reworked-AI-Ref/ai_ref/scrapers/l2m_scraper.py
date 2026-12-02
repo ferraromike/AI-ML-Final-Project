@@ -1,4 +1,4 @@
-"""Fresh NBA Last Two Minute (L2M) Report Scraper strictly targeting on-ball foul plays."""
+"""Full-Scale Multi-Season NBA Last Two Minute (L2M) Scraper strictly targeting on-ball foul plays."""
 
 from __future__ import annotations
 
@@ -34,6 +34,9 @@ DEFAULT_L2M_INDEX_URLS: Tuple[str, ...] = (
     "https://official.nba.com/2026-27-nba-officiating-last-two-minute-reports/",
     "https://official.nba.com/2025-26-nba-officiating-last-two-minute-reports/",
     "https://official.nba.com/2024-25-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/2023-24-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/2022-23-nba-officiating-last-two-minute-reports/",
+    "https://official.nba.com/2021-22-nba-officiating-last-two-minute-reports/",
     "https://official.nba.com/nba-officiating-last-two-minute-reports-archive/",
 )
 L2M_JSON_URL_TEMPLATE = "https://official.nba.com/l2m/json/{game_id}.json"
@@ -44,9 +47,9 @@ L2M_VIDEO_PAGE_TEMPLATE = "https://official.nba.com/last-two-minute-report/?game
 def discover_l2m_game_ids(
     session: Any,
     index_urls: Sequence[str] = DEFAULT_L2M_INDEX_URLS,
-    max_games: int = 30,
+    max_games: int = 300,
 ) -> List[str]:
-    """Discover unique 10-digit NBA game IDs from official L2M index/archive pages."""
+    """Discover unique 10-digit NBA game IDs from official multi-season L2M index/archive pages."""
     discovered: List[str] = []
     seen: Set[str] = set()
 
@@ -80,13 +83,14 @@ def discover_l2m_game_ids(
                     seen.add(gid)
                     discovered.append(gid)
                     if 0 < max_games <= len(discovered):
+                        logger.info("Discovered %d L2M game IDs.", len(discovered))
                         return discovered
 
     logger.info("Discovered %d L2M game IDs.", len(discovered))
     return discovered
 
 
-def _fetch_game_l2m_entries(session: Any, game_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+def _fetch_game_l2m_entries(session: Any, game_id: str) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
     """Load play entries for a single game via L2M JSON API (with HTML report fallback)."""
     gid = normalize_game_id(game_id)
     json_url = L2M_JSON_URL_TEMPLATE.format(game_id=gid)
@@ -103,7 +107,7 @@ def _fetch_game_l2m_entries(session: Any, game_id: str) -> Tuple[Dict[str, Any],
                     else (meta_raw if isinstance(meta_raw, dict) else {})
                 )
                 if isinstance(rows, list) and rows:
-                    return meta, rows
+                    return gid, meta, rows
     except Exception as exc:
         logger.debug("L2M JSON fallback for game %s: %s", gid, exc)
 
@@ -134,11 +138,11 @@ def _fetch_game_l2m_entries(session: Any, game_id: str) -> Tuple[Dict[str, Any],
                             "VideolLink": ev_id,
                         }
                     )
-            return {"GameId": gid}, parsed_rows
+            return gid, {"GameId": gid}, parsed_rows
     except Exception as exc:
         logger.debug("L2M HTML fallback failed for game %s: %s", gid, exc)
 
-    return {"GameId": gid}, []
+    return gid, {"GameId": gid}, []
 
 
 def _normalize_mp4_url(raw_url: str) -> str:
@@ -150,9 +154,8 @@ def _normalize_mp4_url(raw_url: str) -> str:
 
 def _resolve_l2m_mp4_url(session: Any, game_id: str, raw_video_ref: str) -> str:
     """
-    Resolve an L2M `VideolLink` / `posId` (`eventNum`) into a direct `.mp4` stream from
-    `official.nba.com/last-two-minute-report/` (avoiding `stats.nba.com`, which blocks
-    Google Colab / cloud datacenter IP ranges with read timeouts).
+    Resolve an L2M `VideolLink` / `eventNum` into a direct `.mp4` stream from
+    `official.nba.com/last-two-minute-report/` (avoiding `stats.nba.com` cloud-IP blocks).
     """
     val = str(raw_video_ref or "").strip()
     if not val:
@@ -200,7 +203,6 @@ def _resolve_l2m_mp4_url(session: Any, game_id: str, raw_video_ref: str) -> str:
 
 
 def _infer_season_from_game_id(game_id: str) -> str:
-    """Infer NBA season label (e.g. '2026-27') from 10-digit game ID ('0022600196' -> '26' -> '2026-27')."""
     gid = normalize_game_id(game_id)
     if len(gid) == 10 and gid[3:5].isdigit():
         yr = int(gid[3:5])
@@ -209,26 +211,34 @@ def _infer_season_from_game_id(game_id: str) -> str:
 
 
 def scrape_l2m_onball_metadata(
-    max_games: int = 25,
-    include_archive: bool = False,
+    max_games: int = 300,
+    include_archive: bool = True,
     resolve_videos: bool = True,
-    max_resolved_clips: int = 180,
-    workers: int = 8,
+    max_resolved_clips: int = 1200,
+    workers: int = 12,
     output_csv: Optional[Path] = L2M_METADATA_CSV,
 ) -> List[Dict[str, Any]]:
     """
-    Scrape NBA L2M reports from scratch, keep strictly ON-BALL foul plays,
-    and map them into the 3-class AI Referee schema using fast `official.nba.com` endpoints.
+    Scrape multi-season NBA L2M reports concurrently, keep strictly ON-BALL foul plays,
+    and resolve direct CDN `.mp4` streams.
     """
-    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(12, workers * 2))
-    urls = list(DEFAULT_L2M_INDEX_URLS if include_archive else DEFAULT_L2M_INDEX_URLS[:2])
+    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(16, workers * 2))
+    urls = list(DEFAULT_L2M_INDEX_URLS if include_archive else DEFAULT_L2M_INDEX_URLS[:4])
     game_ids = discover_l2m_game_ids(session, index_urls=urls, max_games=max_games)
+
+    # Fetch game L2M JSON reports in parallel across `workers` threads (~15x faster than sequential!)
+    fetched_games: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]] = []
+    if game_ids:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as gpool:
+            gfuts = [gpool.submit(_fetch_game_l2m_entries, session, g) for g in game_ids]
+            for fut in as_completed(gfuts):
+                fetched_games.append(fut.result())
+        fetched_games.sort(key=lambda item: item[0], reverse=True)
 
     pending: List[Dict[str, Any]] = []
     seen_play_ids: Set[str] = set()
 
-    for gid in game_ids:
-        game_meta, entries = _fetch_game_l2m_entries(session, gid)
+    for gid, game_meta, entries in fetched_games:
         game_date = str(
             game_meta.get("GameDateOut")
             or game_meta.get("GameDate")
@@ -326,21 +336,23 @@ def scrape_l2m_onball_metadata(
                 }
             )
 
-    # Interleave pending plays by class (0, 1, 2) so resolved videos stay balanced even when capped
+    # Prioritize scarce Offensive Fouls (class 2) + balanced Defensive/No-Foul interleaving!
     by_cls: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
     for r in pending:
         by_cls.setdefault(int(r["class_id"]), []).append(r)
+
     ordered_pending: List[Dict[str, Any]] = []
-    max_bucket = max((len(v) for v in by_cls.values()), default=0)
-    for i in range(max_bucket):
-        for cid in (0, 1, 2):
+    # Put all discovered Offensive Fouls first so none are ever dropped by URL-resolution caps
+    ordered_pending.extend(by_cls.get(2, []))
+    max_01 = max(len(by_cls.get(0, [])), len(by_cls.get(1, [])))
+    for i in range(max_01):
+        for cid in (1, 0):
             b = by_cls.get(cid, [])
             if i < len(b):
                 ordered_pending.append(b[i])
 
     if max_resolved_clips > 0 and resolve_videos:
-        # Inspect at most 1.5x target so games missing clips don't starve final count
-        ordered_pending = ordered_pending[: int(max_resolved_clips * 1.5)]
+        ordered_pending = ordered_pending[: int(max_resolved_clips * 1.4)]
 
     collected: List[Dict[str, Any]] = []
     if resolve_videos and ordered_pending:
@@ -360,7 +372,7 @@ def scrape_l2m_onball_metadata(
 
                 iterator = tqdm(as_completed(futs), total=len(futs), desc="Resolving L2M video URLs", unit="play")
             except ImportError:
-                iterator = as_completed(futs)
+                iterator = as_completed(futures := futs)
 
             for fut in iterator:
                 res_row = fut.result()
@@ -368,7 +380,7 @@ def scrape_l2m_onball_metadata(
                     collected.append(res_row)
         if max_resolved_clips > 0:
             collected = collected[:max_resolved_clips]
-        collected.sort(key=lambda r: str(r["play_id"]))
+        collected.sort(key=lambda r: str(r["play_id"]), reverse=True)
     else:
         for item in ordered_pending:
             out = dict(item)

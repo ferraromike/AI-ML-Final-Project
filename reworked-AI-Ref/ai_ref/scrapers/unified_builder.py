@@ -17,6 +17,7 @@ from ai_ref.constants import (
     PROJECT_ROOT,
     REPLAY_METADATA_CSV,
     TEST_DIR,
+    TUBES_DIR,
     UNIFIED_METADATA_COLUMNS,
     UNIFIED_METADATA_CSV,
     ensure_data_directories,
@@ -308,9 +309,12 @@ def download_dataset_videos(
 
     targets = interleaved[:max_clips] if max_clips > 0 else interleaved
     downloaded = 0
+    tubes_root = resolve_path(TUBES_DIR, base_dir=base_dir)
 
     def _task(row: Dict[str, Any]) -> bool:
         pid = str(row.get("play_id") or "").strip()
+        if pid and ((tubes_root / f"{pid}.pt").exists() or (tubes_root / f"{pid}_ang0.pt").exists()):
+            return True
         rel_path = str(row.get("video_path") or "").strip()
         if not rel_path:
             return False

@@ -23,7 +23,7 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
 ```mermaid
 flowchart TD
     subgraph S1["Stage 1: Pre-Seeded On-Ball Manifest + Live NBA Scrapers"]
-        SEED["Pre-Seeded onball_plays.csv<br/>(1,050+ Verified On-Ball Plays Ready Instantly)"]
+        SEED["Pre-Seeded onball_plays.csv<br/>(8,033 Verified On-Ball Plays Ready Instantly)"]
         A1["NBA Official Replay Archive<br/>(8 Seasons 2019-27 + Bulk RSS)"]
         A2["NBA Last Two Minute (L2M) Reports<br/>(UTF-8 BOM-Safe JSON + CDN)"]
         F["Strict Two-Gate On-Ball Filter<br/>(0: No Foul | 1: Defensive Foul | 2: Offensive Foul)"]
@@ -72,12 +72,12 @@ flowchart TD
 
 Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vCPUs**, and **`15.0 GB` T4 VRAM**. `ai_ref/profiles.py` automatically detects host RAM (including Linux cgroup container limits) and bounds every stage:
 
-| Resource / Stage | Normal-RAM Colab T4 (`< 20 GB` RAM) | High-RAM Colab GPU (`>= 20 GB` RAM) | Local-Lite (`MPS` / `CPU`) |
+| Resource / Stage | Normal-RAM Colab T4 (`~12.7 GB` RAM / `15 GB` VRAM) | High-RAM Colab GPU (`>= 20 GB` RAM) | Local-Lite (`MPS` / `CPU`) |
 | :--- | :--- | :--- | :--- |
-| **Stage 2 Decode Chunk** | `4` clips (`832px @ 10 Hz` -> `< 1.1 GB` RAM) | `12–16` clips (`960px @ 10 Hz`) | `3` clips (`640px @ 6 Hz`) |
-| **YOLO / Pose GPU Batch** | `48` frames / `64` crops (zero `Results` leak) | `96–160` frames / `160–256` crops | `8` frames / `32` crops |
-| **Stage 2 -> 3 Hand-off** | Auto `release_memory()` + `cuda.empty_cache()` | Auto `release_memory()` + `cuda.empty_cache()` | Cached `backbone_embeddings_cache.pt` |
-| **Stage 3 VARS Training** | `batch_size=4` plays × `accum=4` (`eff. 16`, `< 7 GB` VRAM) | `batch_size=6–10` plays (`eff. 18–20`) | `frozen_cached` (`< 650 MB` RAM, ~5s) |
+| **Dataset Scale** | `1,850` balanced clips (`~3,100+` tubes, 1:1:1 class split) | `3,200+` clips (`~5,200+` tubes) | `60–150` clips (or pre-trained `.pt`) |
+| **Stage 2 CPU Chunk** | `8` clips double-buffered (`768px @ 10 Hz` -> `< 6.0 GB` host RAM) | `20–24` clips double-buffered (`960px @ 10 Hz`) | `3` clips (`640px @ 6 Hz`) |
+| **YOLO / Pose GPU Super-Batch** | **`256` frames / `512` crops (`AutoBackend` FP16 + `NMS`, `~7–9.5 GB` VRAM)** | `256–320` frames / `512–640` crops | `8` frames / `32` crops |
+| **Stage 3 VARS Training** | **`batch_size=8` plays × `accum=2` (`22` epochs, `~9–11 GB` T4 VRAM)** | `batch_size=10–14` plays (`22` epochs) | `frozen_cached` (`< 650 MB` RAM, ~5s) |
 
 ---
 
@@ -86,8 +86,8 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 ### A. Train Full-Scale Weights on Google Colab (Normal-RAM T4 Ready)
 1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
-   - Uses pre-seeded `data/metadata/onball_plays.csv` (`1,051` verified on-ball plays, `610` direct HD CDN Replay URLs) immediately without slow HTML scraping (set `RUN_LIVE_WEB_SCRAPE = True` anytime to pull new games).
-   - Archives extracted tubes to Google Drive (`onball_tubes_cache.tar`) and downloads `best_ai_ref_local_lite.pt`.
+   - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,033` verified on-ball plays**, **`7,944` unique direct CDN URLs**, including `617` Offensive Fouls) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced clips (`3,200` on High-RAM).
+   - Archives extracted tubes to Google Drive (`onball_tubes_v3_fullscale.tar`) and downloads `best_ai_ref_local_lite.pt`.
 
 ### B. Run Locally via Web Studio or CLI
 ```bash

@@ -1,4 +1,4 @@
-"""Fresh NBA Official Replay Archive Scraper strictly targeting on-ball foul challenges."""
+"""Full-Scale NBA Official Replay Archive Scraper strictly targeting on-ball foul challenges."""
 
 from __future__ import annotations
 
@@ -45,6 +45,18 @@ DEFAULT_REPLAY_SEASONS: Tuple[str, ...] = (
     "2019-20",
 )
 
+# Strictly discard non-foul replay triggers BEFORE counting toward `max_inspect`
+_NON_ONBALL_FEED_TRIGGERS = re.compile(
+    r"last-second-field-goal|two-point-three-point|review-of-called-foul|"
+    r"player-altercation|shot-clock|clear-path|goaltending|clock-malfunction|"
+    r"free-throw-shooter|off-ball-foul|trigger(?:1|2|3|4|6|7|8|10|11|12|13|14|15|18)_",
+    re.I,
+)
+_CANDIDATE_FOUL_FEED_CUES = re.compile(
+    r"coachs-challenge|block-charge|challenge-oob|trigger(?:5|16|17)_|called\s+foul|block|charge",
+    re.I,
+)
+
 
 def _derive_replay_mp4_from_thumb(thumb_url: str, quality: str = "hd") -> str:
     """Convert an official replay thumbnail URL directly into its CDN MP4 stream URL."""
@@ -56,10 +68,10 @@ def _derive_replay_mp4_from_thumb(thumb_url: str, quality: str = "hd") -> str:
     return candidate if candidate.lower().endswith(".mp4") else ""
 
 
-def _harvest_rss_foul_rulings(session: Any, max_pages: int = 20, workers: int = 4) -> Dict[str, str]:
+def _harvest_rss_foul_rulings(session: Any, max_pages: int = 90, workers: int = 8) -> Dict[str, str]:
     """
     Bulk-fetch verbatim Replay Center ruling descriptions via WordPress RSS search feeds
-    for 'Challenge of Called Foul' (~10x faster than scraping individual permalink pages).
+    for 'Challenge of Called Foul' across up to `max_pages` (~10x faster than HTML permalinks).
     """
     cache: Dict[str, str] = {}
     if max_pages <= 0:
@@ -92,7 +104,7 @@ def _harvest_rss_foul_rulings(session: Any, max_pages: int = 20, workers: int = 
         except Exception:
             return []
 
-    with ThreadPoolExecutor(max_workers=min(max(1, workers), 4)) as pool:
+    with ThreadPoolExecutor(max_workers=min(max(1, workers), 8)) as pool:
         futs = [pool.submit(_fetch_page, p) for p in range(1, max_pages + 1)]
         for fut in as_completed(futs):
             for lnk, aid, txt in fut.result():
@@ -154,12 +166,16 @@ def _parse_permalink_page(raw_html: str, quality: str = "hd") -> Tuple[str, str]
 
 
 def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0) -> List[Dict[str, Any]]:
-    """Query `/wp-json/api/v1/query_replay_feed` for Coach's Challenge plays in `season`."""
+    """
+    Query `/wp-json/api/v1/query_replay_feed` across all paginated offsets in `season`,
+    filtering strictly to foul-challenge triggers BEFORE applying `max_items` so non-foul
+    field-goal/flagrant/clock reviews never starve candidate foul discovery!
+    """
     entries: List[Dict[str, Any]] = []
     seen: Set[str] = set()
     offset = 0
 
-    for _ in range(12):
+    for _ in range(16):
         try:
             resp = session.get(
                 REPLAY_FEED_ENDPOINT,
@@ -177,7 +193,7 @@ def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0)
         if not isinstance(batch, list) or not batch:
             break
 
-        added = 0
+        new_raw_in_batch = 0
         for item in batch:
             if not isinstance(item, dict):
                 continue
@@ -185,50 +201,51 @@ def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0)
             if not uid or uid in seen:
                 continue
             seen.add(uid)
+            new_raw_in_batch += 1
+
+            meta_sig = f"{item.get('title', '')} {item.get('trigger', '')} {item.get('thumbnail_url', '')}"
+            if _NON_ONBALL_FEED_TRIGGERS.search(meta_sig):
+                continue
+            if not _CANDIDATE_FOUL_FEED_CUES.search(meta_sig):
+                continue
+
             row = dict(item)
             row["_season"] = season
             entries.append(row)
-            added += 1
             if 0 < max_items <= len(entries):
                 return entries
 
-        if added == 0 or len(batch) < 1000:
+        if new_raw_in_batch == 0 or len(batch) < 1000:
             break
         offset += len(batch)
-        time.sleep(0.15)
+        time.sleep(0.10)
 
     return entries
 
 
 def scrape_replay_onball_metadata(
-    seasons: Sequence[str] = ("2026-27", "2025-26", "2024-25", "2023-24"),
-    max_inspect: int = 600,
+    seasons: Sequence[str] = DEFAULT_REPLAY_SEASONS,
+    max_inspect: int = 0,
     quality: str = "hd",
-    rss_pages: int = 25,
-    workers: int = 6,
+    rss_pages: int = 90,
+    workers: int = 12,
     output_csv: Optional[Path] = REPLAY_METADATA_CSV,
 ) -> List[Dict[str, Any]]:
     """
-    Scrape NBA Official Replay Archive from scratch, keep strictly ON-BALL foul challenges,
-    and map them into the 3-class AI Referee schema.
+    Scrape NBA Official Replay Archive across all seasons (`2019-20`..`2026-27`),
+    keep strictly ON-BALL foul challenges, and map them into the 3-class AI Referee schema.
     """
-    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(10, workers * 2))
-    rss_cache = _harvest_rss_foul_rulings(session, max_pages=rss_pages, workers=min(4, workers))
+    session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(16, workers * 2))
+    rss_cache = _harvest_rss_foul_rulings(session, max_pages=rss_pages, workers=min(8, workers))
 
-    raw_feed: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
     for season in seasons:
-        rem = (max_inspect - len(raw_feed)) if max_inspect > 0 else 0
+        rem = (max_inspect - len(candidates)) if max_inspect > 0 else 0
         if max_inspect > 0 and rem <= 0:
             break
-        raw_feed.extend(_query_season_foul_challenges(session, season=season, max_items=rem))
+        candidates.extend(_query_season_foul_challenges(session, season=season, max_items=rem))
 
-    # Pre-filter likely non-foul titles before HTTP permalink inspection
-    candidates: List[Dict[str, Any]] = []
-    for item in raw_feed:
-        title = str(item.get("title") or "")
-        if re.search(r"\bgoaltending\b|\bbasket\s+interference\b|\bflagrant\b", title, re.I):
-            continue
-        candidates.append(item)
+    logger.info("Discovered %d candidate Replay foul challenges across %d seasons.", len(candidates), len(seasons))
 
     def _resolve_candidate(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         permalink = str(entry.get("permalink") or "").strip()
@@ -263,7 +280,6 @@ def scrape_replay_onball_metadata(
         play_id = f"rep_{gid}_{ops_id}"
         rel_video = f"data/raw/{verdict.class_name}/{play_id}.mp4"
 
-        # Extract clock & period hint from ruling text if present (e.g. '1:24 4th Quarter')
         clock_m = re.match(r"^([\d:.]+)\s+(\d+(?:st|nd|rd|th)\s+Quarter|OT\d*)", ruling_text, flags=re.I)
         clock_str = clock_m.group(1) if clock_m else ""
         period_str = clock_m.group(2) if clock_m else ""
