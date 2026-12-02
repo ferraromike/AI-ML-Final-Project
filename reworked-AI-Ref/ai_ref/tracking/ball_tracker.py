@@ -130,7 +130,7 @@ def decode_video_scan_frames(
     yolo_imgsz: int,
     start_sec: float = 0.0,
     end_sec: float = 0.0,
-    compute_cpu_hists: bool = True,
+    compute_cpu_hists: bool = False,
 ) -> DecodedClipScan:
     """Thread-safe C++ OpenCV decoder preparing downscaled scan frames & shot-cut histograms."""
     vpath = Path(video_path)
@@ -161,6 +161,14 @@ def decode_video_scan_frames(
 
     frame_idx = 0
     total_read = 0
+    if start_frame >= 48:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, start_frame - 8))
+        pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
+        if 0 < pos_now <= start_frame:
+            frame_idx = pos_now
+            total_read = pos_now
+        else:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     while True:
         if max_frame_excl > 0 and frame_idx >= max_frame_excl:
             break
@@ -1597,34 +1605,7 @@ class BallCentricTracker:
             dtype=np.float32,
         )
 
-        # On CUDA, execute BGR->RGB + crop + bilinear resize directly on the GPU!
-        if self.profile.device.startswith("cuda") and torch.cuda.is_available():
-            cropped_rgb: List[np.ndarray] = []
-            with torch.no_grad():
-                gpu_crops: List[torch.Tensor] = []
-                for f_idx in target_indices:
-                    nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
-                    bgr = decoded.sampled_frames_bgr[nearest_s]
-                    bx1, by1, bx2, by2 = track_result.frame_tracks[int(f_idx)].ball_box
-                    x1 = int(np.clip(round(bx1 * sx), 0, decoded.down_w - 2))
-                    y1 = int(np.clip(round(by1 * sy), 0, decoded.down_h - 2))
-                    x2 = int(np.clip(round(bx2 * sx), x1 + 2, decoded.down_w))
-                    y2 = int(np.clip(round(by2 * sy), y1 + 2, decoded.down_h))
-                    patch_bgr = bgr[y1:y2, x1:x2]
-                    if patch_bgr.size == 0:
-                        patch_bgr = bgr
-                    t_patch = torch.from_numpy(patch_bgr).to(device=self.profile.device, dtype=torch.float32)
-                    # BGR (H,W,3) -> RGB (1,3,H,W)
-                    t_rgb = t_patch[..., [2, 1, 0]].permute(2, 0, 1).unsqueeze(0)
-                    t_res = torch.nn.functional.interpolate(
-                        t_rgb, size=(spatial, spatial), mode="bilinear", align_corners=False
-                    )
-                    gpu_crops.append(t_res.squeeze(0).clamp(0, 255).to(torch.uint8).permute(1, 2, 0))
-                stacked_cpu = torch.stack(gpu_crops, dim=0).cpu().numpy()
-                cropped_rgb = [stacked_cpu[i] for i in range(stacked_cpu.shape[0])]
-            return cropped_rgb, base_kin
-
-        cropped_rgb = []
+        cropped_rgb: List[np.ndarray] = []
         for f_idx in target_indices:
             nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
             bgr = decoded.sampled_frames_bgr[nearest_s]
@@ -1783,28 +1764,46 @@ class BallCentricTracker:
             for cf in center_frames
         ]
         needed_set = {int(x) for arr in per_window_indices for x in arr}
+        min_f = min(needed_set)
         max_f = max(needed_set)
-        decoded_rgb: Dict[int, np.ndarray] = {}
+        decoded_patches_rgb: Dict[int, np.ndarray] = {}
 
         cap = cv2.VideoCapture(str(video_path))
         cur_f = 0
-        last_valid_rgb: Optional[np.ndarray] = None
+        if min_f >= 48:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min_f - 8))
+            pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
+            if 0 < pos_now <= min_f:
+                cur_f = pos_now
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+        last_valid_patch: Optional[np.ndarray] = None
         while cur_f <= max_f:
             if not cap.grab():
                 break
             if cur_f in needed_set:
                 ok, frm_bgr = cap.retrieve()
                 if ok and frm_bgr is not None:
-                    rgb = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
-                    decoded_rgb[cur_f] = rgb
-                    last_valid_rgb = rgb
+                    fh, fw = frm_bgr.shape[:2]
+                    bx1, by1, bx2, by2 = track_result.frame_tracks[cur_f].ball_box
+                    x1 = int(np.clip(bx1, 0, fw - 2))
+                    y1 = int(np.clip(by1, 0, fh - 2))
+                    x2 = int(np.clip(bx2, x1 + 2, fw))
+                    y2 = int(np.clip(by2, y1 + 2, fh))
+                    patch = frm_bgr[y1:y2, x1:x2]
+                    if patch.size == 0:
+                        patch = frm_bgr
+                    resized_bgr = cv2.resize(patch, (spatial, spatial), interpolation=cv2.INTER_LINEAR)
+                    patch_rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+                    decoded_patches_rgb[cur_f] = patch_rgb
+                    last_valid_patch = patch_rgb
             cur_f += 1
         cap.release()
 
-        if last_valid_rgb is None:
+        if last_valid_patch is None:
             raise RuntimeError(f"Failed decoding action-tube frames from {video_path}")
 
-        orig_h, orig_w = last_valid_rgb.shape[:2]
         crop_sequences_rgb: List[List[np.ndarray]] = []
         base_kin_sequences: List[np.ndarray] = []
         hint_sequences: List[List[Tuple[float, float, float, float, float, float]]] = []
@@ -1820,18 +1819,7 @@ class BallCentricTracker:
 
             for f_idx in target_indices:
                 fi = int(f_idx)
-                rgb = decoded_rgb.get(fi, last_valid_rgb)
-                bx1, by1, bx2, by2 = track_result.frame_tracks[fi].ball_box
-                x1 = int(np.clip(bx1, 0, orig_w - 2))
-                y1 = int(np.clip(by1, 0, orig_h - 2))
-                x2 = int(np.clip(bx2, x1 + 2, orig_w))
-                y2 = int(np.clip(by2, y1 + 2, orig_h))
-
-                patch = rgb[y1:y2, x1:x2]
-                if patch.size == 0:
-                    patch = rgb
-                resized = cv2.resize(patch, (spatial, spatial), interpolation=cv2.INTER_LINEAR)
-                cropped_frames.append(resized)
+                cropped_frames.append(decoded_patches_rgb.get(fi, last_valid_patch))
                 win_hints.append(
                     track_result.frame_crop_hints[fi] if has_hints else (0.50, 0.45, -1.0, -1.0, -1.0, -1.0)
                 )
@@ -1840,7 +1828,7 @@ class BallCentricTracker:
             base_kin_sequences.append(base_kin)
             hint_sequences.append(win_hints)
 
-        del decoded_rgb
+        del decoded_patches_rgb
 
         if run_pose:
             refined_kins = self.refine_pose_super_batch(

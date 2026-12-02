@@ -100,7 +100,7 @@ class _StdlibSession:
         return _StdlibResponse(status, payload)
 
 
-def build_http_session(retries: int = 2, backoff_factor: float = 0.5, pool_maxsize: int = 16) -> Any:
+def build_http_session(retries: int = 2, backoff_factor: float = 0.3, pool_maxsize: int = 32) -> Any:
     """Create a retry-enabled keep-alive HTTP session."""
     if not HAS_REQUESTS or requests is None:
         return _StdlibSession()
@@ -155,7 +155,7 @@ def download_video_file(
             with session.get(cand_url, headers=OFFICIAL_NBA_HEADERS, stream=True, timeout=timeout) as resp:
                 resp.raise_for_status()
                 with open(part_path, "wb") as handle:
-                    for chunk in resp.iter_content(chunk_size=65536):
+                    for chunk in resp.iter_content(chunk_size=524288):
                         if chunk:
                             handle.write(chunk)
             if part_path.exists() and part_path.stat().st_size >= min_bytes:

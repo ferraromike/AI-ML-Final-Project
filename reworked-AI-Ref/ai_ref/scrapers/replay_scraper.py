@@ -236,14 +236,25 @@ def scrape_replay_onball_metadata(
     keep strictly ON-BALL foul challenges, and map them into the 3-class AI Referee schema.
     """
     session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(16, workers * 2))
-    rss_cache = _harvest_rss_foul_rulings(session, max_pages=rss_pages, workers=min(8, workers))
+    eff_rss_pages = min(rss_pages, max(12, 14 * len(seasons))) if rss_pages > 0 else 0
+    rss_cache = _harvest_rss_foul_rulings(session, max_pages=eff_rss_pages, workers=min(12, max(1, workers)))
 
     candidates: List[Dict[str, Any]] = []
-    for season in seasons:
-        rem = (max_inspect - len(candidates)) if max_inspect > 0 else 0
-        if max_inspect > 0 and rem <= 0:
-            break
-        candidates.extend(_query_season_foul_challenges(session, season=season, max_items=rem))
+    if max_inspect == 0 and len(seasons) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(seasons), max(1, workers))) as spool:
+            sfuts = {spool.submit(_query_season_foul_challenges, session, s, 0): idx for idx, s in enumerate(seasons)}
+            season_batches: List[Tuple[int, List[Dict[str, Any]]]] = []
+            for sf in as_completed(sfuts):
+                season_batches.append((sfuts[sf], sf.result()))
+            season_batches.sort(key=lambda it: it[0])
+            for _, sb in season_batches:
+                candidates.extend(sb)
+    else:
+        for season in seasons:
+            rem = (max_inspect - len(candidates)) if max_inspect > 0 else 0
+            if max_inspect > 0 and rem <= 0:
+                break
+            candidates.extend(_query_season_foul_challenges(session, season=season, max_items=rem))
 
     logger.info("Discovered %d candidate Replay foul challenges across %d seasons.", len(candidates), len(seasons))
 

@@ -47,16 +47,25 @@ def get_isolated_test_stems(test_dir: Path = TEST_DIR) -> Set[str]:
     return stems
 
 
-def _update_tubes_manifest(out_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None:
+def _load_tubes_manifest(out_dir: Path) -> Dict[str, Dict[str, Any]]:
     manifest_path = out_dir / "tubes_manifest.json"
-    existing: Dict[str, Dict[str, Any]] = {}
     if manifest_path.exists():
         try:
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception:
-            existing = {}
+            return {}
+    return {}
+
+
+def _write_tubes_manifest(out_dir: Path, manifest: Dict[str, Dict[str, Any]]) -> None:
+    manifest_path = out_dir / "tubes_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+
+
+def _update_tubes_manifest(out_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None:
+    existing = _load_tubes_manifest(out_dir)
     existing.update(entries)
-    manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _write_tubes_manifest(out_dir, existing)
 
 
 def get_tubes_dataset_stats(tubes_dir: Path = TUBES_DIR) -> Dict[str, Any]:
@@ -215,6 +224,8 @@ def add_labeled_clip_for_tuning(
     end_sec: float = 0.0,
     ball_box_scale: float = 1.0,
     output_dir: Path = TUBES_DIR,
+    shared_tracker: Optional[BallCentricTracker] = None,
+    cached_track_and_tube: Optional[Tuple[Any, torch.Tensor, torch.Tensor]] = None,
 ) -> Dict[str, Any]:
     ensure_data_directories()
     out_dir = resolve_path(output_dir)
@@ -223,19 +234,26 @@ def add_labeled_clip_for_tuning(
     vpath = resolve_path(video_path)
     cls_id = int(class_id)
     cls_name = ID_TO_CLASS[cls_id]
-    tracker = BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
-    try:
-        track_res = tracker.analyze_video(vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale)
-        rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
-            vpath,
-            track_res,
-            center_frame=track_res.peak_frame_idx,
-            tube_frames=profile.tube_frames,
-            tube_size=profile.tube_size,
-            run_pose=True,
-        )
-    finally:
-        tracker.release_memory()
+    if cached_track_and_tube is not None:
+        track_res, rgb_tube, role_kin = cached_track_and_tube
+    else:
+        owns_tracker = shared_tracker is None
+        tracker = shared_tracker or BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
+        try:
+            track_res = tracker.analyze_video(
+                vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale
+            )
+            rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
+                vpath,
+                track_res,
+                center_frame=track_res.peak_frame_idx,
+                tube_frames=profile.tube_frames,
+                tube_size=profile.tube_size,
+                run_pose=True,
+            )
+        finally:
+            if owns_tracker:
+                tracker.release_memory()
 
     play_id = f"user_{cls_name}_{vpath.stem[:18]}_{uuid.uuid4().hex[:6]}"
     fname = f"{play_id}.pt"
@@ -267,7 +285,6 @@ def _submit_chunk_decode(
     profile: HardwareProfile,
 ) -> List[Future[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]:
     """Submit `chunk_rows` directly to `pool` without nested ThreadPoolExecutor starvation."""
-    cpu_hists = not (profile.device.startswith("cuda") and torch.cuda.is_available())
 
     def _one(row: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]:
         try:
@@ -276,7 +293,7 @@ def _submit_chunk_decode(
                 max_live_play_sec=profile.max_live_play_sec,
                 scan_fps=profile.scan_fps,
                 yolo_imgsz=profile.yolo_imgsz,
-                compute_cpu_hists=cpu_hists,
+                compute_cpu_hists=False,
             )
             return row, dec, None
         except Exception as exc:
@@ -413,6 +430,8 @@ def preprocess_onball_videos(
     failed = 0
     clips_since_ckpt = 0
     peak_vram_gb = 0.0
+    manifest_mem = _load_tubes_manifest(out_dir)
+    manifest_dirty = False
     final_yolo_batch = tracker._active_yolo_batch
     final_pose_batch = tracker._active_pose_batch
     # Zero-reopen GPU cropping when scan cadence >= 9.5 Hz and scan width >= 736px (e.g. `colab-t4` 768px/960px @ 10Hz)
@@ -636,7 +655,8 @@ def preprocess_onball_videos(
                             }
                             processed_tubes += 1
 
-                        _update_tubes_manifest(out_dir, chunk_manifest)
+                        manifest_mem.update(chunk_manifest)
+                        manifest_dirty = True
                         del crop_sequences_rgb, base_kin_sequences, hint_sequences, refined_kins
 
                     # Auto disk guard: delete already-converted raw MP4s if requested or if free disk < 10 GB on Colab
@@ -652,6 +672,9 @@ def preprocess_onball_videos(
                         and clips_since_ckpt >= checkpoint_every_clips
                     ):
                         try:
+                            if manifest_dirty:
+                                _write_tubes_manifest(out_dir, manifest_mem)
+                                manifest_dirty = False
                             save_tubes_to_drive_tar(drive_checkpoint_tar, tubes_dir=out_dir)
                             clips_since_ckpt = 0
                         except Exception as ckpt_exc:
@@ -672,6 +695,8 @@ def preprocess_onball_videos(
                         postfix["peak_vram"] = f"{peak_vram_gb:.1f}GB"
                     pbar.set_postfix(**postfix)
     finally:
+        if manifest_dirty:
+            _write_tubes_manifest(out_dir, manifest_mem)
         if has_tqdm and pbar is not None:
             pbar.close()
         if torch.cuda.is_available():
