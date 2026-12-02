@@ -239,28 +239,28 @@ def get_hardware_profile(
         amp_dtype_str = "bfloat16" if (amp_enabled and cc_major >= 8) else ("float16" if amp_enabled else "float32")
 
         # Separate GPU VRAM scaling from Host CPU RAM chunking:
-        # - On 15 GB T4 VRAM: `yolo_batch_size=224` @ 960px FP16 (~7.5-9.5 GB VRAM) +
-        #   `pose_batch_size=384` @ 320px FP16 (~4.5-6 GB VRAM) + `train_bs=8` (~9.5-11 GB VRAM)!
-        # - On 12.7 GB Normal-RAM CPU: `chunk_clips=8` single-buffered (~2.8 GB CPU RAM, < 6.2 GB total)
-        #   with 12.0 Hz GPU zero-reopen tube cropping & GPU shot-cut histograms!
+        # - On 15 GB T4 VRAM: direct AutoBackend FP16 `yolo_batch_size=256` @ 768px +
+        #   `pose_batch_size=512` @ 224px + `train_bs=8` (~7-11 GB VRAM, zero CPU LetterBox overhead)!
+        # - On 12.7 GB Normal-RAM CPU: `chunk_clips=8` double-buffered (~2.6 GB CPU RAM, < 6.0 GB total)
+        #   with 10.0 Hz GPU zero-reopen tube cropping & GPU shot-cut histograms!
         if high_vram_gpu:
             yolo_imgsz = 960
             yolo_sb = 320
             pose_sb = 640
-            chunk_clips = 28 if is_high_ram else 10
+            chunk_clips = 24 if is_high_ram else 12
             train_bs = 14 if is_high_ram else 10
             accum = 2
-            scan_hz = 12.0
-            live_sec = 22.0
+            scan_hz = 10.0
+            live_sec = 18.0
         elif amp_enabled:
-            yolo_imgsz = 960
-            yolo_sb = 256 if is_high_ram else 224
-            pose_sb = 512 if is_high_ram else 384
-            chunk_clips = 24 if is_high_ram else 8
+            yolo_imgsz = 960 if is_high_ram else 768
+            yolo_sb = 256
+            pose_sb = 512
+            chunk_clips = 20 if is_high_ram else 8
             train_bs = 10 if is_high_ram else 8
             accum = 2
-            scan_hz = 12.0
-            live_sec = 21.0
+            scan_hz = 10.0
+            live_sec = 16.5
         else:
             yolo_imgsz = 640
             yolo_sb = 16
@@ -269,9 +269,9 @@ def get_hardware_profile(
             train_bs = 2
             accum = 4
             scan_hz = 8.0
-            live_sec = 20.0
+            live_sec = 16.0
 
-        dec_workers = min(8, cpu_cores) if is_high_ram else min(2, cpu_cores)
+        dec_workers = min(8, cpu_cores) if is_high_ram else min(4, max(2, cpu_cores * 2))
         if amp_enabled and sys.platform.startswith("linux"):
             dl_workers = min(4, cpu_cores) if is_high_ram else min(2, cpu_cores)
         else:

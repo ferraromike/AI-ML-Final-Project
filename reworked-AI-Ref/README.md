@@ -23,7 +23,7 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
 ```mermaid
 flowchart TD
     subgraph S1["Stage 1: Pre-Seeded On-Ball Manifest + Live NBA Scrapers"]
-        SEED["Pre-Seeded onball_plays.csv<br/>(1,050+ Verified On-Ball Plays Ready Instantly)"]
+        SEED["Pre-Seeded onball_plays.csv<br/>(8,033 Verified On-Ball Plays Ready Instantly)"]
         A1["NBA Official Replay Archive<br/>(8 Seasons 2019-27 + Bulk RSS)"]
         A2["NBA Last Two Minute (L2M) Reports<br/>(UTF-8 BOM-Safe JSON + CDN)"]
         F["Strict Two-Gate On-Ball Filter<br/>(0: No Foul | 1: Defensive Foul | 2: Offensive Foul)"]
@@ -75,8 +75,8 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 | Resource / Stage | Normal-RAM Colab T4 (`~12.7 GB` RAM / `15 GB` VRAM) | High-RAM Colab GPU (`>= 20 GB` RAM) | Local-Lite (`MPS` / `CPU`) |
 | :--- | :--- | :--- | :--- |
 | **Dataset Scale** | `1,850` balanced clips (`~3,100+` tubes, 1:1:1 class split) | `3,200+` clips (`~5,200+` tubes) | `60–150` clips (or pre-trained `.pt`) |
-| **Stage 2 CPU Chunk** | `8` clips single-buffered (`960px @ 12 Hz` -> `< 6.2 GB` host RAM) | `24–28` clips double-buffered (`960px @ 12 Hz`) | `3` clips (`640px @ 6 Hz`) |
-| **YOLO / Pose GPU Super-Batch** | **`224` frames / `384` crops @ `320px` (`~7.5–9.5 GB` T4 VRAM)** | `256–320` frames / `512–640` crops | `8` frames / `32` crops |
+| **Stage 2 CPU Chunk** | `8` clips double-buffered (`768px @ 10 Hz` -> `< 6.0 GB` host RAM) | `20–24` clips double-buffered (`960px @ 10 Hz`) | `3` clips (`640px @ 6 Hz`) |
+| **YOLO / Pose GPU Super-Batch** | **`256` frames / `512` crops (`AutoBackend` FP16 + `NMS`, `~7–9.5 GB` VRAM)** | `256–320` frames / `512–640` crops | `8` frames / `32` crops |
 | **Stage 3 VARS Training** | **`batch_size=8` plays × `accum=2` (`22` epochs, `~9–11 GB` T4 VRAM)** | `batch_size=10–14` plays (`22` epochs) | `frozen_cached` (`< 650 MB` RAM, ~5s) |
 
 ---

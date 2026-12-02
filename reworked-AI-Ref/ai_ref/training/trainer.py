@@ -459,6 +459,31 @@ def train_ai_referee(
                 best_val_targets = all_targets
                 best_metrics = epoch_record
                 epochs_since_improve = 0
+                if drive_export_dir is not None:
+                    try:
+                        drv = Path(drive_export_dir)
+                        drv.mkdir(parents=True, exist_ok=True)
+                        live_meta = {
+                            "profile_trained": profile.name,
+                            "backbone_arch": b_arch,
+                            "backbone_mode": b_mode,
+                            "use_vars_multiview": True,
+                            "tube_frames": profile.tube_frames,
+                            "tube_size_trained": profile.tube_size,
+                            "epochs_completed": epoch,
+                            "best_metrics": best_metrics,
+                            "history": history,
+                        }
+                        if local_lite_path is not None:
+                            lite_tmp = resolve_path(local_lite_path)
+                            save_referee_checkpoint(model, lite_tmp, metadata=live_meta, fp16_storage=True)
+                            shutil.copy2(lite_tmp, drv / lite_tmp.name)
+                        else:
+                            ckpt_tmp = resolve_path(checkpoint_path)
+                            save_referee_checkpoint(model, ckpt_tmp, metadata=live_meta, fp16_storage=False)
+                            shutil.copy2(ckpt_tmp, drv / ckpt_tmp.name)
+                    except Exception as drv_exc:
+                        logger.warning("Live Drive epoch checkpoint mirror skipped: %s", drv_exc)
             else:
                 epochs_since_improve += 1
                 if (

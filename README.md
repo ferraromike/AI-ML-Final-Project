@@ -46,8 +46,8 @@ flowchart LR
 ## 3. Engineered for Normal-RAM (`~12.7 GB`) Google Colab T4 + High-Throughput `15 GB` VRAM
 
 Free-tier Google Colab T4 instances provide **`~12.7 GB` system CPU RAM**, **2 vCPUs**, and **`15.0 GB` dedicated T4 GPU VRAM**. `reworked-AI-Ref/ai_ref/profiles.py` decouples Host CPU RAM from GPU VRAM so the GPU runs full throttle without crashing host RAM:
-- **High-VRAM T4 GPU Super-Batching (`7–11 GB / 15 GB` VRAM)**: Runs **`224`-frame `960px` FP16 `Basketball-YOLO11s` super-batches** (`~7.5–9.5 GB` VRAM), GPU 3D-histogram shot cuts, GPU zero-reopen `224x224` bilinear tube cropping, and **`384`-crop `320px` FP16 `YOLOv11s-Pose` super-batches** (`~4.5–6.0 GB` VRAM) with automatic half-step OOM backoff.
-- **Normal-RAM (`12.7 GB`) Single-Chunk CPU Streaming**: Streams one 8-clip chunk at a time (`high_ram=False`), immediately frees Ultralytics `Results` buffers, and deletes converted raw MP4s after each chunk so **host CPU RAM stays `< 6.5 GB`** and Colab disk stays open even across `1,850+` clips (`~3,100+` tubes).
+- **Direct GPU `AutoBackend` Super-Batching (`7–11 GB / 15 GB` VRAM)**: Runs **`256`-frame `768px` FP16 `Basketball-YOLO11s`** and **`512`-crop `224px` FP16 `YOLOv11s-Pose`** direct GPU `AutoBackend` + `NMS` super-batches (bypassing single-threaded CPU `LetterBox` & `Results` overhead), GPU 3D-histogram shot cuts, and GPU zero-reopen `224x224` bilinear tube cropping.
+- **Double-Buffered Normal-RAM (`12.7 GB`) Streaming + Overnight Auto-Resume**: Overlaps background CPU H.264 decoding with GPU execution across 8-clip double-buffered chunks (`< 6.0 GB` host RAM), deletes converted raw MP4s per chunk, and atomically checkpoints `.pt` tubes to Google Drive every `200` clips so overnight disconnects lose zero progress.
 - **Stage-Boundary GPU Cleanup + `batch_size=8` VARS Training**: Unloads YOLO/Pose models before Stage 3 and trains `Swin3D-S` + VARS Multi-View (`batch_size=8` play bags × `accum_steps=2`, `22` epochs, `~9–11 GB` T4 VRAM) while skipping padded views (`x[view_mask]`).
 - **8,033-Play Pre-Seeded Manifest**: Ships `reworked-AI-Ref/data/metadata/onball_plays.csv` (**`8,033` verified on-ball plays, `7,944` unique direct NBA CDN URLs**: `4,477` Defensive Fouls, `2,943` No Fouls, `617` Offensive Fouls) plus live current-season delta scraping.
 
@@ -68,7 +68,7 @@ AI-ML-Final-Project/
 │   ├── tests/test_pipeline_smoke.py           # 10 end-to-end unit & live web server integration tests
 │   ├── weights/                               # basketball_yolo11s.pt, best_ai_ref.pt, best_ai_ref_local_lite.pt
 │   └── data/
-│       ├── metadata/onball_plays.csv          # 1,051 pre-seeded strictly on-ball plays (Replay + L2M)
+│       ├── metadata/onball_plays.csv          # 8,033 pre-seeded verified on-ball plays (Replay + L2M)
 │       ├── raw/                               # Downloaded 3-class MP4 clips ({no_foul,defensive_foul,offensive_foul}/)
 │       ├── tubes/                             # Preprocessed (3,16,S,S) RGB + (16,16) Role/Pose .pt tubes
 │       ├── test/                              # Strictly isolated held-out test clips (zero train leakage)

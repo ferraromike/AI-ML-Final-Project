@@ -9,11 +9,20 @@
 3. *(Recommended)* Leave `MOUNT_GOOGLE_DRIVE = True` in **Cell 1** so preprocessed tubes cache to `/content/drive/MyDrive/AI-Referee/cache/onball_tubes_cache.tar` (~5s reload on future sessions) and checkpoints mirror to `/content/drive/MyDrive/AI-Referee/weights/`.
 4. Click **Runtime -> Run all**:
    - **Stage 1 (`8,033`-Play Manifest + Live Delta Scrape)**: Ships `data/metadata/onball_plays.csv` (`8,033` verified plays, `7,944` unique direct NBA CDN URLs across all 8 Replay Archive seasons + multi-season L2M reports, including `617` Offensive Fouls), checks the latest current-season games, and downloads **`1,850` 1:1:1 class-balanced clips** on Normal-RAM T4 (`3,200` on High-RAM).
-   - **Stage 2 (High-VRAM GPU Super-Batcher + Normal-RAM Streaming)**: Streams one 8-clip CPU chunk at a time (`< 6.2 GB` host RAM) into **`224`-frame `960px` FP16 `Basketball-YOLO11s` super-batches (`~7.5–9.5 GB` T4 VRAM)**, GPU 3D-histogram shot cuts, GPU zero-reopen `224x224` bilinear tube cropping, and **`384`-crop `320px` FP16 `YOLOv11s-Pose` super-batches (`~4.5–6.0 GB` T4 VRAM)** (`~3,100+` multi-angle `.pt` tubes total), freeing raw MP4s per chunk and releasing detector VRAM before Stage 3.
-   - **Stage 3 (VARS Multi-View `Swin3D-S` Training)**: Trains play-grouped multi-view bags across all `~3,100+` tubes (`batch_size=8` plays × `accum_steps=2`, `22` epochs, `~9–11 GB` T4 VRAM with automatic CUDA OOM micro-batch splitting).
+   - **Stage 2 (Direct GPU `AutoBackend` Super-Batcher + Overnight Auto-Resume)**: Overlaps double-buffered 8-clip CPU decoding (`< 6.0 GB` host RAM) with **`256`-frame `768px` FP16 `Basketball-YOLO11s`** and **`512`-crop `224px` FP16 `YOLOv11s-Pose`** direct GPU `AutoBackend` + `NMS` super-batches (`~7–10 GB` T4 VRAM, bypassing single-threaded CPU `LetterBox` overhead), atomically checkpointing `.pt` tubes to Google Drive every `200` clips so disconnects never lose progress.
+   - **Stage 3 (VARS Multi-View `Swin3D-S` Training)**: Trains play-grouped multi-view bags across all `~3,100+` tubes (`batch_size=8` plays × `accum_steps=2`, `22` epochs, `~9–11 GB` T4 VRAM), mirroring every new best epoch directly to Google Drive.
    - **Dual Checkpoint Export**:
      - `weights/best_ai_ref.pt` (FP32 master checkpoint)
      - `weights/best_ai_ref_local_lite.pt` (~50% smaller FP16-stored portable checkpoint)
+
+### Keeping Laptop + Colab Awake Overnight (macOS)
+1. Plug in your MacBook charger and run macOS's built-in sleep inhibitor in a Terminal tab:
+   ```bash
+   caffeinate -dims
+   ```
+   *(Prevents display sleep `-d`, idle sleep `-i`, disk sleep `-m`, and system sleep `-s` until you press `Ctrl+C`.)*
+2. In Chrome (`chrome://settings/performance`), add `colab.research.google.com` under **"Always keep these sites active"** so Chrome's Memory Saver never freezes the background tab.
+3. Keep `MOUNT_GOOGLE_DRIVE = True` in Cell 1: if Colab's runtime ever resets overnight, re-running **Runtime -> Run all** automatically restores all checkpointed tubes from `/content/drive/MyDrive/AI-Referee/cache/onball_tubes_v3_fullscale.tar` in ~5 seconds and resumes from the exact remaining clips!
 
 ---
 

@@ -27,6 +27,7 @@ from ai_ref.constants import (
     ensure_data_directories,
     resolve_path,
 )
+from ai_ref.data.drive_cache import save_tubes_to_drive_tar
 from ai_ref.profiles import HardwareProfile, release_gpu_memory
 from ai_ref.scrapers.unified_builder import load_metadata_csv
 from ai_ref.tracking.ball_tracker import BallCentricTracker, DecodedClipScan, decode_video_scan_frames
@@ -260,12 +261,12 @@ def add_labeled_clip_for_tuning(
     return {"play_id": play_id, "class_id": cls_id, "class_name": cls_name, "stats": get_tubes_dataset_stats(out_dir)}
 
 
-def _decode_chunk_parallel(
+def _submit_chunk_decode(
     pool: ThreadPoolExecutor,
     chunk_rows: Sequence[Dict[str, Any]],
     profile: HardwareProfile,
-) -> List[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]:
-    """Decode `chunk_rows` concurrently across `profile.decode_workers` CPU threads."""
+) -> List[Future[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]:
+    """Submit `chunk_rows` directly to `pool` without nested ThreadPoolExecutor starvation."""
     cpu_hists = not (profile.device.startswith("cuda") and torch.cuda.is_available())
 
     def _one(row: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]:
@@ -281,8 +282,7 @@ def _decode_chunk_parallel(
         except Exception as exc:
             return row, None, str(exc)
 
-    futs = [pool.submit(_one, r) for r in chunk_rows]
-    return [f.result() for f in futs]
+    return [pool.submit(_one, r) for r in chunk_rows]
 
 
 def preprocess_onball_videos(
@@ -297,14 +297,16 @@ def preprocess_onball_videos(
     synthetic_if_empty: bool = False,
     allow_hf_download: bool = True,
     cleanup_raw_after_crop: bool = False,
+    drive_checkpoint_tar: Optional[Path] = None,
+    checkpoint_every_clips: int = 200,
 ) -> Dict[str, Any]:
     """
-    High-VRAM GPU Super-Batched Preprocessor (`224` YOLO / `384` Pose on T4) + Normal-RAM Safe:
-      - Utilizes 7–10 GB of the 15 GB T4 GPU VRAM via 224-frame `960px` FP16 YOLO super-batches,
-        GPU color histogram shot-cut detection, GPU bilinear zero-reopen tube cropping, and
-        384-crop `320px` FP16 `YOLOv11s-Pose` super-batches!
-      - Keeps Normal-RAM (`12.7 GB`) host CPU memory strictly < 6.5 GB by streaming one 8-clip
-        chunk at a time (`high_ram=False`) while enabling double-buffered prefetch on `high_ram=True`.
+    High-VRAM GPU `AutoBackend` Super-Batched Preprocessor (`256` YOLO / `512` Pose on T4) + Overnight Resume:
+      - Utilizes 7–10 GB of the 15 GB T4 GPU VRAM via direct FP16 `AutoBackend` + `NMS` super-batches
+        (zero CPU `LetterBox` or `Results` overhead), GPU 3D-histogram shot cuts, and GPU zero-reopen cropping.
+      - Overlaps background CPU H.264 decoding with GPU execution via double-buffered 8-clip chunks
+        (`~2.6 GB` total CPU RAM, `< 6.0 GB` RSS on 12.7 GB Normal-RAM Colab) and atomically checkpoints
+        `.pt` tubes to Google Drive every `checkpoint_every_clips` so overnight disconnects never lose progress.
     """
     ensure_data_directories()
     out_dir = resolve_path(output_dir)
@@ -409,11 +411,13 @@ def preprocess_onball_videos(
     processed_clips = 0
     processed_tubes = 0
     failed = 0
+    clips_since_ckpt = 0
     peak_vram_gb = 0.0
     final_yolo_batch = tracker._active_yolo_batch
     final_pose_batch = tracker._active_pose_batch
-    # Zero-reopen GPU cropping when scan cadence >= 11.5 Hz and scan width >= 800px (e.g. `colab-t4` 960px @ 12Hz)
-    use_zero_reopen_gpu_crop = (profile.scan_fps >= 11.5) and (profile.yolo_imgsz >= 800)
+    # Zero-reopen GPU cropping when scan cadence >= 9.5 Hz and scan width >= 736px (e.g. `colab-t4` 768px/960px @ 10Hz)
+    use_zero_reopen_gpu_crop = (profile.scan_fps >= 9.5) and (profile.yolo_imgsz >= 736)
+    use_double_buffer = bool(profile.high_ram or (profile.name == "colab-t4" and profile.sys_ram_gb >= 10.0))
 
     try:
         from tqdm.auto import tqdm
@@ -430,27 +434,28 @@ def preprocess_onball_videos(
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, profile.decode_workers)) as cpu_pool:
-            next_future: Optional[Future[List[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]] = None
-            if profile.high_ram:
-                next_future = cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[0], profile)
+            next_futs: Optional[List[Future[Tuple[Dict[str, Any], Optional[DecodedClipScan], Optional[str]]]]] = None
+            if use_double_buffer:
+                next_futs = _submit_chunk_decode(cpu_pool, chunks[0], profile)
 
             for c_idx in range(len(chunks)):
-                if profile.high_ram and next_future is not None:
-                    decoded_results = next_future.result()
+                if use_double_buffer and next_futs is not None:
+                    decoded_results = [f.result() for f in next_futs]
                     if c_idx + 1 < len(chunks):
-                        next_future = cpu_pool.submit(_decode_chunk_parallel, cpu_pool, chunks[c_idx + 1], profile)
+                        next_futs = _submit_chunk_decode(cpu_pool, chunks[c_idx + 1], profile)
                     else:
-                        next_future = None
+                        next_futs = None
                 else:
-                    # Single-chunk streaming on Normal-RAM (~12.7 GB) keeps host CPU memory < 6.2 GB
-                    # while packing ~1,800 frames per chunk into 224-frame GPU VRAM super-batches!
-                    decoded_results = _decode_chunk_parallel(cpu_pool, chunks[c_idx], profile)
+                    cur_futs = _submit_chunk_decode(cpu_pool, chunks[c_idx], profile)
+                    decoded_results = [f.result() for f in cur_futs]
 
                 valid_pairs: List[Tuple[Dict[str, Any], DecodedClipScan]] = []
                 for row, dec, err in decoded_results:
                     if dec is None:
                         logger.warning("Decode failed for %s: %s", row.get("play_id"), err)
                         failed += 1
+                        if has_tqdm and pbar is not None:
+                            pbar.update(1)
                     else:
                         valid_pairs.append((row, dec))
                 del decoded_results
@@ -575,19 +580,23 @@ def preprocess_onball_videos(
                                         }
                                     )
                             processed_clips += 1
+                            clips_since_ckpt += 1
                             raw_files_completed.append(Path(row["_resolved_video"]))
                         except Exception as exc:
                             logger.warning("Failed tracking/cropping %s: %s", base_pid, exc)
                             failed += 1
+                        finally:
+                            if has_tqdm and pbar is not None:
+                                pbar.update(1)
 
-                    # Free decoded raw video scan buffers BEFORE launching 384-crop Pose GPU super-batch
+                    # Free decoded raw video scan buffers BEFORE launching 512-crop Pose GPU super-batch
                     del decoded_scans
                     del valid_pairs
                     del super_dets
                     if not profile.high_ram:
                         gc.collect()
 
-                    # 3. Cross-clip FP16 GPU Super-Batch for YOLOv11-Pose (`384` crops @ `320px` on T4!)
+                    # 3. Cross-clip FP16 GPU Super-Batch for YOLOv11-Pose (`512` crops @ `224px` on T4!)
                     if crop_sequences_rgb:
                         refined_kins = tracker.refine_pose_super_batch(
                             crop_sequences_rgb,
@@ -636,13 +645,24 @@ def preprocess_onball_videos(
                         for rmp4 in raw_files_completed:
                             rmp4.unlink(missing_ok=True)
 
+                    # Incremental atomic Google Drive `.tar` checkpoint so overnight disconnects lose zero progress
+                    if (
+                        drive_checkpoint_tar is not None
+                        and checkpoint_every_clips > 0
+                        and clips_since_ckpt >= checkpoint_every_clips
+                    ):
+                        try:
+                            save_tubes_to_drive_tar(drive_checkpoint_tar, tubes_dir=out_dir)
+                            clips_since_ckpt = 0
+                        except Exception as ckpt_exc:
+                            logger.warning("Incremental Drive tar flush skipped: %s", ckpt_exc)
+
                 final_yolo_batch = tracker._active_yolo_batch
                 final_pose_batch = tracker._active_pose_batch
                 if torch.cuda.is_available():
                     peak_vram_gb = max(peak_vram_gb, round(torch.cuda.max_memory_allocated() / (1024**3), 2))
 
                 if has_tqdm and pbar is not None:
-                    pbar.update(len(chunks[c_idx]))
                     postfix: Dict[str, Any] = {
                         "tubes": processed_tubes,
                         "skip": skipped,
