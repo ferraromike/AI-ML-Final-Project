@@ -146,19 +146,24 @@ def download_video_file(
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_suffix(".mp4.part")
-    try:
-        with session.get(mp4_url, headers=OFFICIAL_NBA_HEADERS, stream=True, timeout=timeout) as resp:
-            resp.raise_for_status()
-            with open(part_path, "wb") as handle:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
-                        handle.write(chunk)
-        if part_path.exists() and part_path.stat().st_size >= min_bytes:
-            part_path.replace(dest_path)
-            return True
-    except Exception as exc:
-        logger.debug("Download failed for %s: %s", mp4_url, exc)
-    part_path.unlink(missing_ok=True)
+    urls_to_try = [mp4_url]
+    if "_1280x720.mp4" in mp4_url:
+        urls_to_try.append(mp4_url.replace("_1280x720.mp4", "_320x180.mp4"))
+
+    for cand_url in urls_to_try:
+        try:
+            with session.get(cand_url, headers=OFFICIAL_NBA_HEADERS, stream=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                with open(part_path, "wb") as handle:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            handle.write(chunk)
+            if part_path.exists() and part_path.stat().st_size >= min_bytes:
+                part_path.replace(dest_path)
+                return True
+        except Exception as exc:
+            logger.debug("Download failed for %s: %s", cand_url, exc)
+        part_path.unlink(missing_ok=True)
     return False
 
 

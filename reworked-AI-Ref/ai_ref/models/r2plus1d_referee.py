@@ -1,8 +1,9 @@
-"""Multi-Backbone Pretrained Spatiotemporal Referee (`Swin3D-S` Default + `R(2+1)D-18` Support)."""
+"""Multi-Backbone Spatiotemporal Referee (`Swin3D-S` + Temporal Role/Pose + VARS Multi-View Attention)."""
 
 from __future__ import annotations
 
 import logging
+import math
 import platform
 import warnings
 from pathlib import Path
@@ -19,15 +20,28 @@ from ai_ref.constants import (
     ROLE_EMBEDDING_DIM,
     ROLE_KINEMATIC_DIM,
     SWIN3D_S_EMBEDDING_DIM,
-    VIDEO_EMBEDDING_DIM,
 )
 
 logger = logging.getLogger("ai_ref.models.referee")
 
 
+def _build_sinusoidal_pos_encoding(max_len: int, dim: int) -> torch.Tensor:
+    """Create `(1, max_len, dim)` sinusoidal temporal positional encodings."""
+    pe = torch.zeros(max_len, dim, dtype=torch.float32)
+    position = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
+    div_term = torch.exp(torch.arange(0, dim, 2, dtype=torch.float32) * (-math.log(10000.0) / max(1, dim)))
+    pe[:, 0::2] = torch.sin(position * div_term)
+    pe[:, 1::2] = torch.cos(position * div_term[: pe[:, 1::2].shape[1]])
+    return pe.unsqueeze(0)
+
+
 class OffenseDefenseRoleEncoder(nn.Module):
     """
-    4-Head Temporal Self-Attention Encoder over `(B, T, D_kin)` Offense/Defense + Pose Contact features.
+    Order-Aware Temporal Kinematic & Skeletal Contact Encoder over `(B, T, D_kin)`:
+      1. Enriches frame states with frame-to-frame kinematic velocity (`r[t] - r[t-1]`).
+      2. Applies local 1D temporal convolution + sinusoidal-initialized positional encoding
+         so pre-contact legal guarding setup, peak collision, and follow-through are ordered in time.
+      3. Uses 4-Head Self-Attention + Contact-Aware Temporal Attention Pooling + Max Pooling.
     """
 
     def __init__(
@@ -36,6 +50,7 @@ class OffenseDefenseRoleEncoder(nn.Module):
         embed_dim: int = ROLE_EMBEDDING_DIM,
         num_heads: int = 4,
         dropout: float = 0.20,
+        max_frames: int = 64,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -45,6 +60,22 @@ class OffenseDefenseRoleEncoder(nn.Module):
             nn.LayerNorm(embed_dim),
             nn.GELU(),
         )
+        # Zero-initialized velocity projection (`r[t] - r[t-1]`) for smooth backward compatibility
+        self.vel_proj = nn.Linear(in_dim, embed_dim, bias=False)
+        nn.init.zeros_(self.vel_proj.weight)
+
+        # Residual depthwise-separable 1D temporal conv capturing short impact transients
+        conv_groups = 4 if embed_dim % 4 == 0 else 1
+        self.temporal_conv = nn.Sequential(
+            nn.Conv1d(embed_dim, embed_dim, kernel_size=3, padding=1, groups=conv_groups),
+            nn.GELU(),
+            nn.Conv1d(embed_dim, embed_dim, kernel_size=1),
+        )
+        nn.init.zeros_(self.temporal_conv[-1].weight)
+        nn.init.zeros_(self.temporal_conv[-1].bias)
+
+        self.pos_embed = nn.Parameter(_build_sinusoidal_pos_encoding(max_frames, embed_dim) * 0.25)
+
         self.attn = nn.MultiheadAttention(
             embed_dim=embed_dim,
             num_heads=num_heads,
@@ -52,6 +83,13 @@ class OffenseDefenseRoleEncoder(nn.Module):
             batch_first=True,
         )
         self.post_norm = nn.LayerNorm(embed_dim)
+
+        # Zero-init frame attention scorer -> equals exact uniform mean-pool at initialization,
+        # then learns to focus on peak collision frames during training!
+        self.frame_attn_pool = nn.Linear(embed_dim, 1)
+        nn.init.zeros_(self.frame_attn_pool.weight)
+        nn.init.zeros_(self.frame_attn_pool.bias)
+
         self.out_proj = nn.Sequential(
             nn.Linear(embed_dim * 2, embed_dim),
             nn.LayerNorm(embed_dim),
@@ -59,12 +97,85 @@ class OffenseDefenseRoleEncoder(nn.Module):
         )
 
     def forward(self, role_seq: torch.Tensor) -> torch.Tensor:
-        h = self.input_proj(role_seq)
+        t_len = role_seq.shape[1]
+        delta = torch.zeros_like(role_seq)
+        if t_len > 1:
+            delta[:, 1:, :] = role_seq[:, 1:, :] - role_seq[:, :-1, :]
+
+        h = self.input_proj(role_seq) + self.vel_proj(delta)
+        conv_res = self.temporal_conv(h.transpose(1, 2)).transpose(1, 2)
+        h = h + conv_res
+
+        if t_len <= self.pos_embed.shape[1]:
+            pos = self.pos_embed[:, :t_len, :].to(dtype=h.dtype, device=h.device)
+        else:
+            pos = torch.nn.functional.interpolate(
+                self.pos_embed.permute(0, 2, 1),
+                size=t_len,
+                mode="linear",
+                align_corners=False,
+            ).permute(0, 2, 1).to(dtype=h.dtype, device=h.device)
+        h = h + pos
+
         attn_out, _ = self.attn(h, h, h, need_weights=False)
         h = self.post_norm(h + attn_out)
-        mean_pool = h.mean(dim=1)
+
+        frame_scores = self.frame_attn_pool(h).squeeze(-1)  # (B, T)
+        frame_weights = torch.softmax(frame_scores.float(), dim=-1).to(dtype=h.dtype)
+        attn_pool = (frame_weights.unsqueeze(-1) * h).sum(dim=1)
         max_pool = h.max(dim=1).values
-        return self.out_proj(torch.cat([mean_pool, max_pool], dim=-1))
+        return self.out_proj(torch.cat([attn_pool, max_pool], dim=-1))
+
+
+class ViewAttentionAggregator(nn.Module):
+    """
+    VARS-Style Gated Multi-View / Multi-Window Attention Aggregator (Held et al., CVPRW):
+      - Dynamically weights multiple camera angles or temporal windows `(B, V, D)` of the same play,
+        suppressing occluded angles and amplifying the clearest view of the foul / clean block.
+      - Degenerates identically to `Z[:, 0]` when `V == 1`.
+    """
+
+    def __init__(self, feat_dim: int, attn_dim: int = 128) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(feat_dim)
+        self.attn_u = nn.Linear(feat_dim, attn_dim)
+        self.attn_v = nn.Linear(feat_dim, attn_dim)
+        self.attn_w = nn.Linear(attn_dim, 1)
+
+    def forward(
+        self,
+        view_features: torch.Tensor,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            view_features: `(B, V, D)` per-view fused embeddings.
+            view_mask: Optional `(B, V)` boolean mask (`True` = valid view, `False` = padded).
+        Returns:
+            `(pooled_features: (B, D), view_weights: (B, V))`
+        """
+        bsz, n_views, _ = view_features.shape
+        if n_views == 1:
+            ones = torch.ones((bsz, 1), dtype=view_features.dtype, device=view_features.device)
+            return view_features[:, 0, :], ones
+
+        zn = self.norm(view_features)
+        gated = torch.tanh(self.attn_u(zn)) * torch.sigmoid(self.attn_v(zn))
+        scores = self.attn_w(gated).squeeze(-1).float()  # (B, V) in FP32 for stable softmax
+
+        if view_mask is not None:
+            valid = view_mask.to(device=scores.device, dtype=torch.bool)
+            # Ensure at least first view is unmasked per row to avoid all -inf NaNs
+            all_false = ~valid.any(dim=-1)
+            if all_false.any():
+                valid = valid.clone()
+                valid[all_false, 0] = True
+            scores = scores.masked_fill(~valid, -1e4)
+
+        weights_fp32 = torch.softmax(scores, dim=-1)
+        weights = weights_fp32.to(dtype=view_features.dtype)
+        pooled = (weights.unsqueeze(-1) * view_features).sum(dim=1)
+        return pooled, weights_fp32
 
 
 class RefereeDecisionHead(nn.Module):
@@ -145,10 +256,12 @@ def _build_video_backbone(backbone_arch: str, pretrained: bool) -> Tuple[nn.Modu
 
 class BallCentricR2Plus1DReferee(nn.Module):
     """
-    Unified Ball-Focused Spatiotemporal Referee Model (`Swin3D-S` Default + `R(2+1)D-18` Compatible).
-
-    Note: Class name `BallCentricR2Plus1DReferee` (and alias `BallCentricRefereeModel`) is preserved
-    so existing notebooks, scripts, and legacy `.pt` checkpoints remain 100% compatible.
+    Unified Ball-Focused Spatiotemporal Referee Model (`Swin3D-S` Default + VARS Multi-View Pooling):
+      - Supports single-view `(B, 3, T, H, W)` / `(B, D_vis)` AND multi-view play bags
+        `(B, V, 3, T, H, W)` / `(B, V, D_vis)` with masked backbone execution (`x[view_mask]`)
+        to save T4 VRAM on mixed single-angle / multi-angle batches.
+      - Preserves class name `BallCentricR2Plus1DReferee` (and alias `BallCentricRefereeModel`)
+        for 100% compatibility with existing scripts and `.pt` checkpoints.
     """
 
     def __init__(
@@ -183,6 +296,9 @@ class BallCentricR2Plus1DReferee(nn.Module):
             self.role_encoder = None
             fused_dim = vis_dim
 
+        self.fused_dim = fused_dim
+        self.view_aggregator = ViewAttentionAggregator(feat_dim=fused_dim, attn_dim=128)
+
         resolved_hidden = hidden_dim if hidden_dim is not None else (384 if self.backbone_arch.startswith("swin3d") else 256)
         self.head = RefereeDecisionHead(
             in_features=fused_dim,
@@ -202,7 +318,6 @@ class BallCentricR2Plus1DReferee(nn.Module):
                 param.requires_grad = True
         elif mode == "partial_finetune":
             if self.backbone_arch.startswith("swin3d"):
-                # Unfreeze final PatchMerging + top 3D Swin Transformer stage + final LayerNorm (~15.5M params)
                 feats = getattr(self.backbone, "features", None)
                 if feats is not None and len(feats) >= 2:
                     for blk in (feats[-2], feats[-1]):
@@ -225,6 +340,8 @@ class BallCentricR2Plus1DReferee(nn.Module):
         if self.role_encoder is not None:
             for param in self.role_encoder.parameters():
                 param.requires_grad = True
+        for param in self.view_aggregator.parameters():
+            param.requires_grad = True
         for param in self.head.parameters():
             param.requires_grad = True
 
@@ -234,7 +351,7 @@ class BallCentricR2Plus1DReferee(nn.Module):
 
     def get_parameter_groups(self, lr: float, backbone_lr_scale: float = 0.15) -> List[Dict[str, Any]]:
         backbone_params = [p for p in self.backbone.parameters() if p.requires_grad]
-        top_params = list(self.head.parameters())
+        top_params = list(self.head.parameters()) + list(self.view_aggregator.parameters())
         if self.role_encoder is not None:
             top_params.extend(list(self.role_encoder.parameters()))
         top_params = [p for p in top_params if p.requires_grad]
@@ -249,31 +366,46 @@ class BallCentricR2Plus1DReferee(nn.Module):
     def extract_features(self, video_tube: torch.Tensor) -> torch.Tensor:
         return self.backbone(video_tube)
 
-    def forward(
+    def _encode_flat_views(
         self,
-        x: torch.Tensor,
-        role_kinematics: Optional[torch.Tensor] = None,
+        x_flat: torch.Tensor,
+        rk_flat: Optional[torch.Tensor],
+        valid_flat_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if x.ndim == 5:
-            vis_feats = self.backbone(x)
-            t_len = x.shape[2]
-        elif x.ndim == 2 and x.shape[-1] == self.vis_dim:
-            vis_feats = x
+        """Encode flattened `(N, 3, T, H, W)` or `(N, D_vis)` views, skipping masked padding tubes."""
+        n_total = x_flat.shape[0]
+        if x_flat.ndim == 5:
+            t_len = x_flat.shape[2]
+            if valid_flat_mask is not None and not bool(valid_flat_mask.all()):
+                valid_idx = torch.nonzero(valid_flat_mask, as_tuple=False).squeeze(-1)
+                if valid_idx.numel() == 0:
+                    valid_idx = torch.zeros((1,), dtype=torch.long, device=x_flat.device)
+                vis_valid = self.backbone(x_flat.index_select(0, valid_idx))
+                vis_feats = torch.zeros(
+                    (n_total, self.vis_dim),
+                    dtype=vis_valid.dtype,
+                    device=vis_valid.device,
+                )
+                vis_feats.index_copy_(0, valid_idx, vis_valid)
+            else:
+                vis_feats = self.backbone(x_flat)
+        elif x_flat.ndim == 2 and x_flat.shape[-1] == self.vis_dim:
+            vis_feats = x_flat
             t_len = DEFAULT_TUBE_FRAMES
         else:
             raise ValueError(
-                f"Expected 5D video tube (B,3,T,H,W) or 2D embedding (B,{self.vis_dim}); got {tuple(x.shape)}"
+                f"Expected video tube (...,3,T,H,W) or embedding (...,{self.vis_dim}); got {tuple(x_flat.shape)}"
             )
 
         if self.use_role_kinematics and self.role_encoder is not None:
-            if role_kinematics is None:
+            if rk_flat is None:
                 rk = torch.zeros(
-                    (vis_feats.shape[0], t_len, self.role_in_dim),
+                    (n_total, t_len, self.role_in_dim),
                     dtype=vis_feats.dtype,
                     device=vis_feats.device,
                 )
             else:
-                rk = role_kinematics.to(device=vis_feats.device, dtype=vis_feats.dtype)
+                rk = rk_flat.to(device=vis_feats.device, dtype=vis_feats.dtype)
                 if rk.shape[-1] > self.role_in_dim:
                     rk = rk[..., : self.role_in_dim]
                 elif rk.shape[-1] < self.role_in_dim:
@@ -284,24 +416,95 @@ class BallCentricR2Plus1DReferee(nn.Module):
                     )
                     rk = torch.cat([rk, pad], dim=-1)
             role_feats = self.role_encoder(rk)
-            fused = torch.cat([vis_feats, role_feats], dim=-1)
-        else:
-            fused = vis_feats
+            return torch.cat([vis_feats, role_feats], dim=-1)
 
-        return self.head(fused)
+        return vis_feats
+
+    def forward_with_attention(
+        self,
+        x: torch.Tensor,
+        role_kinematics: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Forward pass supporting both single-view and VARS multi-view `(B, V, ...)` inputs,
+        returning `(logits: (B, 3), view_weights: (B, V))`.
+        """
+        is_multiview = x.ndim == 6 or (x.ndim == 3 and x.shape[-1] == self.vis_dim)
+        if not is_multiview:
+            fused_single = self._encode_flat_views(x, role_kinematics, valid_flat_mask=None)
+            ones_w = torch.ones((fused_single.shape[0], 1), dtype=torch.float32, device=fused_single.device)
+            return self.head(fused_single), ones_w
+
+        bsz, n_views = x.shape[0], x.shape[1]
+        x_flat = x.reshape(bsz * n_views, *x.shape[2:])
+        rk_flat: Optional[torch.Tensor] = None
+        if role_kinematics is not None:
+            if role_kinematics.ndim == 4:
+                rk_flat = role_kinematics.reshape(bsz * n_views, *role_kinematics.shape[2:])
+            elif role_kinematics.ndim == 3 and role_kinematics.shape[0] == bsz:
+                rk_flat = role_kinematics.unsqueeze(1).expand(bsz, n_views, *role_kinematics.shape[1:]).reshape(
+                    bsz * n_views, *role_kinematics.shape[1:]
+                )
+
+        flat_mask: Optional[torch.Tensor] = None
+        if view_mask is not None:
+            vm_bool = view_mask.to(device=x.device, dtype=torch.bool)
+            all_false = ~vm_bool.any(dim=-1)
+            if all_false.any():
+                vm_bool = vm_bool.clone()
+                vm_bool[all_false, 0] = True
+            flat_mask = vm_bool.reshape(bsz * n_views)
+        else:
+            vm_bool = None
+
+        fused_flat = self._encode_flat_views(x_flat, rk_flat, valid_flat_mask=flat_mask)
+        fused_views = fused_flat.reshape(bsz, n_views, self.fused_dim)
+        pooled, view_weights = self.view_aggregator(fused_views, view_mask=vm_bool)
+        return self.head(pooled), view_weights
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        role_kinematics: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        logits, _ = self.forward_with_attention(x, role_kinematics=role_kinematics, view_mask=view_mask)
+        return logits
+
+    def predict_proba_with_attention(
+        self,
+        x: torch.Tensor,
+        role_kinematics: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+        temperature_override: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        logits, view_weights = self.forward_with_attention(
+            x, role_kinematics=role_kinematics, view_mask=view_mask
+        )
+        logits_fp32 = logits.float()
+        if temperature_override is not None and temperature_override > 0.0:
+            temp_val = float(max(0.25, min(5.0, temperature_override)))
+            probs = torch.softmax(logits_fp32 / temp_val, dim=-1)
+        else:
+            temp = torch.clamp(self.temperature.float(), min=0.25, max=5.0)
+            probs = torch.softmax(logits_fp32 / temp, dim=-1)
+        return probs, view_weights
 
     def predict_proba(
         self,
         x: torch.Tensor,
         role_kinematics: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
         temperature_override: Optional[float] = None,
     ) -> torch.Tensor:
-        logits = self.forward(x, role_kinematics=role_kinematics)
-        if temperature_override is not None and temperature_override > 0.0:
-            temp_val = float(max(0.25, min(5.0, temperature_override)))
-            return torch.softmax(logits / temp_val, dim=-1)
-        temp = torch.clamp(self.temperature, min=0.25, max=5.0)
-        return torch.softmax(logits / temp, dim=-1)
+        probs, _ = self.predict_proba_with_attention(
+            x,
+            role_kinematics=role_kinematics,
+            view_mask=view_mask,
+            temperature_override=temperature_override,
+        )
+        return probs
 
 
 BallCentricRefereeModel = BallCentricR2Plus1DReferee
@@ -330,6 +533,7 @@ def save_referee_checkpoint(
         "arch": "BallCentricRefereeModel",
         "backbone_arch": model.backbone_arch,
         "use_role_kinematics": bool(model.use_role_kinematics),
+        "use_vars_multiview": True,
         "role_in_dim": int(model.role_in_dim),
         "role_embed_dim": int(model.role_embed_dim),
         "hidden_dim": hidden_dim,
@@ -380,7 +584,8 @@ def load_referee_checkpoint(
     quantize_cpu: bool = False,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """
-    Auto-detect and load `Swin3D-S`, `Swin3D-B`, or legacy `R(2+1)D-18` checkpoints seamlessly.
+    Auto-detect and load `Swin3D-S`, `Swin3D-B`, or legacy `R(2+1)D-18` checkpoints seamlessly
+    (both VARS multi-view checkpoints and earlier single-view checkpoints).
     """
     has_ckpt = checkpoint_path is not None and checkpoint_path.exists()
     ckpt: Dict[str, Any] = {}
@@ -394,7 +599,6 @@ def load_referee_checkpoint(
         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         state_preview = ckpt.get("state_dict", ckpt)
 
-        # Auto-infer backbone architecture if loading an older checkpoint
         if "backbone_arch" in ckpt:
             backbone_arch = str(ckpt["backbone_arch"])
         elif any(k.startswith("backbone.stem.") for k in state_preview):
@@ -426,13 +630,16 @@ def load_referee_checkpoint(
         "checkpoint_loaded": False,
         "backbone_arch": backbone_arch,
         "use_role_kinematics": use_role,
+        "use_vars_multiview": False,
     }
 
     if has_ckpt and checkpoint_path is not None:
         state = ckpt.get("state_dict", ckpt)
+        cur_state = model.state_dict()
         restored_state = {
             k: (v.float() if isinstance(v, torch.Tensor) and v.dtype == torch.float16 else v)
             for k, v in state.items()
+            if k in cur_state and cur_state[k].shape == v.shape
         }
         model.load_state_dict(restored_state, strict=False)
         if "temperature" in ckpt:
@@ -441,13 +648,17 @@ def load_referee_checkpoint(
         meta["checkpoint_loaded"] = True
         meta["backbone_arch"] = backbone_arch
         meta["use_role_kinematics"] = use_role
+        meta["use_vars_multiview"] = bool(
+            ckpt.get("use_vars_multiview") or any(k.startswith("view_aggregator.") for k in restored_state)
+        )
         meta["checkpoint_path"] = str(checkpoint_path)
         logger.info(
-            "Loaded AI Referee checkpoint %s (backbone=%s, role_pose=%s[%dD])",
+            "Loaded AI Referee checkpoint %s (backbone=%s, role_pose=%s[%dD], vars_multiview=%s)",
             checkpoint_path.name,
             backbone_arch,
             use_role,
             role_in_dim if use_role else 0,
+            meta["use_vars_multiview"],
         )
 
     model.eval()

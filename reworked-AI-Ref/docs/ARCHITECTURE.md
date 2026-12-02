@@ -1,59 +1,64 @@
 # System Architecture & Mathematical Formulation
 
-## 1. Design Philosophy: Why Follow the Ball?
+## 1. Design Philosophy & Lessons from Similar Systems
 
-Full-court NBA broadcast video (`1280x720`) contains up to 10 players, 3 officials, bench personnel, and thousands of spectators. Feeding uncropped broadcast frames into a 3D CNN wastes >85% of spatial resolution on background clutter and off-ball movement.
+Full-court NBA broadcast footage (`1280x720`) contains 10 players, 3 referees, bench personnel, and thousands of spectators. Drawing bounding boxes on every player creates visual clutter, while sorting anonymous boxes by frame-by-frame ball proximity causes Offense and Defense identities to swap at the exact moment of a block or steal.
 
-Because our AI Referee strictly officiates **on-ball fouls**, every relevant illegal or legal physical contest occurs inside the spatial neighborhood of the basketball. By **following the ball** first with **YOLO** and cropping a stabilized spatiotemporal tube centered on the ball-handler contest, `R(2+1)D-18` dedicates 100% of its receptive field to wrist/forearm contact, cylinder invasion, verticality, and offensive charges.
+Drawing on state-of-the-art sports video analysis systems:
+- **VARS / SoccerNet-MVFoul (Held et al., CVPRW)**: Multi-view officiating requires **learned Gated Attention Pooling** across replay camera angles rather than independent noisy per-angle labels, paired with **single-mechanism class balancing** so minority classes do not suffer squared oversampling collapse.
+- **HoopsRadar / BasketVision / Basketball-SORT**: Reliable basketball tracking combines **Constant-Velocity Kalman smoothing**, **ByteTrack two-stage association**, **possession/action occlusion bridging**, and **explicit referee suppression**.
+- **SpaceJam & POGARS**: Skeletal interaction encoders require **keypoint confidence gating** and **temporal order awareness** (velocity + positional encoding) to distinguish *who initiated contact first*.
 
----
-
-## 2. Stage 2: YOLO + 2D Kalman Ball-Following (`ai_ref/tracking/ball_tracker.py`)
-
-### 2.1 Dual-Class Court Detection
-On sampled frames (`12 Hz` on `colab-t4`, `5 Hz` on `local-lite`), Ultralytics YOLO detects:
-- **Basketball (`class = 32`, `sports ball`)**: Low initial threshold (`conf >= 0.10`) gated by plausible ball size ($0.007H \le s \le 0.15H$) and aspect ratio ($0.45 \le w/h \le 2.2$).
-- **Active Court Players (`class = 0`, `person`)**: Filtered by court-floor geometry ($0.08H \le h \le 0.72H$, $y_2 \ge 0.28H$, $h/w \ge 0.75$) to reject spectators and bench players.
-
-### 2.2 Constant-Velocity 2D Kalman Filter & Occlusion Recovery
-During drives and layup gathers, the basketball is frequently occluded for 3–8 frames by players' arms and torsos. We maintain a 4D state vector $\mathbf{x}_k = [x_k, y_k, v_{x,k}, v_{y,k}]^\top$:
-
-$$
-\hat{\mathbf{x}}_{k|k-1} = \begin{bmatrix} 1 & 0 & \Delta t & 0 \\ 0 & 1 & 0 & \Delta t \\ 0 & 0 & 0.92 & 0 \\ 0 & 0 & 0 & 0.92 \end{bmatrix} \mathbf{x}_{k-1}
-$$
-
-1. **Candidate Scoring**: Candidate YOLO ball boxes are scored by detection confidence, proximity to $\hat{\mathbf{x}}_{k|k-1}$, and proximity to active player upper-body/hand zones.
-2. **Handler-Cluster Fallback**: When YOLO has no direct ball detection, the tracker locates the tightest two-player contest cluster within $1.25 \times h_{\text{player}}$ near $\hat{\mathbf{x}}_{k|k-1}$ and performs a high-variance Kalman measurement update (`source = "handler_cluster"`).
-3. **Shot-Bounded Zero-Phase Smoothing**: Hard camera cuts are detected via HSV histogram correlation ($\rho < 0.55$). Within each shot segment, forward-backward exponential moving average smoothing eliminates crop jitter without blending across camera cuts.
-
-### 2.3 Offense vs. Defense Team Disambiguation (`K=2` CIE LAB Jersey Clustering + Possession Voting)
-To prevent the AI Referee from confusing `defensive_foul` (e.g., blocking/reach-in) with `offensive_foul` (e.g., charge/push-off), `BallCentricTracker` explicitly identifies which team has the ball:
-1. **Jersey Signature Clustering**: Extracts upper-torso jersey colors in illumination-invariant **CIE LAB** space, filters out grey/black referee uniforms, and clusters court players into **Team 0** and **Team 1** via 2-Means.
-2. **Ball-Possession Voting**: Accumulates hand-to-ball proximity votes weighted by ball detection confidence across active shot frames. The team controlling the ball is locked as **OFFENSE** (Gold HUD tag), and the contesting team is locked as **DEFENSE** (Cyan HUD tag).
-3. **10-D Offense/Defense Role Kinematics**: Computes per-frame role-assigned physics `(T=16, 10)` (`offense_ball_dist`, `defense_ball_dist`, `handler_defender_iou`, `handler_defender_dist`, `offense_speed`, `defense_speed`, `closing_velocity`, `defender_stationary_score`, `offense_into_defense_alignment`, `vertical_contest_diff`), directly capturing whether the defender was **set/stationary in Legal Guarding Position** prior to impact.
-4. **Tight Ball-Focused Cropping**: Crops a tight `2.05x` player-height square strictly centered on the basketball `(bx[t], by[t])`, excluding off-ball background players and dead-ball camera cuts.
+Our architecture synthesizes all three principles while keeping the rendered broadcast video **100% clean: ONLY ONE smooth bounding box (`ball_box`) is ever drawn around the basketball**, while semantic Offense/Defense tracking and confidence-gated pose mechanics operate internally under the hood.
 
 ---
 
-## 3. Stage 3: Pretrained `R(2+1)D-18` + `OffenseDefenseRoleEncoder` (`ai_ref/models/r2plus1d_referee.py`)
+## 2. Stage 2: Single Ball-Box Tracking & Internal Role Mechanics (`ai_ref/tracking/ball_tracker.py`)
 
-### 3.1 (2+1)D Factorized Spatiotemporal Convolutions
-Standard 3D convolutions ($k_t \times k_h \times k_w$) are parameter-heavy and prone to overfitting on sports datasets. `R(2+1)D-18` factorizes each 3D block into:
-1. A **2D spatial convolution** ($1 \times d \times d$) capturing hand-on-ball vs. hand-on-wrist appearance, followed by
-2. A **1D temporal convolution** ($t \times 1 \times 1$) capturing collision velocity, deceleration shock, and defender verticality over time.
+### 2.1 Semantic Detection & Referee Suppression
+On downscaled scan frames (`10 Hz` on `colab-t4`, `6 Hz` on `local-lite`), `Basketball-YOLO11s` (`boris-gans/basketball-yolo11s-detect`) detects:
+- **Basketball states (`0..3`)**: `ball-in-basket`, `ball_vis_full`, `ball_vis_partial`, `ball_vis_visible`
+- **Offense action cues (`6..8`)**: `player-in-possession`, `player-jump-shot`, `player-layup-dunk`
+- **Defense contest cue (`9`)**: `player-shot-block`
+- **Court context (`5, 10, 11`)**: `player`, `referee`, `rim`
 
-Initialized from **Kinetics-400** (`R2Plus1D_18_Weights.KINETICS400_V1`), the backbone terminates in `AdaptiveAvgPool3d((1, 1, 1))`, outputting a `512-D` spatiotemporal embedding $\mathbf{z} \in \mathbb{R}^{512}$.
+Any `player` detection overlapping a `referee` detection (`IoU >= 0.42`) is suppressed before tracking so officials never pollute contact physics. Ultralytics `Results` objects are parsed and freed after every mini-batch so `orig_img` buffers never accumulate in host RAM.
 
-### 3.2 Resolution-Invariant Cross-Device Compatibility
-Because `AdaptiveAvgPool3d((1, 1, 1))` pools spatial dimensions $(H', W') \to (1, 1)$ regardless of input crop resolution:
-- **`colab-t4`** trains and evaluates at `S = 224` (`(3, 16, 224, 224)`) in `FP16` mixed precision for crisp hand/wrist detail.
-- **`local-lite`** evaluates the **exact same trained weights** at `S = 112` (`(3, 16, 112, 112)`) — the native Kinetics-400 crop resolution — cutting 3D CNN FLOPs and activation RAM by **4x** on any local device.
+### 2.2 RTS Kalman Smoother & Possession Occlusion Bridge
+Within each shot segment (partitioned via HSV histogram correlation $\rho < 0.54$):
+1. **5-Point Hampel Spike Rejection**: Rejects isolated false-positive ball detections deviating more than $\max(0.14W, 1.35h_{\text{med}})$ from the local 5-point median.
+2. **Possession Occlusion Bridge**: When players wrap both arms around the ball for $\ge 3$ sampled frames, high-confidence on-ball action boxes (`player-in-possession` / `jump-shot` / `layup-dunk`) provide upper-gather observations with elevated measurement variance $R_{\text{bridge}} > R_{\text{ball}}$, preventing dead-center dropouts.
+3. **Rauch-Tung-Striebel (RTS) Forward-Backward Kalman Smoother + Slew Clamp**: Solves the smooth trajectory $(b_x[t], b_y[t])$ and places a single square `ball_box` of side $L = \text{clip}(1.75 \, h_{\text{med}} \cdot s_{\text{user}}, \, 0.24 \min(W,H), \, 0.75 \min(W,H))$.
 
-### 3.3 Multi-Class Focal Loss & Temperature Calibration
-Given 3-class logits $\mathbf{u} \in \mathbb{R}^3$ (`no_foul`, `defensive_foul`, `offensive_foul`), training minimizes class-weighted Focal Cross-Entropy with label smoothing ($\gamma = 1.5, \epsilon = 0.05$):
+### 2.3 Unclipped ByteTrack Role MOT & Confidence-Gated `YOLOv11-Pose`
+- **Unclipped Player Tracklets**: Full player boxes are associated across frames via two-stage high/low-confidence IoU + center-distance matching (`_PlayerTracklet`), yielding true unclipped velocities $(\mathbf{v}_{\text{off}}, \mathbf{v}_{\text{def}})$ normalized by court player height $h_{\text{med}}$.
+- **Hysteresis Offense/Defense Solver**: Tracks overlapping `ball_box` are assigned to Offense vs. Defense using `Basketball-YOLO11s` semantic cues (`avg_off_cue - avg_def_cue`), sustained pre-contact ball proximity, and a `+0.70` track-ID continuity bonus—eliminating mid-contest identity swaps.
+- **Single-Pass Full-Res Cropping & Confidence-Gated Pose (`conf >= 0.30`)**: `extract_multi_window_tubes_and_poses` decodes exact broadcast frames in a single pass over the MP4, crops `1:1` from `ball_box`, and runs `YOLOv11-Pose` while rejecting joints with `conf < 0.30` or outside crop margins, aligning skeletons to the tracked Offense and Defense anchors.
+
+---
+
+## 3. Stage 3: `Swin3D-S` + Order-Aware Role Encoder + VARS Multi-View Attention (`ai_ref/models/r2plus1d_referee.py`)
+
+### 3.1 Per-View Visual & Order-Aware Kinematic Encoders
+For each play $b$ with up to $V$ views/angles (`view_mask` $\mathbf{m}_b \in \{0, 1\}^V$):
+1. **Masked 3D Visual Backbone (`Swin3D-S`, `768-D`)**: Executes `self.backbone` **only on valid unmasked views** (`x_flat[valid_idx]`), saving 25–40% GPU VRAM on mixed 1-view L2M and 2-view Replay batches. Accepts `224x224` on Colab GPUs and `112x112` on `local-lite` using the exact same `.pt` weights.
+2. **Order-Aware `OffenseDefenseRoleEncoder` (`192-D`)**: Combines state $\mathbf{r}_t \in \mathbb{R}^{16}$ with frame-to-frame velocity $\Delta \mathbf{r}_t = \mathbf{r}_t - \mathbf{r}_{t-1}$, depthwise-separable 1D temporal convolution, sinusoidal-initialized positional encoding, 4-head self-attention, and **Contact-Aware Frame Attention Pooling + Max Pooling** (`960-D` fused per view).
+
+### 3.2 VARS Gated Multi-View Attention Pooling
+Given per-view fused embeddings $\{\mathbf{z}_{b,v}\}_{v=1}^V \subset \mathbb{R}^{960}$, `ViewAttentionAggregator` computes gated attention weights:
+
+$$
+a_{b,v} = \mathbf{w}^\top \Big(\tanh(\mathbf{U}\,\text{LN}(\mathbf{z}_{b,v})) \odot \sigma(\mathbf{V}\,\text{LN}(\mathbf{z}_{b,v}))\Big), \qquad
+\alpha_{b,v} = \frac{m_{b,v}\exp(a_{b,v})}{\sum_{k=1}^V m_{b,k}\exp(a_{b,k})}
+$$
+
+pooling $\mathbf{z}_b = \sum_{v=1}^V \alpha_{b,v}\mathbf{z}_{b,v}$ into `RefereeDecisionHead`. When $V = 1$, $\alpha_{b,1} \equiv 1$, guaranteeing exact equivalence between single-view and multi-view execution.
+
+### 3.3 Damped Class-Balanced Focal Loss & Temperature Calibration
+Play-grouped DataLoaders (`OnBallPlayBagDataset`, `shuffle=True` with zero duplicate oversampling) minimize damped Class-Balanced Multi-Class Focal Loss ($\gamma = 1.5, \epsilon = 0.05$, $w_c \propto (N / (3 n_c))^{0.60}$):
 
 $$
 \mathcal{L}_{\text{focal}}(\mathbf{u}, y) = - \sum_{c=0}^{2} w_c \, \tilde{y}_c \, (1 - p_c)^\gamma \log(p_c)
 $$
 
-After training, a scalar temperature $T^* \in [0.40, 3.00]$ is fit on validation logits via negative log-likelihood minimization so inference outputs calibrated probabilities $\hat{\mathbf{p}} = \text{softmax}(\mathbf{u} / T^*)$.
+Post-training temperature scaling $T^* \in [0.65, 2.15]$ minimizes class-balanced validation NLL, and at inference `whistle_frame_idx` locks onto the peak contact frame inside the highest-attended VARS window.
