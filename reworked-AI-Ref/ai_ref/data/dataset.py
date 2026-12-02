@@ -162,6 +162,87 @@ def harmonize_role_kinematics(raw_kin: Any, target_frames: int = DEFAULT_TUBE_FR
     return out
 
 
+def _prepare_uint8_tube(raw_tube: torch.Tensor, target_size: int) -> torch.Tensor:
+    """Return compact `(3, T, target_size, target_size)` `uint8` tensor (4x smaller IPC/PCIe transfer)."""
+    if raw_tube.dtype != torch.uint8:
+        x_u8 = (raw_tube.float() * (255.0 if raw_tube.max() <= 2.0 else 1.0)).round().clamp(0, 255).to(torch.uint8)
+    else:
+        x_u8 = raw_tube
+    if x_u8.shape[-2] == target_size and x_u8.shape[-1] == target_size:
+        return x_u8.contiguous()
+    x_f = x_u8.float().permute(1, 0, 2, 3)
+    x_res = F.interpolate(x_f, size=(target_size, target_size), mode="bilinear", align_corners=False)
+    return x_res.round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3).contiguous()
+
+
+@torch.no_grad()
+def gpu_prepare_video_batch(
+    x_in: torch.Tensor,
+    rk_in: torch.Tensor,
+    backbone_arch: str = "swin3d_s",
+    augment: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Vectorized on-GPU (`cuda` / `mps`) `uint8 -> float32` augmentation & normalization:
+      - Cuts DataLoader CPU work and PCIe H2D transfer bandwidth by 4x (`uint8` vs `float32`).
+      - Supports both single-view `(B, 3, T, H, W)` and multi-view bags `(B, V, 3, T, H, W)`.
+    """
+    if x_in.dtype != torch.uint8:
+        return x_in, rk_in
+
+    is_multiview = x_in.ndim == 6
+    if is_multiview:
+        bsz, n_views, ch, t_len, h, w = x_in.shape
+        x = x_in.reshape(bsz * n_views, ch, t_len, h, w).float().div_(255.0)
+        rk = rk_in.reshape(bsz * n_views, rk_in.shape[2], rk_in.shape[3]).clone()
+    else:
+        x = x_in.float().div_(255.0)
+        rk = rk_in.clone()
+        _, t_len, h, w = x.shape[1:]
+
+    n_flat = x.shape[0]
+    if augment and n_flat > 0:
+        flip_mask = torch.rand((n_flat, 1, 1, 1, 1), device=x.device) < 0.5
+        x = torch.where(flip_mask, torch.flip(x, dims=[-1]), x)
+
+        if h >= 32 and w >= 32 and float(torch.rand(1).item()) < 0.65:
+            scale = 0.90 + 0.10 * float(torch.rand(1).item())
+            ch_sz = max(16, int(round(h * scale)))
+            cw_sz = max(16, int(round(w * scale)))
+            top = int(torch.randint(0, max(1, h - ch_sz + 1), (1,)).item())
+            left = int(torch.randint(0, max(1, w - cw_sz + 1), (1,)).item())
+            cropped = x[:, :, :, top : top + ch_sz, left : left + cw_sz].permute(0, 2, 1, 3, 4)
+            flat_bt = cropped.reshape(n_flat * t_len, 3, ch_sz, cw_sz)
+            resized = F.interpolate(flat_bt, size=(h, w), mode="bilinear", align_corners=False)
+            x = resized.reshape(n_flat, t_len, 3, h, w).permute(0, 2, 1, 3, 4).contiguous()
+
+        if float(torch.rand(1).item()) < 0.6:
+            bright = 0.90 + 0.20 * torch.rand((n_flat, 1, 1, 1, 1), device=x.device, dtype=x.dtype)
+            contr = 0.90 + 0.20 * torch.rand((n_flat, 1, 1, 1, 1), device=x.device, dtype=x.dtype)
+            mean_v = x.mean(dim=(1, 3, 4), keepdim=True)
+            x = ((x - mean_v) * contr + mean_v).mul_(bright).clamp_(0.0, 1.0)
+
+        if t_len >= 6 and float(torch.rand(1).item()) < 0.15:
+            drop_idx = int(torch.randint(1, t_len - 1, (1,)).item())
+            x[:, :, drop_idx] = x[:, :, drop_idx - 1]
+            if drop_idx < rk.shape[1]:
+                rk[:, drop_idx] = rk[:, drop_idx - 1]
+
+        rk.add_(0.015 * torch.randn_like(rk)).clamp_(-2.0, 2.5)
+
+    use_swin_stats = str(backbone_arch).lower().startswith("swin3d")
+    mean_vals = SWIN3D_MEAN if use_swin_stats else KINETICS_MEAN
+    std_vals = SWIN3D_STD if use_swin_stats else KINETICS_STD
+    mean = torch.tensor(mean_vals, dtype=x.dtype, device=x.device).view(1, 3, 1, 1, 1)
+    std = torch.tensor(std_vals, dtype=x.dtype, device=x.device).view(1, 3, 1, 1, 1)
+    x = x.sub_(mean).div_(std)
+
+    if is_multiview:
+        x = x.reshape(bsz, n_views, 3, t_len, h, w)
+        rk = rk.reshape(bsz, n_views, rk_in.shape[2], rk_in.shape[3])
+    return x, rk
+
+
 class OnBallActionTubeDataset(Dataset):
     """Single-tube dataset `(3, T, H, W)` + `(T, 16)` Role/Pose kinematics."""
 
@@ -173,6 +254,7 @@ class OnBallActionTubeDataset(Dataset):
         augment: bool = False,
         cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
         cache_in_ram: bool = False,
+        return_uint8_for_gpu: bool = False,
     ) -> None:
         self.pt_files: List[Path] = list(pt_files)
         self.target_size = target_size
@@ -180,6 +262,7 @@ class OnBallActionTubeDataset(Dataset):
         self.augment = augment
         self.cached_embeddings = cached_embeddings
         self.cache_in_ram = cache_in_ram
+        self.return_uint8_for_gpu = return_uint8_for_gpu
         self._ram_cache: Dict[int, Dict[str, Any]] = {}
 
         idx_map = _read_tube_index(self.pt_files)
@@ -212,6 +295,10 @@ class OnBallActionTubeDataset(Dataset):
             return emb, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
         raw_tube: torch.Tensor = payload["rgb_tube"]
+        if self.return_uint8_for_gpu:
+            u8_tube = _prepare_uint8_tube(raw_tube, self.target_size)
+            return u8_tube, role_tensor, torch.tensor(label, dtype=torch.long), play_id
+
         x = raw_tube.float().div(255.0) if raw_tube.dtype == torch.uint8 else raw_tube.float()
         if self.augment:
             x, role_tensor = augment_tube_and_role_consistent(x, role_tensor)
@@ -238,6 +325,7 @@ class OnBallPlayBagDataset(Dataset):
         augment: bool = False,
         cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
         cache_in_ram: bool = False,
+        return_uint8_for_gpu: bool = False,
     ) -> None:
         self.target_size = target_size
         self.backbone_arch = backbone_arch
@@ -245,6 +333,7 @@ class OnBallPlayBagDataset(Dataset):
         self.augment = augment
         self.cached_embeddings = cached_embeddings
         self.cache_in_ram = cache_in_ram
+        self.return_uint8_for_gpu = return_uint8_for_gpu
         self._ram_cache: Dict[Path, Dict[str, Any]] = {}
 
         idx_map = _read_tube_index(pt_files)
@@ -286,6 +375,9 @@ class OnBallPlayBagDataset(Dataset):
             return self.cached_embeddings[play_id].float(), role_tensor
 
         raw_tube: torch.Tensor = payload["rgb_tube"]
+        if self.return_uint8_for_gpu:
+            return _prepare_uint8_tube(raw_tube, self.target_size), role_tensor
+
         x = raw_tube.float().div(255.0) if raw_tube.dtype == torch.uint8 else raw_tube.float()
         if self.augment:
             x, role_tensor = augment_tube_and_role_consistent(x, role_tensor)
@@ -409,7 +501,9 @@ def build_dataloaders(
     multiview: bool = True,
     max_views: int = 2,
     high_ram: bool = False,
+    gpu_preprocess: bool = False,
 ) -> Tuple[DataLoader, DataLoader, torch.Tensor]:
+    use_u8 = bool(gpu_preprocess and cached_embeddings is None)
     if multiview:
         train_ds: Dataset = OnBallPlayBagDataset(
             train_files,
@@ -419,6 +513,7 @@ def build_dataloaders(
             augment=(cached_embeddings is None),
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
+            return_uint8_for_gpu=use_u8,
         )
         val_ds: Dataset = OnBallPlayBagDataset(
             val_files,
@@ -428,6 +523,7 @@ def build_dataloaders(
             augment=False,
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
+            return_uint8_for_gpu=use_u8,
         )
         train_labels = train_ds.labels  # type: ignore[attr-defined]
     else:
@@ -438,6 +534,7 @@ def build_dataloaders(
             augment=(cached_embeddings is None),
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
+            return_uint8_for_gpu=use_u8,
         )
         val_ds = OnBallActionTubeDataset(
             val_files,
@@ -446,15 +543,16 @@ def build_dataloaders(
             augment=False,
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
+            return_uint8_for_gpu=use_u8,
         )
         train_labels = train_ds.labels  # type: ignore[attr-defined]
 
     class_weights = compute_class_weights(train_labels)
 
-    # Pin memory ONLY when High-RAM is available to avoid pinned-pool host RAM bloat on 12.7 GB Colab T4
-    pin = bool(torch.cuda.is_available() and high_ram)
+    # Compact `uint8` batches are 4x smaller (~38 MB), making `pin_memory=True` safe even on 12.7 GB Colab T4!
+    pin = bool(torch.cuda.is_available() and (high_ram or use_u8 or cached_embeddings is not None))
     use_persist = num_workers > 0
-    extra_dl: Dict[str, Any] = {"prefetch_factor": 2} if num_workers > 0 else {}
+    extra_dl: Dict[str, Any] = {"prefetch_factor": 3} if num_workers > 0 else {}
 
     train_loader = DataLoader(
         train_ds,

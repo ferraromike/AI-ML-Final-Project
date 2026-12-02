@@ -544,7 +544,9 @@ def save_referee_checkpoint(
         "state_dict": stored_state,
         "metadata": metadata or {},
     }
-    torch.save(payload, dest_path)
+    part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    torch.save(payload, part_path)
+    part_path.replace(dest_path)
     return dest_path
 
 

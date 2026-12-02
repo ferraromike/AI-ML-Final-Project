@@ -44,33 +44,37 @@ L2M_HTML_URL_TEMPLATE = "https://official.nba.com/l2m/L2MReport.html?gameId={gam
 L2M_VIDEO_PAGE_TEMPLATE = "https://official.nba.com/last-two-minute-report/?gameNo={game_id}&eventNum={event_id}"
 
 
+_L2M_HREF_RE = re.compile(r"""href\s*=\s*['"]([^'"]*(?:L2MReport\.html|gameId=)[^'"]*)['"]""", re.I)
+
+
 def discover_l2m_game_ids(
     session: Any,
     index_urls: Sequence[str] = DEFAULT_L2M_INDEX_URLS,
     max_games: int = 300,
 ) -> List[str]:
-    """Discover unique 10-digit NBA game IDs from official multi-season L2M index/archive pages."""
+    """Discover unique 10-digit NBA game IDs concurrently across multi-season L2M index pages."""
     discovered: List[str] = []
     seen: Set[str] = set()
 
-    for url in index_urls:
+    def _fetch_idx(idx_pos: int, url: str) -> Tuple[int, List[str]]:
         try:
             resp = session.get(url, headers=OFFICIAL_NBA_HEADERS, timeout=15)
             if resp.status_code >= 400:
-                continue
-            html_body = resp.text
+                return idx_pos, []
+            return idx_pos, _L2M_HREF_RE.findall(resp.text)
         except Exception as exc:
             logger.warning("Could not fetch L2M index %s: %s", url, exc)
-            continue
+            return idx_pos, []
 
-        if HAS_BS4 and BeautifulSoup is not None:
-            hrefs = [a["href"] for a in BeautifulSoup(html_body, "html.parser").find_all("a", href=True)]
-        else:
-            hrefs = re.findall(r"""href\s*=\s*['"]([^'"]+)['"]""", html_body, flags=re.I)
+    pages: List[Tuple[int, List[str]]] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(index_urls)))) as pool:
+        futs = [pool.submit(_fetch_idx, i, u) for i, u in enumerate(index_urls)]
+        for fut in as_completed(futs):
+            pages.append(fut.result())
+    pages.sort(key=lambda it: it[0])
 
+    for _, hrefs in pages:
         for href in hrefs:
-            if "L2MReport.html" not in href and "gameId=" not in href:
-                continue
             qs = parse_qs(urlparse(href).query)
             cands = qs.get("gameId") or qs.get("gameid") or []
             if not cands:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import hashlib
 import json
 import logging
 import socket
@@ -33,7 +35,27 @@ from ai_ref.training.trainer import train_ai_referee
 logger = logging.getLogger("ai_ref.ui")
 
 _ENGINE_CACHE: Dict[str, AIRefereeEngine] = {}
+_UPLOAD_CACHE: OrderedDict[str, Path] = OrderedDict()
+_UPLOAD_LOCK = threading.Lock()
 _LAST_UPLOADED_VIDEO: Optional[Path] = None
+
+
+def _get_or_store_uploaded_clip(filename: str, body: bytes) -> Path:
+    """Persist up to 3 recent uploaded clips by content hash so slider tweaks & tuning reuse cached tracking/logits."""
+    suffix = Path(filename or "clip.mp4").suffix or ".mp4"
+    digest = hashlib.blake2b(body, digest_size=12).hexdigest()
+    with _UPLOAD_LOCK:
+        cached_p = _UPLOAD_CACHE.get(digest)
+        if cached_p is not None and cached_p.exists() and cached_p.stat().st_size == len(body):
+            _UPLOAD_CACHE.move_to_end(digest)
+            return cached_p
+        dest = Path(tempfile.gettempdir()) / f"ai_ref_upload_{digest}{suffix}"
+        dest.write_bytes(body)
+        _UPLOAD_CACHE[digest] = dest
+        while len(_UPLOAD_CACHE) > 3:
+            _, old_p = _UPLOAD_CACHE.popitem(last=False)
+            old_p.unlink(missing_ok=True)
+        return dest
 _TUNE_LOCK = threading.Lock()
 _TUNE_STATE: Dict[str, Any] = {
     "running": False,
@@ -191,14 +213,18 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         if not video_file:
             return "Upload a video clip in the player first before adding it to the tuning set."
         cls_map = {"0: No Foul": 0, "1: Defensive Foul": 1, "2: Offensive Foul": 2}
-        prof = get_hardware_profile("auto")
+        engine = _get_cached_engine("auto", "basketball_yolo11s", default_checkpoint)
+        s_val, e_val, bs_val = float(start_s or 0.0), float(end_s or 0.0), float(box_scale)
+        cached_tt = engine.get_cached_track_and_peak_tube(video_file, s_val, e_val, bs_val)
         res = add_labeled_clip_for_tuning(
             video_path=video_file,
             class_id=cls_map.get(cls_choice, 0),
-            profile=prof,
-            start_sec=float(start_s or 0.0),
-            end_sec=float(end_s or 0.0),
-            ball_box_scale=float(box_scale),
+            profile=engine.profile,
+            start_sec=s_val,
+            end_sec=e_val,
+            ball_box_scale=bs_val,
+            shared_tracker=engine.tracker,
+            cached_track_and_tube=cached_tt,
         )
         return f"Saved `{res['play_id']}` ({res['class_name']}). Dataset now has {res['stats']['total_tubes']} tubes: {res['stats']['by_class']}"
 
@@ -770,9 +796,7 @@ def _launch_tornado_fallback_server(
             hud_on = self.get_body_argument("hud_on", "1") == "1"
             play_speed = float(self.get_body_argument("playback_speed", "1.0") or 1.0)
 
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(file_info["body"])
-                tmp_in = Path(tmp.name)
+            tmp_in = _get_or_store_uploaded_clip(file_info["filename"], file_info["body"])
 
             def _run_sync() -> Dict[str, Any]:
                 engine = _get_cached_engine(profile_choice, detector_choice, ckpt_choice)
@@ -812,8 +836,6 @@ def _launch_tornado_fallback_server(
                 logger.exception("Web evaluation failed")
                 self.set_status(500)
                 self.write(json.dumps({"error": str(exc)}))
-            finally:
-                tmp_in.unlink(missing_ok=True)
 
     class AddSampleHandler(tornado.web.RequestHandler):
         async def post(self) -> None:
@@ -824,35 +846,33 @@ def _launch_tornado_fallback_server(
                 self.write(json.dumps({"error": "No video uploaded."}))
                 return
             file_info = files[0]
-            suffix = Path(file_info["filename"]).suffix or ".mp4"
             cls_id = int(self.get_body_argument("class_id", "1"))
             start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
             end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
             ball_box_scale = float(self.get_body_argument("ball_box_scale", "1.0") or 1.0)
+            tmp_in = _get_or_store_uploaded_clip(file_info["filename"], file_info["body"])
 
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(file_info["body"])
-                tmp_in = Path(tmp.name)
+            def _add_sync() -> Dict[str, Any]:
+                engine = _get_cached_engine("auto", "basketball_yolo11s", default_checkpoint)
+                cached_tt = engine.get_cached_track_and_peak_tube(tmp_in, start_sec, end_sec, ball_box_scale)
+                return add_labeled_clip_for_tuning(
+                    video_path=tmp_in,
+                    class_id=cls_id,
+                    profile=engine.profile,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    ball_box_scale=ball_box_scale,
+                    shared_tracker=engine.tracker,
+                    cached_track_and_tube=cached_tt,
+                )
 
             try:
                 loop = asyncio.get_running_loop()
-                res = await loop.run_in_executor(
-                    None,
-                    lambda: add_labeled_clip_for_tuning(
-                        video_path=tmp_in,
-                        class_id=cls_id,
-                        profile=prof_preview,
-                        start_sec=start_sec,
-                        end_sec=end_sec,
-                        ball_box_scale=ball_box_scale,
-                    ),
-                )
+                res = await loop.run_in_executor(None, _add_sync)
                 self.write(json.dumps(res))
             except Exception as exc:
                 self.set_status(500)
                 self.write(json.dumps({"error": str(exc)}))
-            finally:
-                tmp_in.unlink(missing_ok=True)
 
     class SeedDemoHandler(tornado.web.RequestHandler):
         async def post(self) -> None:

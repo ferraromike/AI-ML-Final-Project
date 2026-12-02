@@ -313,6 +313,7 @@ def get_hardware_profile(
             opencv_threads=1 if not is_high_ram else 2,
         )
 
+    has_accel = device_str != "cpu"
     return HardwareProfile(
         name="local-lite",
         device=device_str,
@@ -327,12 +328,12 @@ def get_hardware_profile(
         yolo_model_name=yolo_fname,
         pose_model_name="yolo11n-pose.pt",
         yolo_imgsz=640,
-        yolo_batch_size=8,
-        pose_batch_size=32,
-        preprocess_chunk_clips=3,
-        decode_workers=min(2, cpu_cores),
+        yolo_batch_size=48 if has_accel else 16,
+        pose_batch_size=128 if has_accel else 48,
+        preprocess_chunk_clips=6 if has_accel else 4,
+        decode_workers=min(4, cpu_cores) if has_accel else min(2, cpu_cores),
         scan_fps=6.0,
-        max_live_play_sec=20.0,
+        max_live_play_sec=18.0,
         backbone_arch=backbone_arch,
         tube_frames=DEFAULT_TUBE_FRAMES,
         tube_size=LOCAL_LITE_TUBE_SIZE,
@@ -340,13 +341,13 @@ def get_hardware_profile(
         max_train_views=2,
         quantize_cpu=(device_str == "cpu"),
         backbone_mode="frozen_cached",
-        batch_size=4,
-        accum_steps=2,
+        batch_size=8 if has_accel else 4,
+        accum_steps=1 if has_accel else 2,
         learning_rate=3.5e-4,
         backbone_lr_scale=0.0,
         epochs=12,
         num_workers=0,
-        opencv_threads=2,
+        opencv_threads=min(4, cpu_cores) if has_accel else 2,
     )
 
 
@@ -364,9 +365,16 @@ def configure_runtime_environment(profile: HardwareProfile, seed: int = 42) -> N
         pass
 
     torch.manual_seed(seed)
+    if hasattr(torch, "set_float32_matmul_precision"):
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.benchmark = profile.name == "colab-t4"
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = True
         if hasattr(torch.backends.cuda, "matmul"):
             torch.backends.cuda.matmul.allow_tf32 = True
 

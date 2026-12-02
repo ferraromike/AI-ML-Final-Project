@@ -8,9 +8,10 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -41,6 +42,80 @@ _BALL_BOX_BADGES: Dict[int, str] = {
     1: "FOUL IN BOX: DEFENSIVE FOUL",
     2: "FOUL IN BOX: OFFENSIVE FOUL",
 }
+_DIM_LUT_76: np.ndarray = (np.arange(256, dtype=np.float32) * 0.76).round().astype(np.uint8)
+_FFMPEG_LIBX264_CACHE: Dict[str, bool] = {}
+
+
+def _ffmpeg_supports_libx264(ffmpeg_bin: str) -> bool:
+    if ffmpeg_bin in _FFMPEG_LIBX264_CACHE:
+        return _FFMPEG_LIBX264_CACHE[ffmpeg_bin]
+    try:
+        res = subprocess.run([ffmpeg_bin, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
+        ok = res.returncode == 0 and "libx264" in (res.stdout or "")
+    except Exception:
+        ok = False
+    _FFMPEG_LIBX264_CACHE[ffmpeg_bin] = ok
+    return ok
+
+
+class _FFmpegPipeWriter:
+    """Single-pass raw BGR24 -> libx264 browser-compatible MP4 pipe (eliminates double video encoding)."""
+
+    def __init__(self, ffmpeg_bin: str, dest_video: Path, fps: float, width: int, height: int) -> None:
+        self._broken = False
+        self._proc = subprocess.Popen(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                f"{fps:.4f}",
+                "-i",
+                "-",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(dest_video),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def write(self, frame: np.ndarray) -> None:
+        if not self._broken and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            except BrokenPipeError:
+                self._broken = True
+
+    def release(self) -> None:
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            self._proc.wait(timeout=90)
+        except Exception:
+            self._proc.kill()
 
 
 @dataclass
@@ -104,7 +179,7 @@ def _open_browser_compatible_writer(
     fps: float,
     width: int,
     height: int,
-) -> tuple[cv2.VideoWriter, bool]:
+) -> tuple[Any, bool]:
     even_w = width if width % 2 == 0 else width - 1
     even_h = height if height % 2 == 0 else height - 1
 
@@ -117,6 +192,13 @@ def _open_browser_compatible_writer(
         )
         if avc_writer.isOpened():
             return avc_writer, True
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin and _ffmpeg_supports_libx264(ffmpeg_bin):
+        try:
+            return _FFmpegPipeWriter(ffmpeg_bin, dest_video, fps, even_w, even_h), True
+        except Exception:
+            pass
 
     mp4v_writer = cv2.VideoWriter(
         str(dest_video),
@@ -184,6 +266,53 @@ class AIRefereeEngine:
         )
         self.backbone_arch = str(self.model_meta.get("backbone_arch") or self.profile.backbone_arch)
         self._exec_device = "cpu" if self.model_meta.get("quantized_cpu_int8") else self.profile.device
+        self._clip_cache: OrderedDict[Tuple[Any, ...], Dict[str, Any]] = OrderedDict()
+
+    def _make_clip_cache_key(
+        self,
+        vpath: Path,
+        start_sec: float,
+        end_sec: float,
+        ball_box_scale: float,
+    ) -> Tuple[Any, ...]:
+        st = vpath.stat()
+        return (
+            str(vpath),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            round(float(start_sec), 3),
+            round(float(end_sec), 3),
+            round(float(ball_box_scale), 3),
+            int(self.profile.inference_windows),
+        )
+
+    def get_cached_track_and_peak_tube(
+        self,
+        video_path: str | Path,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        ball_box_scale: float = 1.0,
+    ) -> Optional[Tuple[VideoTrackingResult, torch.Tensor, torch.Tensor]]:
+        """Return `(track_res, peak_rgb_tube, peak_role_kin)` if `video_path` was just evaluated."""
+        vpath = resolve_path(video_path)
+        if not vpath.exists():
+            return None
+        key = self._make_clip_cache_key(vpath, start_sec, end_sec, ball_box_scale)
+        cached = self._clip_cache.get(key)
+        if cached is None or not cached["extracted_windows"]:
+            return None
+        tr_res: VideoTrackingResult = cached["track_res"]
+        centers: List[int] = cached["centers"]
+        best_w = int(np.argmin([abs(int(c) - int(tr_res.peak_frame_idx)) for c in centers])) if centers else 0
+        raw_tube, role_kin = cached["extracted_windows"][min(best_w, len(cached["extracted_windows"]) - 1)]
+        return tr_res, raw_tube, role_kin
+
+    def _logits_to_probs(self, raw_logits: torch.Tensor, temperature_override: Optional[float]) -> np.ndarray:
+        if temperature_override is not None and temperature_override > 0.0:
+            eff_temp = float(max(0.25, min(5.0, temperature_override)))
+        else:
+            eff_temp = float(torch.clamp(self.model.temperature.float(), min=0.25, max=5.0).item())
+        return torch.softmax(raw_logits.float() / eff_temp, dim=-1).cpu().numpy()
 
     @torch.no_grad()
     def evaluate_video(
@@ -209,110 +338,145 @@ class AIRefereeEngine:
         if not vpath.exists():
             raise FileNotFoundError(f"Video clip not found: {vpath}")
 
-        track_res = self.tracker.analyze_video(
-            vpath,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            ball_box_scale=ball_box_scale,
-        )
-        centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
-
-        # Single-pass full-res multi-window extraction + batched Pose refinement
-        extracted_windows = self.tracker.extract_multi_window_tubes_and_poses(
-            video_path=vpath,
-            track_result=track_res,
-            center_frames=centers,
-            tube_frames=self.profile.tube_frames,
-            tube_size=self.profile.tube_size,
-            run_pose=True,
-        )
-
-        norm_views: List[torch.Tensor] = []
-        role_views: List[torch.Tensor] = []
-        contact_priors: List[float] = []
-
-        for c_idx, (raw_tube, role_kin) in zip(centers, extracted_windows):
-            norm_t = normalize_rgb_tube(
-                raw_tube,
-                target_size=self.profile.tube_size,
-                backbone_arch=self.backbone_arch,
-            )
-            norm_views.append(norm_t)
-            role_views.append(role_kin)
-            c_score = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)].contact_score
-            contact_priors.append(max(0.15, float(c_score)))
-
+        cache_key = self._make_clip_cache_key(vpath, start_sec, end_sec, ball_box_scale)
         use_tta = self.profile.name == "colab-t4"
         use_vars = bool(self.model_meta.get("use_vars_multiview", False))
         use_amp = bool(self.profile.amp_fp16 and self._exec_device.startswith("cuda"))
         amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
 
-        if use_vars and len(norm_views) >= 1:
-            bag_orig = torch.stack(norm_views, dim=0)  # (V, 3, T, S, S)
-            rk_orig = torch.stack(role_views, dim=0)   # (V, T, 16)
-            if use_tta:
-                bag_flip = torch.flip(bag_orig, dims=[-1])
-                batch_bags = torch.stack([bag_orig, bag_flip], dim=0).to(self._exec_device)  # (2, V, 3, T, S, S)
-                batch_rks = torch.stack([rk_orig, rk_orig], dim=0).to(self._exec_device)
-            else:
-                batch_bags = bag_orig.unsqueeze(0).to(self._exec_device)
-                batch_rks = rk_orig.unsqueeze(0).to(self._exec_device)
-
-            with torch.amp.autocast(
-                device_type="cuda" if use_amp else "cpu",
-                dtype=amp_dtype if use_amp else torch.float32,
-                enabled=use_amp,
-            ):
-                probs_out, attn_out = self.model.predict_proba_with_attention(
-                    batch_bags,
-                    role_kinematics=batch_rks,
-                    temperature_override=temperature_override,
+        if cache_key in self._clip_cache:
+            cached = self._clip_cache[cache_key]
+            self._clip_cache.move_to_end(cache_key)
+            track_res = cached["track_res"]
+            centers = cached["centers"]
+            contact_priors = cached["contact_priors"]
+            raw_logits = cached["raw_logits"]
+            view_weights_arr = cached["view_weights_arr"]
+            probs_batch = self._logits_to_probs(raw_logits, temperature_override)
+            if cached["mode"] == "vars":
+                avg_probs = (
+                    (0.54 * probs_batch[0] + 0.46 * probs_batch[1])
+                    if (use_tta and probs_batch.shape[0] == 2)
+                    else probs_batch[0].copy()
                 )
-
-            probs_np = probs_out.float().cpu().numpy()
-            attn_np = attn_out.float().cpu().numpy()
-            if use_tta and probs_np.shape[0] == 2:
-                avg_probs = 0.54 * probs_np[0] + 0.46 * probs_np[1]
-                view_weights_arr = 0.54 * attn_np[0] + 0.46 * attn_np[1]
             else:
-                avg_probs = probs_np[0]
-                view_weights_arr = attn_np[0]
+                w_arr = cached["legacy_win_weights"]
+                avg_probs = (probs_batch * w_arr[:, None]).sum(axis=0)
         else:
-            # Backward-compatible saliency-weighted evaluation for legacy single-view checkpoints
-            tubes_flat: List[torch.Tensor] = []
-            roles_flat: List[torch.Tensor] = []
-            win_weights: List[float] = []
-            for norm_t, role_kin, w_val in zip(norm_views, role_views, contact_priors):
-                tubes_flat.append(norm_t)
-                roles_flat.append(role_kin)
-                win_weights.append(w_val)
-                if use_tta:
-                    tubes_flat.append(torch.flip(norm_t, dims=[-1]))
-                    roles_flat.append(role_kin)
-                    win_weights.append(w_val * 0.85)
+            track_res = self.tracker.analyze_video(
+                vpath,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                ball_box_scale=ball_box_scale,
+            )
+            centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
 
-            batch_tubes = torch.stack(tubes_flat, dim=0).to(self._exec_device)
-            batch_roles = torch.stack(roles_flat, dim=0).to(self._exec_device)
-            with torch.amp.autocast(
-                device_type="cuda" if use_amp else "cpu",
-                dtype=amp_dtype if use_amp else torch.float32,
-                enabled=use_amp,
-            ):
-                probs_batch = (
-                    self.model.predict_proba(
-                        batch_tubes,
-                        role_kinematics=batch_roles,
-                        temperature_override=temperature_override,
-                    )
-                    .float()
-                    .cpu()
-                    .numpy()
+            extracted_windows = self.tracker.extract_multi_window_tubes_and_poses(
+                video_path=vpath,
+                track_result=track_res,
+                center_frames=centers,
+                tube_frames=self.profile.tube_frames,
+                tube_size=self.profile.tube_size,
+                run_pose=True,
+            )
+
+            norm_views: List[torch.Tensor] = []
+            role_views: List[torch.Tensor] = []
+            contact_priors = []
+
+            for c_idx, (raw_tube, role_kin) in zip(centers, extracted_windows):
+                norm_t = normalize_rgb_tube(
+                    raw_tube,
+                    target_size=self.profile.tube_size,
+                    backbone_arch=self.backbone_arch,
                 )
-            weights_arr = np.array(win_weights, dtype=np.float64)
-            weights_arr = weights_arr / weights_arr.sum()
-            avg_probs = (probs_batch * weights_arr[:, None]).sum(axis=0)
-            cp_arr = np.array(contact_priors, dtype=np.float64)
-            view_weights_arr = cp_arr / cp_arr.sum()
+                norm_views.append(norm_t)
+                role_views.append(role_kin)
+                c_score = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)].contact_score
+                contact_priors.append(max(0.15, float(c_score)))
+
+            if use_vars and len(norm_views) >= 1:
+                bag_orig = torch.stack(norm_views, dim=0)
+                rk_orig = torch.stack(role_views, dim=0)
+                if use_tta:
+                    bag_flip = torch.flip(bag_orig, dims=[-1])
+                    batch_bags = torch.stack([bag_orig, bag_flip], dim=0).to(self._exec_device)
+                    batch_rks = torch.stack([rk_orig, rk_orig], dim=0).to(self._exec_device)
+                else:
+                    batch_bags = bag_orig.unsqueeze(0).to(self._exec_device)
+                    batch_rks = rk_orig.unsqueeze(0).to(self._exec_device)
+
+                with torch.amp.autocast(
+                    device_type="cuda" if use_amp else "cpu",
+                    dtype=amp_dtype if use_amp else torch.float32,
+                    enabled=use_amp,
+                ):
+                    logits_out, attn_out = self.model.forward_with_attention(
+                        batch_bags,
+                        role_kinematics=batch_rks,
+                    )
+
+                raw_logits = logits_out.float().cpu()
+                attn_np = attn_out.float().cpu().numpy()
+                probs_np = self._logits_to_probs(raw_logits, temperature_override)
+                if use_tta and probs_np.shape[0] == 2:
+                    avg_probs = 0.54 * probs_np[0] + 0.46 * probs_np[1]
+                    view_weights_arr = 0.54 * attn_np[0] + 0.46 * attn_np[1]
+                else:
+                    avg_probs = probs_np[0].copy()
+                    view_weights_arr = attn_np[0]
+                cache_entry = {
+                    "mode": "vars",
+                    "track_res": track_res,
+                    "centers": centers,
+                    "extracted_windows": extracted_windows,
+                    "contact_priors": contact_priors,
+                    "raw_logits": raw_logits,
+                    "view_weights_arr": view_weights_arr,
+                    "legacy_win_weights": None,
+                }
+            else:
+                tubes_flat: List[torch.Tensor] = []
+                roles_flat: List[torch.Tensor] = []
+                win_weights: List[float] = []
+                for norm_t, role_kin, w_val in zip(norm_views, role_views, contact_priors):
+                    tubes_flat.append(norm_t)
+                    roles_flat.append(role_kin)
+                    win_weights.append(w_val)
+                    if use_tta:
+                        tubes_flat.append(torch.flip(norm_t, dims=[-1]))
+                        roles_flat.append(role_kin)
+                        win_weights.append(w_val * 0.85)
+
+                batch_tubes = torch.stack(tubes_flat, dim=0).to(self._exec_device)
+                batch_roles = torch.stack(roles_flat, dim=0).to(self._exec_device)
+                with torch.amp.autocast(
+                    device_type="cuda" if use_amp else "cpu",
+                    dtype=amp_dtype if use_amp else torch.float32,
+                    enabled=use_amp,
+                ):
+                    logits_out = self.model(batch_tubes, role_kinematics=batch_roles)
+                raw_logits = logits_out.float().cpu()
+                probs_batch = self._logits_to_probs(raw_logits, temperature_override)
+                weights_arr = np.array(win_weights, dtype=np.float64)
+                weights_arr = weights_arr / weights_arr.sum()
+                avg_probs = (probs_batch * weights_arr[:, None]).sum(axis=0)
+                cp_arr = np.array(contact_priors, dtype=np.float64)
+                view_weights_arr = cp_arr / cp_arr.sum()
+                cache_entry = {
+                    "mode": "legacy",
+                    "track_res": track_res,
+                    "centers": centers,
+                    "extracted_windows": extracted_windows,
+                    "contact_priors": contact_priors,
+                    "raw_logits": raw_logits,
+                    "view_weights_arr": view_weights_arr,
+                    "legacy_win_weights": weights_arr,
+                }
+
+            self._clip_cache[cache_key] = cache_entry
+            while len(self._clip_cache) > 3:
+                self._clip_cache.popitem(last=False)
 
         # Select decisive whistle frame guided by VARS view attention * contact intensity
         decisive_view_idx = int(np.argmax(view_weights_arr * np.array(contact_priors)))
@@ -432,7 +596,9 @@ class AIRefereeEngine:
             raise RuntimeError(f"Cannot open source video for rendering: {source_video}")
 
         fps = track_result.fps
-        out_fps = max(8.0, fps * float(np.clip(playback_speed, 0.25, 2.0)))
+        render_stride = 2 if (fps > 45.0 and playback_speed >= 0.9) else 1
+        eff_in_fps = fps / float(render_stride)
+        out_fps = max(8.0, eff_in_fps * float(np.clip(playback_speed, 0.25, 2.0)))
         even_w = track_result.width if track_result.width % 2 == 0 else track_result.width - 1
         even_h = track_result.height if track_result.height % 2 == 0 else track_result.height - 1
         writer, is_native_h264 = _open_browser_compatible_writer(dest_video, out_fps, even_w, even_h)
@@ -446,18 +612,31 @@ class AIRefereeEngine:
         tracks = track_result.frame_tracks
         n_tracked = len(tracks)
 
+        spot_r = max(4, int(round(0.74 * track_result.ball_box_side)))
+        circle_mask_u8 = np.zeros((2 * spot_r + 1, 2 * spot_r + 1), dtype=np.uint8)
+        cv2.circle(circle_mask_u8, (spot_r, spot_r), spot_r, 255, -1)
+        circle_mask_bool = circle_mask_u8 > 0
+
+        hud_x, hud_y = int(16 * scale), int(16 * scale)
+        hud_w = min(even_w - hud_x, int(470 * scale))
+        hud_h = min(even_h - hud_y, int(225 * scale))
+        hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (16, 18, 24), dtype=np.uint8)
+
         f_idx = 0
         while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            if f_idx < start_f:
-                f_idx += 1
-                continue
             if f_idx >= end_f:
                 break
+            if not cap.grab():
+                break
+            if f_idx < start_f or (render_stride > 1 and (f_idx - start_f) % render_stride != 0):
+                f_idx += 1
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                f_idx += 1
+                continue
             if frame.shape[1] != even_w or frame.shape[0] != even_h:
-                frame = frame[:even_h, :even_w]
+                frame = frame[:even_h, :even_w].copy()
 
             ft = tracks[min(f_idx, n_tracked - 1)]
             is_foul_active = (predicted_class_id != 0) and (f_idx >= max(0, whistle_frame_idx - 2))
@@ -470,14 +649,27 @@ class AIRefereeEngine:
             ix2 = int(np.clip(ix2, ix1 + 2, even_w))
             iy2 = int(np.clip(iy2, iy1 + 2, even_h))
 
-            # 1. Ball-Zone Spotlight & Smooth Ball Trajectory Trail
+            # 1. Ball-Zone Spotlight (in-place SIMD LUT + small ROI restore) & Smooth Trajectory Trail
             if show_ball_spotlight:
-                dark = (frame * 0.76).astype(np.uint8)
-                mask = np.zeros((even_h, even_w), dtype=np.uint8)
-                mask[iy1:iy2, ix1:ix2] = 255
-                spot_r = int(round(0.74 * track_result.ball_box_side))
-                cv2.circle(mask, (bx_i, by_i), spot_r, 255, -1)
-                frame = np.where(mask[:, :, None] > 0, frame, dark)
+                cx1 = max(0, bx_i - spot_r)
+                cy1 = max(0, by_i - spot_r)
+                cx2 = min(even_w, bx_i + spot_r + 1)
+                cy2 = min(even_h, by_i + spot_r + 1)
+                sx1, sy1 = min(ix1, cx1), min(iy1, cy1)
+                sx2, sy2 = max(ix2, cx2), max(iy2, cy2)
+                bright_roi = frame[sy1:sy2, sx1:sx2].copy()
+
+                cv2.LUT(frame, _DIM_LUT_76, dst=frame)
+
+                if cx2 > cx1 and cy2 > cy1:
+                    mx1 = cx1 - (bx_i - spot_r)
+                    my1 = cy1 - (by_i - spot_r)
+                    sub_m = circle_mask_bool[my1 : my1 + (cy2 - cy1), mx1 : mx1 + (cx2 - cx1)]
+                    dst_c = frame[cy1:cy2, cx1:cx2]
+                    src_c = bright_roi[cy1 - sy1 : cy2 - sy1, cx1 - sx1 : cx2 - sx1]
+                    dst_c[sub_m] = src_c[sub_m]
+
+                frame[iy1:iy2, ix1:ix2] = bright_roi[iy1 - sy1 : iy2 - sy1, ix1 - sx1 : ix2 - sx1]
 
                 t_start = max(start_f, f_idx - trail_len)
                 for k in range(t_start + 1, min(f_idx + 1, n_tracked)):
@@ -535,14 +727,10 @@ class AIRefereeEngine:
                     cv2.LINE_AA,
                 )
 
-            # 3. Broadcast AI Referee HUD
-            if show_hud:
-                hud_x, hud_y = int(16 * scale), int(16 * scale)
-                hud_w = int(470 * scale)
-                hud_h = int(225 * scale)
-                overlay = frame.copy()
-                cv2.rectangle(overlay, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (16, 18, 24), -1)
-                cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
+            # 3. Broadcast AI Referee HUD (sub-ROI alpha blend instead of full-frame copy)
+            if show_hud and hud_w > 10 and hud_h > 10:
+                hud_roi = frame[hud_y : hud_y + hud_h, hud_x : hud_x + hud_w]
+                cv2.addWeighted(hud_bg, 0.82, hud_roi, 0.18, 0, dst=hud_roi)
                 cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), box_color, 2)
 
                 prof_tag = f"AI REFEREE [{self.backbone_arch.upper()} | {self.profile.name.upper()}]"

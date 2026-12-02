@@ -6,7 +6,7 @@
 
 1. Open `reworked-AI-Ref/AI_Referee_Colab_T4.ipynb` in [Google Colab](https://colab.research.google.com/).
 2. Select **Runtime -> Change runtime type -> Hardware accelerator: T4 GPU** (no High-RAM subscription required; High-RAM L4/A100 runtimes are also auto-detected and scaled up automatically).
-3. *(Recommended)* Leave `MOUNT_GOOGLE_DRIVE = True` in **Cell 1** so preprocessed tubes cache to `/content/drive/MyDrive/AI-Referee/cache/onball_tubes_cache.tar` (~5s reload on future sessions) and checkpoints mirror to `/content/drive/MyDrive/AI-Referee/weights/`.
+3. *(Recommended)* Leave `MOUNT_GOOGLE_DRIVE = True` in **Cell 1** so preprocessed tubes cache to `/content/drive/MyDrive/AI-Referee/cache/onball_tubes_v3_fullscale.tar` (~5s reload on future sessions) and checkpoints mirror to `/content/drive/MyDrive/AI-Referee/weights/`.
 4. Click **Runtime -> Run all**:
    - **Stage 1 (`8,033`-Play Manifest + Live Delta Scrape)**: Ships `data/metadata/onball_plays.csv` (`8,033` verified plays, `7,944` unique direct NBA CDN URLs across all 8 Replay Archive seasons + multi-season L2M reports, including `617` Offensive Fouls), checks the latest current-season games, and downloads **`1,850` 1:1:1 class-balanced clips** on Normal-RAM T4 (`3,200` on High-RAM).
    - **Stage 2 (Direct GPU `AutoBackend` Super-Batcher + Overnight Auto-Resume)**: Overlaps double-buffered 8-clip CPU decoding (`< 6.0 GB` host RAM) with **`256`-frame `768px` FP16 `Basketball-YOLO11s`** and **`512`-crop `224px` FP16 `YOLOv11s-Pose`** direct GPU `AutoBackend` + `NMS` super-batches (`~7–10 GB` T4 VRAM, bypassing single-threaded CPU `LetterBox` overhead), atomically checkpointing `.pt` tubes to Google Drive every `200` clips so disconnects never lose progress.
@@ -66,3 +66,12 @@ You can also fine-tune the Order-Aware Role/Pose Encoder + VARS Multi-View Aggre
 python reworked-AI-Ref/scripts/3_train_ai_referee.py --profile local-lite --epochs 12
 ```
 In `local-lite` (`frozen_cached`) mode, `trainer.py` caches `Swin3D-S` (`768-D`) visual embeddings once to `data/tubes/backbone_embeddings_cache.pt` and trains the temporal kinematic attention + VARS multi-view head in seconds using `< 650 MB` RAM.
+
+For a **100% local unattended overnight run on Apple Silicon (`MPS`) or local GPU** without a browser:
+```bash
+caffeinate -dims bash -c '
+  ./venv/bin/python reworked-AI-Ref/scripts/1_scrape_onball_data.py --seed-only --max-clips 1850 --replay-quality sd &&
+  ./venv/bin/python reworked-AI-Ref/scripts/2_preprocess_ball_tubes.py --profile local-lite &&
+  ./venv/bin/python reworked-AI-Ref/scripts/3_train_ai_referee.py --profile local-lite --backbone-mode partial_finetune --epochs 20
+' > overnight_run.log 2>&1 &
+```

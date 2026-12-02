@@ -7,7 +7,7 @@ import math
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -25,8 +25,10 @@ from ai_ref.constants import (
     resolve_path,
 )
 from ai_ref.data.dataset import (
+    _read_tube_index,
     build_dataloaders,
     discover_tube_files,
+    gpu_prepare_video_batch,
     normalize_rgb_tube,
     stratified_train_val_split,
 )
@@ -59,20 +61,38 @@ def precompute_backbone_embeddings(
     model.eval()
     model.to(device)
     arch_tag = model.backbone_arch
+    use_cuda_amp = device.startswith("cuda") and torch.cuda.is_available()
+    eff_bs = max(batch_size, 32 if use_cuda_amp else (16 if device == "mps" else batch_size))
 
+    idx_map = _read_tube_index(pt_files)
     pending_keys: List[str] = []
     pending_tensors: List[torch.Tensor] = []
     file_to_key: List[Tuple[str, str]] = []
     updated = False
 
+    def _flush_pending() -> None:
+        nonlocal updated
+        batch_in = torch.stack(pending_tensors, dim=0).to(device, non_blocking=use_cuda_amp)
+        with torch.amp.autocast(
+            device_type="cuda" if use_cuda_amp else "cpu",
+            dtype=torch.float16 if use_cuda_amp else torch.float32,
+            enabled=use_cuda_amp,
+        ):
+            feats = model.extract_features(batch_in).float().detach().cpu()
+        for k_str, feat_vec in zip(pending_keys, feats):
+            cache[k_str] = feat_vec.clone()
+        pending_keys.clear()
+        pending_tensors.clear()
+        updated = True
+
     for p in pt_files:
-        payload = torch.load(p, map_location="cpu", weights_only=False)
-        pid = str(payload.get("play_id") or p.stem)
+        _, pid, _ = idx_map[p]
         cache_key = f"{pid}@{arch_tag}@{target_size}"
         file_to_key.append((pid, cache_key))
         if cache_key in cache:
             continue
 
+        payload = torch.load(p, map_location="cpu", weights_only=False)
         norm_tube = normalize_rgb_tube(
             payload["rgb_tube"],
             target_size=target_size,
@@ -81,23 +101,11 @@ def precompute_backbone_embeddings(
         pending_keys.append(cache_key)
         pending_tensors.append(norm_tube)
 
-        if len(pending_tensors) >= batch_size:
-            batch_in = torch.stack(pending_tensors, dim=0).to(device)
-            feats = model.extract_features(batch_in).detach().cpu()
-            for k_str, feat_vec in zip(pending_keys, feats):
-                cache[k_str] = feat_vec.clone()
-            pending_keys.clear()
-            pending_tensors.clear()
-            updated = True
+        if len(pending_tensors) >= eff_bs:
+            _flush_pending()
 
     if pending_tensors:
-        batch_in = torch.stack(pending_tensors, dim=0).to(device)
-        feats = model.extract_features(batch_in).detach().cpu()
-        for k_str, feat_vec in zip(pending_keys, feats):
-            cache[k_str] = feat_vec.clone()
-        pending_keys.clear()
-        pending_tensors.clear()
-        updated = True
+        _flush_pending()
 
     if updated:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,24 +119,24 @@ def calibrate_temperature(
     targets_all: torch.Tensor,
     class_weights: Optional[torch.Tensor] = None,
 ) -> float:
-    """Calibrate scalar temperature `T` in `[0.65, 2.15]` using class-balanced validation NLL."""
+    """Calibrate scalar temperature `T` in `[0.65, 2.15]` in a single vectorized tensor pass."""
     if logits_all.numel() == 0:
         return 1.0
-    w_cpu = class_weights.detach().float().cpu() if class_weights is not None else None
-    best_t = 1.0
-    best_nll = float("inf")
-    for candidate_t in np.linspace(0.65, 2.15, num=31):
-        nll = float(
-            F.cross_entropy(
-                logits_all.float() / float(candidate_t),
-                targets_all.long(),
-                weight=w_cpu,
-            ).item()
-        )
-        if nll < best_nll:
-            best_nll = nll
-            best_t = float(candidate_t)
-    return best_t
+    logits_f = logits_all.detach().float().cpu()
+    targets_l = targets_all.detach().long().cpu()
+    temps = torch.linspace(0.65, 2.15, steps=31, dtype=torch.float32)
+    scaled = logits_f.unsqueeze(0) / temps.view(-1, 1, 1)  # (31, N, C)
+    log_probs = F.log_softmax(scaled, dim=-1)
+    tgt_idx = targets_l.view(1, -1, 1).expand(temps.shape[0], -1, 1)
+    per_sample_nll = -log_probs.gather(-1, tgt_idx).squeeze(-1)  # (31, N)
+    if class_weights is not None:
+        w_cpu = class_weights.detach().float().cpu()
+        sample_w = w_cpu[targets_l].unsqueeze(0)
+        nlls = (per_sample_nll * sample_w).sum(dim=1) / sample_w.sum(dim=1).clamp(min=1e-6)
+    else:
+        nlls = per_sample_nll.mean(dim=1)
+    best_idx = int(torch.argmin(nlls).item())
+    return round(float(temps[best_idx].item()), 4)
 
 
 def _unpack_loader_batch(
@@ -239,8 +247,13 @@ def train_ai_referee(
             cache_path=resolve_path(tubes_dir) / "backbone_embeddings_cache.pt",
         )
 
-    est_dataset_gb = (len(pt_files) * 2.5) / 1024.0
-    use_ram_cache = bool(profile.high_ram and est_dataset_gb < 0.30 * profile.sys_ram_gb)
+    device = profile.device
+    use_gpu_prep = bool(b_mode != "frozen_cached" and (device.startswith("cuda") or device == "mps"))
+    est_dataset_gb = (len(pt_files) * (0.65 if profile.tube_size <= 112 else 2.5)) / 1024.0
+    use_ram_cache = bool(
+        (b_mode == "frozen_cached" and est_dataset_gb < 0.35 * profile.sys_ram_gb)
+        or (profile.high_ram and est_dataset_gb < 0.35 * profile.sys_ram_gb)
+    )
 
     train_loader, val_loader, class_weights = build_dataloaders(
         train_files=train_files,
@@ -254,9 +267,9 @@ def train_ai_referee(
         multiview=True,
         max_views=profile.max_train_views,
         high_ram=profile.high_ram,
+        gpu_preprocess=use_gpu_prep,
     )
 
-    device = profile.device
     model.to(device)
     criterion = MultiClassFocalLoss(
         class_weights=class_weights.to(device),
@@ -265,7 +278,13 @@ def train_ai_referee(
     )
 
     param_groups = model.get_parameter_groups(lr=lr, backbone_lr_scale=profile.backbone_lr_scale)
-    optimizer = torch.optim.AdamW(param_groups, weight_decay=2.5e-2)
+    if device.startswith("cuda") and torch.cuda.is_available():
+        try:
+            optimizer = torch.optim.AdamW(param_groups, weight_decay=2.5e-2, fused=True)
+        except TypeError:
+            optimizer = torch.optim.AdamW(param_groups, weight_decay=2.5e-2)
+    else:
+        optimizer = torch.optim.AdamW(param_groups, weight_decay=2.5e-2)
 
     warmup_epochs = max(1, int(round(0.15 * num_epochs)))
 
@@ -303,7 +322,7 @@ def train_ai_referee(
     best_metrics: Dict[str, Any] = {}
     epochs_since_improve = 0
     t_start = time.perf_counter()
-    nb_copy = bool(device.startswith("cuda") and profile.high_ram)
+    nb_copy = bool(device.startswith("cuda") and torch.cuda.is_available())
     max_micro_bs = max(1, bsize)
     peak_vram_gb = 0.0
     if torch.cuda.is_available():
@@ -336,6 +355,10 @@ def train_ai_referee(
                             sub_rk = rk_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
                             sub_tg = tgt_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
                             sub_vm = vm_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if vm_cpu is not None else None
+                            if sub_in.dtype == torch.uint8:
+                                sub_in, sub_rk = gpu_prepare_video_batch(
+                                    sub_in, sub_rk, backbone_arch=b_arch, augment=True
+                                )
 
                             with torch.amp.autocast(
                                 device_type="cuda" if use_cuda_amp else "cpu",
@@ -387,6 +410,10 @@ def train_ai_referee(
             with torch.no_grad():
                 for batch in val_loader:
                     inputs, role_kin, vmask, targets, targets_cpu = _unpack_loader_batch(batch, device, nb_copy)
+                    if inputs.dtype == torch.uint8:
+                        inputs, role_kin = gpu_prepare_video_batch(
+                            inputs, role_kin, backbone_arch=b_arch, augment=False
+                        )
                     val_targets_list.append(targets_cpu.detach().clone().long())
                     with torch.amp.autocast(
                         device_type="cuda" if use_cuda_amp else "cpu",
@@ -454,6 +481,8 @@ def train_ai_referee(
 
             if composite > best_score + 1e-4:
                 best_score = composite
+                live_temp = calibrate_temperature(all_logits, all_targets, class_weights=class_weights)
+                model.temperature.fill_(live_temp)
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_val_logits = all_logits
                 best_val_targets = all_targets
@@ -471,17 +500,19 @@ def train_ai_referee(
                             "tube_frames": profile.tube_frames,
                             "tube_size_trained": profile.tube_size,
                             "epochs_completed": epoch,
+                            "optimal_temperature": round(live_temp, 3),
                             "best_metrics": best_metrics,
                             "history": history,
                         }
                         if local_lite_path is not None:
-                            lite_tmp = resolve_path(local_lite_path)
-                            save_referee_checkpoint(model, lite_tmp, metadata=live_meta, fp16_storage=True)
-                            shutil.copy2(lite_tmp, drv / lite_tmp.name)
+                            src_ckpt = resolve_path(local_lite_path)
+                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=True)
                         else:
-                            ckpt_tmp = resolve_path(checkpoint_path)
-                            save_referee_checkpoint(model, ckpt_tmp, metadata=live_meta, fp16_storage=False)
-                            shutil.copy2(ckpt_tmp, drv / ckpt_tmp.name)
+                            src_ckpt = resolve_path(checkpoint_path)
+                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=False)
+                        drv_tmp = drv / (src_ckpt.name + ".part")
+                        shutil.copy2(src_ckpt, drv_tmp)
+                        drv_tmp.replace(drv / src_ckpt.name)
                     except Exception as drv_exc:
                         logger.warning("Live Drive epoch checkpoint mirror skipped: %s", drv_exc)
             else:
