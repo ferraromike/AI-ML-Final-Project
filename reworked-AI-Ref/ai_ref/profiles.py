@@ -1,4 +1,4 @@
-"""Hardware profile auto-detection tuned for Normal-RAM (~12.7 GB) Colab T4, High-RAM GPUs, and Local-Lite."""
+"""Hardware profile auto-detection: Normal-RAM (~12.7 GB) Safe + High-Throughput 15 GB T4 GPU Super-Batching."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ ProfileName = Literal["auto", "colab-t4", "local-lite"]
 
 def detect_system_ram_gb() -> float:
     """Detect total host system RAM in GiB across Linux/Colab (including cgroup limits), macOS, and Windows."""
-    # Check Linux cgroup v2 / v1 memory limits first (accurate inside containerized Colab / Docker runtimes)
     for cgroup_path in (
         "/sys/fs/cgroup/memory.max",
         "/sys/fs/cgroup/memory/memory.limit_in_bytes",
@@ -42,7 +41,6 @@ def detect_system_ram_gb() -> float:
                 raw = p.read_text(encoding="utf-8").strip()
                 if raw.isdigit():
                     lim_bytes = int(raw)
-                    # Ignore unlimited sentinels (> 1 TiB)
                     if 512 * (1024**2) <= lim_bytes <= 1024 * (1024**3):
                         cgroup_gb = lim_bytes / (1024**3)
                         try:
@@ -90,7 +88,12 @@ def release_gpu_memory() -> None:
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Execution configuration budgeted safely for Normal-RAM Colab T4 (~12.7 GB), High-RAM GPUs, or Local-Lite."""
+    """
+    Execution configuration separating Host CPU RAM (`12.7 GB` Normal-RAM vs `51 GB` High-RAM)
+    from Dedicated GPU VRAM (`15 GB` T4 vs `22.5 GB` L4 / `40+ GB` A100):
+      - Keeps Host CPU RAM < 6.5 GB on Normal-RAM Colab (single-chunk streaming, zero `Results` copies).
+      - Actively utilizes 7–11 GB of the 15 GB T4 GPU VRAM via 224-frame YOLO & 384-crop Pose super-batches!
+    """
 
     name: str
     device: str
@@ -102,14 +105,14 @@ class HardwareProfile:
     amp_fp16: bool
     amp_dtype_name: str  # 'bfloat16' | 'float16' | 'float32'
 
-    # Basketball Detector + Pose batching & bounded streaming parameters
+    # Basketball Detector + Pose GPU Super-Batching & bounded CPU chunking
     detector_mode: str  # 'basketball_yolo11s' | 'yolo11n'
     yolo_model_name: str
     pose_model_name: str
     yolo_imgsz: int
-    yolo_batch_size: int         # Per-step GPU YOLO batch (48 on Normal-RAM T4, 96 High-RAM T4, 160 L4/A100)
-    pose_batch_size: int         # Per-step GPU Pose batch (64 on Normal-RAM T4, 160 High-RAM T4, 256 L4/A100)
-    preprocess_chunk_clips: int  # Bounded clips decoded per chunk (< 1.2 GB RAM on Normal-RAM T4)
+    yolo_batch_size: int         # 224 on 15GB T4 (~7.5-9.5 GB VRAM), 320 on L4/A100
+    pose_batch_size: int         # 384 crops @ 320px on 15GB T4 (~4.5-6 GB VRAM), 640 on L4/A100
+    preprocess_chunk_clips: int  # 8 clips (~2.6 GB CPU RAM, single-buffered) on Normal-RAM T4; 24 on High-RAM
     decode_workers: int          # Parallel CPU OpenCV video decoder threads
     scan_fps: float
     max_live_play_sec: float
@@ -208,8 +211,8 @@ def get_hardware_profile(
     backbone_arch: str = "swin3d_s",
 ) -> HardwareProfile:
     """
-    Build `colab-t4` (safely budgeted for Normal-RAM ~12.7 GB T4 VMs while scaling up
-    automatically on High-RAM T4 / L4 / A100) or universal `local-lite`.
+    Build `colab-t4` (saturating 8–11 GB of the 15 GB T4 GPU VRAM while keeping Normal-RAM
+    ~12.7 GB host CPU memory strictly < 6.5 GB) or universal `local-lite`.
     """
     norm_profile = (profile or "auto").strip().lower()
     if norm_profile not in ("auto", "colab-t4", "local-lite"):
@@ -235,43 +238,40 @@ def get_hardware_profile(
         high_vram_gpu = amp_enabled and vram_gb >= 20.0  # L4 (22.5 GB) / A100 (40-80 GB)
         amp_dtype_str = "bfloat16" if (amp_enabled and cc_major >= 8) else ("float16" if amp_enabled else "float32")
 
-        # Memory-safe tiering:
-        # - Normal-RAM T4 (~12.7 GB RAM, 15 GB VRAM):
-        #     chunk=4 clips @ 832px 10Hz (~1.0 GB buffer), YOLO batch=48, Pose batch=64,
-        #     Train batch=4 plays x up to 2 views (accum=4 -> effective batch 16) => < 6.5 GB RAM & < 7.5 GB VRAM!
-        # - High-RAM T4 (>=20 GB RAM, 15 GB VRAM):
-        #     chunk=12 clips @ 960px, YOLO batch=96, Pose batch=160, Train batch=6 (accum=3)
-        # - L4 / A100 (>=20 GB VRAM):
-        #     YOLO batch=160, Pose batch=256, Train batch=10 (accum=2), BF16 native
+        # Separate GPU VRAM scaling from Host CPU RAM chunking:
+        # - On 15 GB T4 VRAM: `yolo_batch_size=224` @ 960px FP16 (~7.5-9.5 GB VRAM) +
+        #   `pose_batch_size=384` @ 320px FP16 (~4.5-6 GB VRAM) + `train_bs=8` (~9.5-11 GB VRAM)!
+        # - On 12.7 GB Normal-RAM CPU: `chunk_clips=8` single-buffered (~2.8 GB CPU RAM, < 6.2 GB total)
+        #   with 12.0 Hz GPU zero-reopen tube cropping & GPU shot-cut histograms!
         if high_vram_gpu:
             yolo_imgsz = 960
-            yolo_sb = 160 if is_high_ram else 96
-            pose_sb = 256 if is_high_ram else 128
-            chunk_clips = 16 if is_high_ram else 5
-            train_bs = 10 if is_high_ram else 6
+            yolo_sb = 320
+            pose_sb = 640
+            chunk_clips = 28 if is_high_ram else 10
+            train_bs = 14 if is_high_ram else 10
             accum = 2
-            scan_hz = 10.0
-            live_sec = 24.0
-        elif amp_enabled:
-            yolo_imgsz = 960 if is_high_ram else 832
-            yolo_sb = 96 if is_high_ram else 48
-            pose_sb = 160 if is_high_ram else 64
-            chunk_clips = 12 if is_high_ram else 4
-            train_bs = 6 if is_high_ram else 4
-            accum = 3 if is_high_ram else 4
-            scan_hz = 10.0
+            scan_hz = 12.0
             live_sec = 22.0
+        elif amp_enabled:
+            yolo_imgsz = 960
+            yolo_sb = 256 if is_high_ram else 224
+            pose_sb = 512 if is_high_ram else 384
+            chunk_clips = 24 if is_high_ram else 8
+            train_bs = 10 if is_high_ram else 8
+            accum = 2
+            scan_hz = 12.0
+            live_sec = 21.0
         else:
             yolo_imgsz = 640
-            yolo_sb = 8
+            yolo_sb = 16
             pose_sb = 32
-            chunk_clips = 3
+            chunk_clips = 4
             train_bs = 2
             accum = 4
             scan_hz = 8.0
             live_sec = 20.0
 
-        dec_workers = min(6, cpu_cores) if is_high_ram else min(2, cpu_cores)
+        dec_workers = min(8, cpu_cores) if is_high_ram else min(2, cpu_cores)
         if amp_enabled and sys.platform.startswith("linux"):
             dl_workers = min(4, cpu_cores) if is_high_ram else min(2, cpu_cores)
         else:
@@ -301,14 +301,14 @@ def get_hardware_profile(
             tube_frames=DEFAULT_TUBE_FRAMES,
             tube_size=COLAB_T4_TUBE_SIZE,
             inference_windows=3,
-            max_train_views=2,
+            max_train_views=3 if is_high_ram else 2,
             quantize_cpu=False,
             backbone_mode="partial_finetune" if amp_enabled else "frozen_cached",
             batch_size=train_bs,
             accum_steps=accum,
-            learning_rate=2.0e-4,
+            learning_rate=2.2e-4,
             backbone_lr_scale=0.15,
-            epochs=16,
+            epochs=22,
             num_workers=dl_workers,
             opencv_threads=1 if not is_high_ram else 2,
         )

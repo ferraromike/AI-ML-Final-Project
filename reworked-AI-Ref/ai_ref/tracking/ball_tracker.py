@@ -129,6 +129,7 @@ def decode_video_scan_frames(
     yolo_imgsz: int,
     start_sec: float = 0.0,
     end_sec: float = 0.0,
+    compute_cpu_hists: bool = True,
 ) -> DecodedClipScan:
     """Thread-safe C++ OpenCV decoder preparing downscaled scan frames & shot-cut histograms."""
     vpath = Path(video_path)
@@ -174,10 +175,11 @@ def decode_video_scan_frames(
                 )
                 sampled_indices.append(frame_idx)
                 sampled_frames.append(small)
-                hsv_small = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-                hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                cv2.normalize(hist, hist)
-                sampled_hists.append(hist.flatten())
+                if compute_cpu_hists:
+                    hsv_small = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                    cv2.normalize(hist, hist)
+                    sampled_hists.append(hist.flatten())
         frame_idx += 1
     cap.release()
 
@@ -837,10 +839,29 @@ class BallCentricTracker:
                 norm_dets.append((p_typed, balls_raw, []))
 
         cut_positions: List[int] = [0]
-        for i in range(1, len(sampled_hists)):
-            corr = float(cv2.compareHist(sampled_hists[i - 1], sampled_hists[i], cv2.HISTCMP_CORREL))
-            if corr < 0.54:
-                cut_positions.append(i)
+        if sampled_hists:
+            for i in range(1, len(sampled_hists)):
+                corr = float(cv2.compareHist(sampled_hists[i - 1], sampled_hists[i], cv2.HISTCMP_CORREL))
+                if corr < 0.54:
+                    cut_positions.append(i)
+        elif len(sampled_frames_bgr) >= 2:
+            # GPU-accelerated 512-bin 3D color histogram Pearson correlation for shot-cut detection
+            dev = self.profile.device if self.profile.device.startswith("cuda") and torch.cuda.is_available() else "cpu"
+            with torch.no_grad():
+                sub_arr = np.stack([f[::4, ::4] for f in sampled_frames_bgr], axis=0)
+                t_bgr = torch.from_numpy(sub_arr).to(device=dev, dtype=torch.long)
+                bins = ((t_bgr[..., 0] >> 5) << 6) | ((t_bgr[..., 1] >> 5) << 3) | (t_bgr[..., 2] >> 5)
+                flat_bins = bins.reshape(bins.shape[0], -1)
+                hists = torch.zeros((bins.shape[0], 512), dtype=torch.float32, device=dev)
+                hists.scatter_add_(1, flat_bins, torch.ones_like(flat_bins, dtype=torch.float32))
+                centered = hists - hists.mean(dim=1, keepdim=True)
+                norms = torch.clamp(torch.linalg.norm(centered, dim=1, keepdim=True), min=1e-6)
+                normed = centered / norms
+                corrs = (normed[:-1] * normed[1:]).sum(dim=1).cpu().numpy()
+                for i, c_val in enumerate(corrs, start=1):
+                    if float(c_val) < 0.54:
+                        cut_positions.append(i)
+                del t_bgr, bins, flat_bins, hists, centered, normed
         cut_positions.append(len(sampled_indices))
 
         shot_boundaries: List[Tuple[int, int]] = []
@@ -1516,12 +1537,39 @@ class BallCentricTracker:
         sx = decoded.down_w / max(1.0, float(decoded.orig_w))
         sy = decoded.down_h / max(1.0, float(decoded.orig_h))
 
-        cropped_rgb: List[np.ndarray] = []
         base_kin = np.array(
             [track_result.frame_tracks[int(i)].role_kinematics for i in target_indices],
             dtype=np.float32,
         )
 
+        # On CUDA, execute BGR->RGB + crop + bilinear resize directly on the GPU!
+        if self.profile.device.startswith("cuda") and torch.cuda.is_available():
+            cropped_rgb: List[np.ndarray] = []
+            with torch.no_grad():
+                gpu_crops: List[torch.Tensor] = []
+                for f_idx in target_indices:
+                    nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
+                    bgr = decoded.sampled_frames_bgr[nearest_s]
+                    bx1, by1, bx2, by2 = track_result.frame_tracks[int(f_idx)].ball_box
+                    x1 = int(np.clip(round(bx1 * sx), 0, decoded.down_w - 2))
+                    y1 = int(np.clip(round(by1 * sy), 0, decoded.down_h - 2))
+                    x2 = int(np.clip(round(bx2 * sx), x1 + 2, decoded.down_w))
+                    y2 = int(np.clip(round(by2 * sy), y1 + 2, decoded.down_h))
+                    patch_bgr = bgr[y1:y2, x1:x2]
+                    if patch_bgr.size == 0:
+                        patch_bgr = bgr
+                    t_patch = torch.from_numpy(patch_bgr).to(device=self.profile.device, dtype=torch.float32)
+                    # BGR (H,W,3) -> RGB (1,3,H,W)
+                    t_rgb = t_patch[..., [2, 1, 0]].permute(2, 0, 1).unsqueeze(0)
+                    t_res = torch.nn.functional.interpolate(
+                        t_rgb, size=(spatial, spatial), mode="bilinear", align_corners=False
+                    )
+                    gpu_crops.append(t_res.squeeze(0).clamp(0, 255).to(torch.uint8).permute(1, 2, 0))
+                stacked_cpu = torch.stack(gpu_crops, dim=0).cpu().numpy()
+                cropped_rgb = [stacked_cpu[i] for i in range(stacked_cpu.shape[0])]
+            return cropped_rgb, base_kin
+
+        cropped_rgb = []
         for f_idx in target_indices:
             nearest_s = int(np.argmin(np.abs(samp_arr - int(f_idx))))
             bgr = decoded.sampled_frames_bgr[nearest_s]
@@ -1564,7 +1612,7 @@ class BallCentricTracker:
 
         first_crop = tube_crop_sequences[0][0]
         crop_h, crop_w = first_crop.shape[:2]
-        pose_imgsz = max(224, min(320, crop_h))
+        pose_imgsz = 320 if self.profile.device.startswith("cuda") else max(224, min(320, crop_h))
         extra_kwargs = self._cuda_predict_kwargs()
 
         refined = [bk.copy() for bk in base_kin_sequences]
