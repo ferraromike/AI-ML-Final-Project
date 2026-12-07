@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import re
 import shutil
 import sys
 import threading
@@ -12,7 +13,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -31,7 +32,7 @@ from ai_ref.constants import (
 )
 from ai_ref.data.drive_cache import save_tubes_to_drive_tar
 from ai_ref.profiles import HardwareProfile, release_gpu_memory
-from ai_ref.scrapers.unified_builder import load_metadata_csv
+from ai_ref.scrapers.unified_builder import build_unified_onball_dataset, load_metadata_csv
 from ai_ref.tracking.ball_tracker import BallCentricTracker, DecodedClipScan, decode_video_scan_frames
 
 logger = logging.getLogger("ai_ref.data.preprocess")
@@ -73,14 +74,26 @@ def _update_tubes_manifest(out_dir: Path, entries: Dict[str, Dict[str, Any]]) ->
 def get_tubes_dataset_stats(tubes_dir: Path = TUBES_DIR) -> Dict[str, Any]:
     resolved = resolve_path(tubes_dir)
     if not resolved.exists():
-        return {"total_tubes": 0, "by_class": {c: 0 for c in CLASS_NAMES}}
+        return {
+            "total_tubes": 0,
+            "real_base_tubes": 0,
+            "user_tubes": 0,
+            "synthetic_tubes": 0,
+            "unique_plays": 0,
+            "by_class": {c: 0 for c in CLASS_NAMES},
+        }
 
     test_stems = get_isolated_test_stems()
-    pt_files = [
+    all_pts = [
         f
         for f in sorted(resolved.glob("*.pt"))
         if "cache" not in f.stem.lower() and f.stem not in test_stems
     ]
+    non_synth = [f for f in all_pts if not f.name.startswith("synth_")]
+    synth_only = [f for f in all_pts if f.name.startswith("synth_")]
+    # Automatically ignore synthetic dummy tubes once >= 6 real tubes exist
+    pt_files = non_synth if len(non_synth) >= 6 else all_pts
+
     manifest_path = resolved / "tubes_manifest.json"
     manifest: Dict[str, Any] = {}
     if manifest_path.exists():
@@ -90,7 +103,15 @@ def get_tubes_dataset_stats(tubes_dir: Path = TUBES_DIR) -> Dict[str, Any]:
             manifest = {}
 
     counts: Counter[str] = Counter()
+    user_cnt = 0
+    real_base_cnt = 0
+    unique_base_ids: Set[str] = set()
     for f in pt_files:
+        if f.name.startswith("user_"):
+            user_cnt += 1
+        elif not f.name.startswith("synth_"):
+            real_base_cnt += 1
+        unique_base_ids.add(re.sub(r"_ang\d+$", "", f.stem))
         m = manifest.get(f.name)
         if isinstance(m, dict) and "class_name" in m:
             counts[str(m["class_name"])] += 1
@@ -101,6 +122,10 @@ def get_tubes_dataset_stats(tubes_dir: Path = TUBES_DIR) -> Dict[str, Any]:
 
     return {
         "total_tubes": len(pt_files),
+        "real_base_tubes": real_base_cnt,
+        "user_tubes": user_cnt,
+        "synthetic_tubes": len(synth_only) if pt_files is all_pts else 0,
+        "unique_plays": len(unique_base_ids),
         "by_class": {c: int(counts.get(c, 0)) for c in CLASS_NAMES},
         "tubes_dir": str(resolved),
     }
@@ -225,10 +250,25 @@ def add_labeled_clip_for_tuning(
     start_sec: float = 0.0,
     end_sec: float = 0.0,
     ball_box_scale: float = 1.0,
+    foul_frame_idx: Optional[int] = None,
+    foul_sec: Optional[float] = None,
+    no_foul_frame_idx: Optional[int] = None,
+    no_foul_sec: Optional[float] = None,
     output_dir: Path = TUBES_DIR,
     shared_tracker: Optional[BallCentricTracker] = None,
     cached_track_and_tube: Optional[Tuple[Any, torch.Tensor, torch.Tensor]] = None,
+    cached_tracking: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    """
+    Save user-labeled play tube(s) + exact frame-level whistle / non-foul supervision:
+      - If `foul_frame_idx` (or `foul_sec`) is specified on a foul play (`class_id in {1, 2}`),
+        extracts up to 3 shift-equivariant temporal windows around that exact foul frame with
+        ground-truth `whistle_target_idx in [0..15]` so fine-tuning learns WHEN to blow the whistle!
+      - If `no_foul_frame_idx` (or `no_foul_sec`) is ALSO specified on a foul play (e.g., where the AI
+        falsely blew an early/late whistle), extracts an explicit `0: no_foul` hard-negative window at
+        that non-foul frame so the model suppresses false whistles there.
+      - On `0: no_foul` plays, centers extraction on the user-indicated legal contact frame.
+    """
     ensure_data_directories()
     out_dir = resolve_path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -236,49 +276,321 @@ def add_labeled_clip_for_tuning(
     vpath = resolve_path(video_path)
     cls_id = int(class_id)
     cls_name = ID_TO_CLASS[cls_id]
-    if cached_track_and_tube is not None:
-        track_res, rgb_tube, role_kin = cached_track_and_tube
-    else:
-        owns_tracker = shared_tracker is None
-        tracker = shared_tracker or BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
-        try:
+
+    owns_tracker = shared_tracker is None
+    tracker = shared_tracker or BallCentricTracker(profile=profile, ball_box_scale=ball_box_scale)
+
+    try:
+        if cached_track_and_tube is not None:
+            track_res = cached_track_and_tube[0]
+        elif cached_tracking is not None:
+            track_res = cached_tracking
+        else:
             track_res = tracker.analyze_video(
                 vpath, start_sec=start_sec, end_sec=end_sec, ball_box_scale=ball_box_scale
             )
-            rgb_tube, role_kin = tracker.extract_tube_and_role_pose(
-                vpath,
-                track_res,
-                center_frame=track_res.peak_frame_idx,
-                tube_frames=profile.tube_frames,
-                tube_size=profile.tube_size,
-                run_pose=True,
-            )
-        finally:
-            if owns_tracker:
-                tracker.release_memory()
 
-    play_id = f"user_{cls_name}_{vpath.stem[:18]}_{uuid.uuid4().hex[:6]}"
-    fname = f"{play_id}.pt"
-    payload = {
-        "play_id": play_id,
-        "base_play_id": play_id,
-        "source": "user_feedback",
+        fps = max(1.0, float(track_res.fps))
+        max_valid_f = max(0, int(track_res.total_frames) - 1)
+
+        resolved_foul_f: Optional[int] = None
+        if foul_frame_idx is not None and int(foul_frame_idx) >= 0:
+            resolved_foul_f = int(np.clip(int(foul_frame_idx), 0, max_valid_f))
+        elif foul_sec is not None and float(foul_sec) >= 0.0:
+            resolved_foul_f = int(np.clip(int(round(float(foul_sec) * fps)), 0, max_valid_f))
+
+        resolved_nofoul_f: Optional[int] = None
+        if no_foul_frame_idx is not None and int(no_foul_frame_idx) >= 0:
+            resolved_nofoul_f = int(np.clip(int(no_foul_frame_idx), 0, max_valid_f))
+        elif no_foul_sec is not None and float(no_foul_sec) >= 0.0:
+            resolved_nofoul_f = int(np.clip(int(round(float(no_foul_sec) * fps)), 0, max_valid_f))
+
+        base_play_id = f"user_{cls_name}_{vpath.stem[:16]}_{uuid.uuid4().hex[:6]}"
+        manifest_updates: Dict[str, Dict[str, Any]] = {}
+        saved_tubes_count = 0
+        negative_saved = False
+
+        if cls_id in (1, 2):
+            f_star = resolved_foul_f if resolved_foul_f is not None else int(track_res.peak_frame_idx)
+            has_user_whistle = resolved_foul_f is not None
+
+            if not has_user_whistle and cached_track_and_tube is not None and resolved_nofoul_f is None:
+                _, rgb_tube, role_kin = cached_track_and_tube
+                win_idx = tracker._compute_window_indices(track_res, center_frame=f_star, tube_frames=profile.tube_frames)
+                w_tgt = int(np.argmin(np.abs(win_idx - f_star)))
+                fname = f"{base_play_id}.pt"
+                payload = {
+                    "play_id": base_play_id,
+                    "base_play_id": base_play_id,
+                    "source": "user_feedback",
+                    "class_id": cls_id,
+                    "class_name": cls_name,
+                    "rgb_tube": rgb_tube,
+                    "role_kinematics": role_kin,
+                    "ball_box_side": int(track_res.ball_box_side),
+                    "peak_frame_idx": int(f_star),
+                    "peak_timestamp_sec": round(float(f_star / fps), 3),
+                    "whistle_target_idx": w_tgt,
+                    "user_whistle_supervised": False,
+                    "peak_contact_score": float(track_res.peak_contact_score),
+                    "ball_detection_rate": float(track_res.ball_detection_rate),
+                }
+                torch.save(payload, out_dir / fname)
+                manifest_updates[fname] = {
+                    "play_id": base_play_id,
+                    "base_play_id": base_play_id,
+                    "class_id": cls_id,
+                    "class_name": cls_name,
+                }
+                saved_tubes_count += 1
+            else:
+                # Build shift-equivariant windows around `f_star` so the foul frame lands at early/mid/late
+                # positions in the 16-frame tube (teaching true temporal whistle localization!)
+                shot_s, shot_e = 0, max_valid_f
+                for s_b, e_b in track_res.shot_boundaries:
+                    if s_b <= f_star <= e_b:
+                        shot_s, shot_e = s_b, min(max_valid_f, e_b)
+                        break
+                delta = max(2, int(round(0.24 * fps)))
+                pos_centers: List[int] = [f_star]
+                if has_user_whistle and (shot_e - shot_s) >= 8:
+                    for off in (-delta, delta):
+                        c_cand = int(np.clip(f_star + off, shot_s, shot_e))
+                        if all(abs(c_cand - ex) >= 2 for ex in pos_centers):
+                            pos_centers.append(c_cand)
+
+                all_extract_centers = list(pos_centers)
+                include_neg = (
+                    resolved_nofoul_f is not None
+                    and abs(int(resolved_nofoul_f) - f_star) >= max(8, int(round(0.28 * fps)))
+                )
+                if include_neg and resolved_nofoul_f is not None:
+                    all_extract_centers.append(int(resolved_nofoul_f))
+
+                extracted = tracker.extract_multi_window_tubes_and_poses(
+                    video_path=vpath,
+                    track_result=track_res,
+                    center_frames=all_extract_centers,
+                    tube_frames=profile.tube_frames,
+                    tube_size=profile.tube_size,
+                    run_pose=True,
+                )
+
+                pos_extracted = extracted[: len(pos_centers)]
+                for ang_i, (c_f, (rgb_t, kin_t)) in enumerate(zip(pos_centers, pos_extracted)):
+                    sub_pid = f"{base_play_id}_ang{ang_i}" if len(pos_centers) > 1 else base_play_id
+                    win_idx = tracker._compute_window_indices(track_res, center_frame=c_f, tube_frames=profile.tube_frames)
+                    w_tgt = int(np.argmin(np.abs(win_idx - f_star)))
+                    fname = f"{sub_pid}.pt"
+                    ft_star = track_res.frame_tracks[min(f_star, len(track_res.frame_tracks) - 1)]
+                    payload = {
+                        "play_id": sub_pid,
+                        "base_play_id": base_play_id,
+                        "angle_idx": ang_i,
+                        "source": "user_feedback",
+                        "class_id": cls_id,
+                        "class_name": cls_name,
+                        "rgb_tube": rgb_t,
+                        "role_kinematics": kin_t,
+                        "ball_box_side": int(track_res.ball_box_side),
+                        "peak_frame_idx": int(f_star),
+                        "peak_timestamp_sec": round(float(f_star / fps), 3),
+                        "whistle_target_idx": w_tgt,
+                        "user_whistle_supervised": bool(has_user_whistle),
+                        "peak_contact_score": float(ft_star.contact_score),
+                        "ball_detection_rate": float(track_res.ball_detection_rate),
+                    }
+                    torch.save(payload, out_dir / fname)
+                    manifest_updates[fname] = {
+                        "play_id": sub_pid,
+                        "base_play_id": base_play_id,
+                        "class_id": cls_id,
+                        "class_name": cls_name,
+                    }
+                    saved_tubes_count += 1
+
+                if include_neg and resolved_nofoul_f is not None:
+                    neg_rgb, neg_kin = extracted[-1]
+                    neg_pid = f"user_no_foul_{vpath.stem[:14]}_{uuid.uuid4().hex[:6]}"
+                    neg_fname = f"{neg_pid}.pt"
+                    ft_neg = track_res.frame_tracks[min(int(resolved_nofoul_f), len(track_res.frame_tracks) - 1)]
+                    neg_payload = {
+                        "play_id": neg_pid,
+                        "base_play_id": neg_pid,
+                        "source": "user_negative_window",
+                        "class_id": 0,
+                        "class_name": "no_foul",
+                        "rgb_tube": neg_rgb,
+                        "role_kinematics": neg_kin,
+                        "ball_box_side": int(track_res.ball_box_side),
+                        "peak_frame_idx": int(resolved_nofoul_f),
+                        "peak_timestamp_sec": round(float(resolved_nofoul_f / fps), 3),
+                        "whistle_target_idx": -1,
+                        "user_whistle_supervised": True,
+                        "peak_contact_score": float(ft_neg.contact_score),
+                        "ball_detection_rate": float(track_res.ball_detection_rate),
+                    }
+                    torch.save(neg_payload, out_dir / neg_fname)
+                    manifest_updates[neg_fname] = {
+                        "play_id": neg_pid,
+                        "base_play_id": neg_pid,
+                        "class_id": 0,
+                        "class_name": "no_foul",
+                    }
+                    saved_tubes_count += 1
+                    negative_saved = True
+        else:
+            # `0: no_foul` play — anchor directly on user's chosen legal-contact / false-whistle frame
+            f_clean = (
+                resolved_nofoul_f
+                if resolved_nofoul_f is not None
+                else (resolved_foul_f if resolved_foul_f is not None else int(track_res.peak_frame_idx))
+            )
+            pinned_clean = (resolved_nofoul_f is not None) or (resolved_foul_f is not None)
+            if not pinned_clean and cached_track_and_tube is not None:
+                _, rgb_tube, role_kin = cached_track_and_tube
+                clean_pairs = [(f_clean, (rgb_tube, role_kin))]
+            else:
+                delta = max(2, int(round(0.22 * fps)))
+                c_list = [f_clean]
+                if pinned_clean and max_valid_f >= 12:
+                    c2 = int(np.clip(f_clean + delta, 0, max_valid_f))
+                    if abs(c2 - f_clean) >= 2:
+                        c_list.append(c2)
+                ext_clean = tracker.extract_multi_window_tubes_and_poses(
+                    video_path=vpath,
+                    track_result=track_res,
+                    center_frames=c_list,
+                    tube_frames=profile.tube_frames,
+                    tube_size=profile.tube_size,
+                    run_pose=True,
+                )
+                clean_pairs = list(zip(c_list, ext_clean))
+
+            for ang_i, (c_f, (rgb_t, kin_t)) in enumerate(clean_pairs):
+                sub_pid = f"{base_play_id}_ang{ang_i}" if len(clean_pairs) > 1 else base_play_id
+                fname = f"{sub_pid}.pt"
+                ft_c = track_res.frame_tracks[min(c_f, len(track_res.frame_tracks) - 1)]
+                payload = {
+                    "play_id": sub_pid,
+                    "base_play_id": base_play_id,
+                    "angle_idx": ang_i,
+                    "source": "user_feedback",
+                    "class_id": 0,
+                    "class_name": "no_foul",
+                    "rgb_tube": rgb_t,
+                    "role_kinematics": kin_t,
+                    "ball_box_side": int(track_res.ball_box_side),
+                    "peak_frame_idx": int(f_clean),
+                    "peak_timestamp_sec": round(float(f_clean / fps), 3),
+                    "whistle_target_idx": -1,
+                    "user_whistle_supervised": True,
+                    "peak_contact_score": float(ft_c.contact_score),
+                    "ball_detection_rate": float(track_res.ball_detection_rate),
+                }
+                torch.save(payload, out_dir / fname)
+                manifest_updates[fname] = {
+                    "play_id": sub_pid,
+                    "base_play_id": base_play_id,
+                    "class_id": 0,
+                    "class_name": "no_foul",
+                }
+                saved_tubes_count += 1
+    finally:
+        if owns_tracker:
+            tracker.release_memory()
+
+    _update_tubes_manifest(out_dir, manifest_updates)
+    return {
+        "play_id": base_play_id,
         "class_id": cls_id,
         "class_name": cls_name,
-        "rgb_tube": rgb_tube,
-        "role_kinematics": role_kin,
-        "ball_box_side": int(track_res.ball_box_side),
-        "peak_frame_idx": int(track_res.peak_frame_idx),
-        "peak_timestamp_sec": float(track_res.peak_timestamp_sec),
-        "peak_contact_score": float(track_res.peak_contact_score),
-        "ball_detection_rate": float(track_res.ball_detection_rate),
+        "saved_tubes": saved_tubes_count,
+        "foul_frame_idx": resolved_foul_f,
+        "no_foul_frame_idx": resolved_nofoul_f,
+        "negative_window_saved": negative_saved,
+        "stats": get_tubes_dataset_stats(out_dir),
     }
-    torch.save(payload, out_dir / fname)
-    _update_tubes_manifest(
-        out_dir,
-        {fname: {"play_id": play_id, "base_play_id": play_id, "class_id": cls_id, "class_name": cls_name}},
+
+
+def prepare_base_tuning_dataset(
+    profile: HardwareProfile,
+    target_clips: int = 360,
+    replay_quality: str = "sd",
+    angles_per_replay: int = 2,
+    output_dir: Path = TUBES_DIR,
+    tubes_dir: Optional[Path] = None,
+    raw_dir: Optional[Path] = None,
+    metadata_csv: Path = UNIFIED_METADATA_CSV,
+    download_missing: bool = True,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Populate `data/tubes/` with a balanced multi-hundred-play Official NBA base dataset
+    from `data/metadata/onball_plays.csv` + `data/raw/` so fine-tuned models generalize
+    strongly instead of overfitting a handful of clips or synthetic placeholders.
+    """
+    def _report(frac: float, msg: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(float(frac), msg)
+            except Exception:
+                pass
+
+    ensure_data_directories()
+    out_dir = resolve_path(tubes_dir if tubes_dir is not None else output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    scrape_res: Dict[str, Any] = {"downloaded_videos": 0}
+    if download_missing:
+        _report(0.08, f"Ensuring balanced 3-class NBA clips (target={target_clips} plays)...")
+        try:
+            scrape_res = build_unified_onball_dataset(
+                max_download_clips=max(30, int(target_clips)),
+                replay_quality=replay_quality,
+                workers=14 if profile.name == "colab-t4" else 10,
+                use_seed_metadata=True,
+                run_live_scrape=False,
+                output_csv=metadata_csv,
+            )
+        except Exception as exc:
+            logger.warning("Online clip top-up skipped (%s); preprocessing available local raw clips.", exc)
+
+    _report(0.38, "Extracting balanced single Ball-Box action tubes & 16-D YOLOv11-Pose kinematics...")
+    prep_res = preprocess_onball_videos(
+        profile=profile,
+        metadata_csv=metadata_csv,
+        output_dir=out_dir,
+        raw_dir=raw_dir,
+        max_clips=max(30, int(target_clips)),
+        angles_per_replay=angles_per_replay,
+        overwrite=False,
+        synthetic_if_empty=False,
     )
-    return {"play_id": play_id, "class_id": cls_id, "class_name": cls_name, "stats": get_tubes_dataset_stats(out_dir)}
+
+    # Purge any legacy `synth_*.pt` dummy tubes once real NBA tubes are present
+    non_synth = [f for f in out_dir.glob("*.pt") if "cache" not in f.stem.lower() and not f.name.startswith("synth_")]
+    purged_synth = 0
+    if len(non_synth) >= 6:
+        manifest = _load_tubes_manifest(out_dir)
+        dirty = False
+        for sf in list(out_dir.glob("synth_*.pt")):
+            sf.unlink(missing_ok=True)
+            purged_synth += 1
+            if manifest.pop(sf.name, None) is not None:
+                dirty = True
+        if dirty:
+            _write_tubes_manifest(out_dir, manifest)
+
+    stats = get_tubes_dataset_stats(out_dir)
+    _report(1.0, f"Base dataset ready! {stats['total_tubes']} real tubes across {stats['unique_plays']} plays.")
+    return {
+        "downloaded_videos": scrape_res.get("downloaded_videos", 0),
+        "processed_clips": prep_res.get("processed_clips", 0),
+        "processed_tubes": prep_res.get("processed_tubes", 0),
+        "purged_synthetic_tubes": purged_synth,
+        "stats": stats,
+    }
 
 
 def _submit_chunk_decode(
@@ -369,8 +681,23 @@ def preprocess_onball_videos(
             row_copy["_resolved_video"] = vpath
             candidates.append(row_copy)
 
-    if max_clips > 0:
-        candidates = candidates[:max_clips]
+    if max_clips > 0 and len(candidates) > max_clips:
+        buckets: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
+        for row_c in candidates:
+            cid_c = int(row_c.get("class_id", 0))
+            buckets.setdefault(cid_c, []).append(row_c)
+        balanced_cands: List[Dict[str, Any]] = []
+        max_b = max((len(v) for v in buckets.values()), default=0)
+        for idx_b in range(max_b):
+            for cid_k in (2, 1, 0):
+                b_list = buckets.get(cid_k, [])
+                if idx_b < len(b_list):
+                    balanced_cands.append(b_list[idx_b])
+                    if len(balanced_cands) >= max_clips:
+                        break
+            if len(balanced_cands) >= max_clips:
+                break
+        candidates = balanced_cands
 
     if not candidates:
         if synthetic_if_empty:

@@ -1510,29 +1510,51 @@ class BallCentricTracker:
         manual_center_frame: Optional[int] = None,
     ) -> List[int]:
         """
-        Select up to `k` candidate windows for VARS multi-view inference:
-          1. Prioritizes distinct high-contact camera angles (`shot_peaks`) if the clip is a multi-angle replay.
-          2. Fills remaining slots with temporal offsets around the primary peak inside the best angle.
+        Select up to `k` candidate windows for VARS multi-view & temporal whistle inference:
+          1. Prioritizes distinct high-contact camera angles (`shot_peaks`) on multi-angle replays.
+          2. Runs non-maximum-suppressed peak detection over the full `contact_score` curve so distinct
+             intra-shot contact moments (e.g. an earlier reach-in slap before a later rim contest) are
+             evaluated independently for exact whistle timing.
+          3. Fills any remaining slots with temporal offsets around the primary peak.
         """
         k = num_windows if num_windows is not None else self.profile.inference_windows
+        n_frames = len(track_result.frame_tracks)
         peak = (
             track_result.peak_frame_idx
             if manual_center_frame is None
             else int(np.clip(manual_center_frame, 0, max(0, track_result.total_frames - 1)))
         )
-        if k <= 1 or track_result.total_frames < 8:
+        if k <= 1 or track_result.total_frames < 8 or n_frames < 8:
             return [peak]
 
         centers: List[int] = [peak]
+        min_sep = max(10, int(round(0.48 * track_result.fps)))
+
         if manual_center_frame is None and len(track_result.shot_peaks) >= 2:
             top_sc = max(1e-4, track_result.shot_peaks[0][1])
             for pk_f, sc in track_result.shot_peaks:
                 if len(centers) >= k:
                     break
-                if sc >= max(0.14, 0.55 * top_sc) and all(abs(pk_f - c) >= 8 for c in centers):
+                if sc >= max(0.14, 0.50 * top_sc) and all(abs(pk_f - c) >= min_sep for c in centers):
                     centers.append(int(pk_f))
 
-        delta = max(2, int(round(0.28 * track_result.fps)))
+        # Intra-shot distinct local contact maxima (catches fouls occurring away from the global max overlap!)
+        if manual_center_frame is None and len(centers) < k:
+            contacts = np.array([ft.contact_score for ft in track_result.frame_tracks], dtype=np.float64)
+            margin = max(2, int(0.03 * n_frames))
+            local_peaks: List[Tuple[int, float]] = []
+            for fi in range(margin, max(margin + 1, n_frames - margin)):
+                c_val = float(contacts[fi])
+                if c_val >= 0.14 and c_val >= float(contacts[fi - 1]) and c_val >= float(contacts[min(n_frames - 1, fi + 1)]):
+                    local_peaks.append((fi, c_val))
+            local_peaks.sort(key=lambda item: item[1], reverse=True)
+            for pk_f, _ in local_peaks:
+                if len(centers) >= k:
+                    break
+                if all(abs(pk_f - c) >= min_sep for c in centers):
+                    centers.append(int(pk_f))
+
+        delta = max(2, int(round(0.32 * track_result.fps)))
         shot_s, shot_e = 0, track_result.total_frames - 1
         for s, e in track_result.shot_boundaries:
             if s <= peak <= e:

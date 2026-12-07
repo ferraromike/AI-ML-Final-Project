@@ -29,7 +29,12 @@ from ai_ref.data.dataset import (  # noqa: E402
     stratified_train_val_split,
 )
 from ai_ref.data.drive_cache import restore_tubes_from_drive_tar, save_tubes_to_drive_tar  # noqa: E402
-from ai_ref.data.preprocess import generate_synthetic_demo_tubes, preprocess_onball_videos  # noqa: E402
+from ai_ref.data.preprocess import (  # noqa: E402
+    add_labeled_clip_for_tuning,
+    generate_synthetic_demo_tubes,
+    get_tubes_dataset_stats,
+    preprocess_onball_videos,
+)
 from ai_ref.inference.referee import AIRefereeEngine  # noqa: E402
 from ai_ref.models.r2plus1d_referee import (  # noqa: E402
     BallCentricR2Plus1DReferee,
@@ -43,7 +48,7 @@ from ai_ref.scrapers.onball_filter import (  # noqa: E402
     classify_replay_onball_play,
 )
 from ai_ref.tracking.ball_tracker import BallCentricTracker, _compute_single_crop_pose_features  # noqa: E402
-from ai_ref.training.losses import MultiClassFocalLoss  # noqa: E402
+from ai_ref.training.losses import MultiClassFocalLoss, compute_whistle_frame_loss  # noqa: E402
 from ai_ref.training.trainer import calibrate_temperature, train_ai_referee  # noqa: E402
 
 
@@ -387,6 +392,90 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
             cached_tt = eng.get_cached_track_and_peak_tube(clip_mp4)
             self.assertIsNotNone(cached_tt)
 
+    def test_frame_slider_whistle_supervision_and_temporal_loss(self) -> None:
+        torch.manual_seed(11)
+        model = BallCentricR2Plus1DReferee(pretrained=False, backbone_arch="swin3d_s")
+        model.configure_trainable_layers("frozen_cached")
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-3)
+
+        # Cached 768-D embeddings + distinct 16-frame kinematic signature peaking around frame 4
+        emb_bag = torch.randn(1, 2, 768)
+        rk_bag = torch.randn(1, 2, 16, ROLE_KINEMATIC_DIM) * 0.2
+        rk_bag[0, 0, 4, :] += 2.5
+        vmask = torch.tensor([[True, True]])
+        wtgt = torch.tensor([[4, -1]], dtype=torch.long)
+        ww = torch.tensor([[2.5, 1.25]], dtype=torch.float32)
+
+        for _ in range(18):
+            opt.zero_grad()
+            _, _, _, frame_logits = model.forward_with_attention_and_frames(
+                emb_bag, role_kinematics=rk_bag, view_mask=vmask
+            )
+            w_loss = compute_whistle_frame_loss(frame_logits, vmask, wtgt, ww)
+            w_loss.backward()
+            opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            _, _, _, learned_fl = model.forward_with_attention_and_frames(
+                emb_bag, role_kinematics=rk_bag, view_mask=vmask
+            )
+        pred_whistle_t = int(torch.argmax(learned_fl[0, 0]).item())
+        self.assertEqual(pred_whistle_t, 4, "Whistle localizer must converge onto the user-pinned whistle frame!")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tubes_dir = tmp_dir / "tubes_whistle"
+            clip_mp4 = _write_synthetic_basketball_mp4(tmp_dir / "whistle_teach.mp4", num_frames=48)
+            lite_prof = get_hardware_profile("local-lite", device_override="cpu", detector_mode="yolo11n")
+            tracker = BallCentricTracker(profile=lite_prof, allow_hf_download=False)
+
+            res = add_labeled_clip_for_tuning(
+                video_path=clip_mp4,
+                class_id=1,
+                profile=lite_prof,
+                output_dir=tubes_dir,
+                foul_frame_idx=12,
+                no_foul_frame_idx=38,
+                shared_tracker=tracker,
+            )
+            self.assertEqual(res["foul_frame_idx"], 12)
+            self.assertEqual(res["no_foul_frame_idx"], 38)
+            self.assertTrue(res["negative_window_saved"])
+            self.assertGreaterEqual(int(res["saved_tubes"]), 2)
+
+            saved_pts = sorted(tubes_dir.glob("*.pt"))
+            pos_targets = []
+            neg_count = 0
+            for p_file in saved_pts:
+                pl = torch.load(p_file, map_location="cpu", weights_only=False)
+                self.assertTrue(pl.get("user_whistle_supervised"))
+                if pl["class_id"] == 1:
+                    pos_targets.append(int(pl["whistle_target_idx"]))
+                elif pl["class_id"] == 0:
+                    self.assertEqual(int(pl["whistle_target_idx"]), -1)
+                    neg_count += 1
+            self.assertGreaterEqual(len(pos_targets), 1)
+            self.assertTrue(all(0 <= t < 16 for t in pos_targets))
+            self.assertEqual(neg_count, 1)
+
+            # Verify synthetic tubes are excluded automatically once >= 6 real/user tubes exist
+            generate_synthetic_demo_tubes(num_samples_per_class=2, tube_frames=16, tube_size=112, output_dir=tubes_dir)
+            for k in range(5):
+                add_labeled_clip_for_tuning(
+                    video_path=clip_mp4,
+                    class_id=0,
+                    profile=lite_prof,
+                    output_dir=tubes_dir,
+                    no_foul_frame_idx=20 + k,
+                    shared_tracker=tracker,
+                )
+            st = get_tubes_dataset_stats(tubes_dir)
+            self.assertEqual(len(list(tubes_dir.glob("synth_*.pt"))), 6)
+            self.assertGreaterEqual(st["user_tubes"], 6)
+            self.assertEqual(st["synthetic_tubes"], 0)
+            self.assertEqual(st["total_tubes"], st["real_base_tubes"] + st["user_tubes"])
+
     def test_live_studio_web_app_controls_and_model_tuning(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
@@ -476,6 +565,37 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                 with urllib.request.urlopen(f"{base_url}/api/eval_progress?job_id=test_job_1", timeout=5.0) as pr_resp:
                     pr_data = json.loads(pr_resp.read().decode("utf-8"))
                     self.assertEqual(pr_data["progress"], 1.0)
+
+                # Verify frame-slider whistle & no-foul annotation endpoint `/api/add_sample`
+                add_body = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="clip_id"\r\n\r\n{payload["clip_id"]}\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="class_id"\r\n\r\n1\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="foul_frame_idx"\r\n\r\n3\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="no_foul_frame_idx"\r\n\r\n15\r\n'
+                    f"--{boundary}--\r\n"
+                ).encode("utf-8")
+                add_req = urllib.request.Request(
+                    f"{base_url}/api/add_sample",
+                    data=add_body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST",
+                )
+                existing_tubes = set(TUBES_DIR.glob("*.pt")) if TUBES_DIR.exists() else set()
+                try:
+                    with urllib.request.urlopen(add_req, timeout=30.0) as add_resp:
+                        add_data = json.loads(add_resp.read().decode("utf-8"))
+                        self.assertEqual(add_data.get("foul_frame_idx"), 3)
+                        self.assertEqual(add_data.get("no_foul_frame_idx"), 15)
+                        self.assertGreaterEqual(int(add_data.get("saved_tubes", 0)), 2)
+                finally:
+                    if TUBES_DIR.exists():
+                        for tf in TUBES_DIR.glob("*.pt"):
+                            if tf not in existing_tubes:
+                                tf.unlink(missing_ok=True)
 
                 tune_req = urllib.request.Request(
                     f"{base_url}/api/tune",

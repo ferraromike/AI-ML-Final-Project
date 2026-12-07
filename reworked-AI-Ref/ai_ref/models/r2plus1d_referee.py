@@ -96,7 +96,8 @@ class OffenseDefenseRoleEncoder(nn.Module):
             nn.GELU(),
         )
 
-    def forward(self, role_seq: torch.Tensor) -> torch.Tensor:
+    def forward_with_frame_scores(self, role_seq: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return `(pooled_role_embedding: (N, D_role), frame_whistle_logits: (N, T))`."""
         t_len = role_seq.shape[1]
         delta = torch.zeros_like(role_seq)
         if t_len > 1:
@@ -120,11 +121,15 @@ class OffenseDefenseRoleEncoder(nn.Module):
         attn_out, _ = self.attn(h, h, h, need_weights=False)
         h = self.post_norm(h + attn_out)
 
-        frame_scores = self.frame_attn_pool(h).squeeze(-1)  # (B, T)
+        frame_scores = self.frame_attn_pool(h).squeeze(-1)  # (N, T)
         frame_weights = torch.softmax(frame_scores.float(), dim=-1).to(dtype=h.dtype)
         attn_pool = (frame_weights.unsqueeze(-1) * h).sum(dim=1)
         max_pool = h.max(dim=1).values
-        return self.out_proj(torch.cat([attn_pool, max_pool], dim=-1))
+        return self.out_proj(torch.cat([attn_pool, max_pool], dim=-1)), frame_scores.float()
+
+    def forward(self, role_seq: torch.Tensor) -> torch.Tensor:
+        pooled, _ = self.forward_with_frame_scores(role_seq)
+        return pooled
 
 
 class ViewAttentionAggregator(nn.Module):
@@ -373,13 +378,13 @@ class BallCentricR2Plus1DReferee(nn.Module):
     def extract_features(self, video_tube: torch.Tensor) -> torch.Tensor:
         return self.backbone(video_tube)
 
-    def _encode_flat_views(
+    def _encode_flat_views_with_frames(
         self,
         x_flat: torch.Tensor,
         rk_flat: Optional[torch.Tensor],
         valid_flat_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Encode flattened `(N, 3, T, H, W)` or `(N, D_vis)` views, skipping masked padding tubes."""
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode flattened views into `(fused_feats: (N, D_fused), frame_logits: (N, T))`."""
         n_total = x_flat.shape[0]
         if x_flat.ndim == 5:
             t_len = x_flat.shape[2]
@@ -398,7 +403,7 @@ class BallCentricR2Plus1DReferee(nn.Module):
                 vis_feats = self.backbone(x_flat)
         elif x_flat.ndim == 2 and x_flat.shape[-1] == self.vis_dim:
             vis_feats = x_flat
-            t_len = DEFAULT_TUBE_FRAMES
+            t_len = rk_flat.shape[1] if (rk_flat is not None and rk_flat.ndim >= 2) else DEFAULT_TUBE_FRAMES
         else:
             raise ValueError(
                 f"Expected video tube (...,3,T,H,W) or embedding (...,{self.vis_dim}); got {tuple(x_flat.shape)}"
@@ -422,26 +427,40 @@ class BallCentricR2Plus1DReferee(nn.Module):
                         device=rk.device,
                     )
                     rk = torch.cat([rk, pad], dim=-1)
-            role_feats = self.role_encoder(rk)
-            return torch.cat([vis_feats, role_feats], dim=-1)
+            role_feats, frame_scores = self.role_encoder.forward_with_frame_scores(rk)
+            return torch.cat([vis_feats, role_feats], dim=-1), frame_scores
 
-        return vis_feats
+        zero_frames = torch.zeros((n_total, t_len), dtype=torch.float32, device=vis_feats.device)
+        return vis_feats, zero_frames
 
-    def forward_with_attention(
+    def _encode_flat_views(
+        self,
+        x_flat: torch.Tensor,
+        rk_flat: Optional[torch.Tensor],
+        valid_flat_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        fused, _ = self._encode_flat_views_with_frames(x_flat, rk_flat, valid_flat_mask=valid_flat_mask)
+        return fused
+
+    def forward_with_attention_and_frames(
         self,
         x: torch.Tensor,
         role_kinematics: Optional[torch.Tensor] = None,
         view_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Forward pass supporting both single-view and VARS multi-view `(B, V, ...)` inputs,
-        returning `(logits: (B, 3), view_weights: (B, V))`.
+        Full VARS + Temporal Whistle Localization forward pass returning:
+          - `logits`: `(B, 3)` play-level pooled class logits
+          - `view_weights`: `(B, V)` VARS multi-view attention weights
+          - `per_view_logits`: `(B, V, 3)` per-window/per-angle class logits
+          - `frame_logits`: `(B, V, T)` per-frame temporal whistle localization logits
         """
         is_multiview = x.ndim == 6 or (x.ndim == 3 and x.shape[-1] == self.vis_dim)
         if not is_multiview:
-            fused_single = self._encode_flat_views(x, role_kinematics, valid_flat_mask=None)
+            fused_single, f_scores = self._encode_flat_views_with_frames(x, role_kinematics, valid_flat_mask=None)
             ones_w = torch.ones((fused_single.shape[0], 1), dtype=torch.float32, device=fused_single.device)
-            return self.head(fused_single), ones_w
+            single_logits = self.head(fused_single)
+            return single_logits, ones_w, single_logits.unsqueeze(1), f_scores.unsqueeze(1)
 
         bsz, n_views = x.shape[0], x.shape[1]
         x_flat = x.reshape(bsz * n_views, *x.shape[2:])
@@ -465,10 +484,23 @@ class BallCentricR2Plus1DReferee(nn.Module):
         else:
             vm_bool = None
 
-        fused_flat = self._encode_flat_views(x_flat, rk_flat, valid_flat_mask=flat_mask)
+        fused_flat, f_scores_flat = self._encode_flat_views_with_frames(x_flat, rk_flat, valid_flat_mask=flat_mask)
         fused_views = fused_flat.reshape(bsz, n_views, self.fused_dim)
+        per_view_logits = self.head(fused_flat).reshape(bsz, n_views, -1)
         pooled, view_weights = self.view_aggregator(fused_views, view_mask=vm_bool)
-        return self.head(pooled), view_weights
+        t_dim = f_scores_flat.shape[-1]
+        return self.head(pooled), view_weights, per_view_logits, f_scores_flat.reshape(bsz, n_views, t_dim)
+
+    def forward_with_attention(
+        self,
+        x: torch.Tensor,
+        role_kinematics: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        logits, view_weights, _, _ = self.forward_with_attention_and_frames(
+            x, role_kinematics=role_kinematics, view_mask=view_mask
+        )
+        return logits, view_weights
 
     def forward(
         self,

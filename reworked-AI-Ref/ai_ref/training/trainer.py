@@ -35,7 +35,7 @@ from ai_ref.data.dataset import (
 )
 from ai_ref.models.r2plus1d_referee import BallCentricR2Plus1DReferee, save_referee_checkpoint
 from ai_ref.profiles import HardwareProfile, release_gpu_memory
-from ai_ref.training.losses import MultiClassFocalLoss
+from ai_ref.training.losses import MultiClassFocalLoss, compute_whistle_frame_loss
 
 logger = logging.getLogger("ai_ref.training.trainer")
 
@@ -145,8 +145,11 @@ def _unpack_loader_batch(
     device: str,
     non_blocking: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-    """Support both 5-tuple VARS play-bag batches and 4-tuple single-tube batches."""
-    if len(batch) == 5:
+    """Support 8-tuple whistle-supervised VARS bags, 5-tuple VARS play-bags, and 4-tuple single-tube batches."""
+    if len(batch) == 8:
+        inputs_cpu, role_cpu, vmask_cpu, targets_cpu, _, _, _, _ = batch
+        vmask = vmask_cpu.to(device, non_blocking=non_blocking)
+    elif len(batch) == 5:
         inputs_cpu, role_cpu, vmask_cpu, targets_cpu, _ = batch
         vmask = vmask_cpu.to(device, non_blocking=non_blocking)
     else:
@@ -218,6 +221,7 @@ def train_ai_referee(
         use_role_kinematics=True,
     )
 
+    warm_started = False
     if warm_ckpt is not None:
         raw_st = warm_ckpt.get("state_dict", warm_ckpt)
         cur_st = model.state_dict()
@@ -227,6 +231,7 @@ def train_ai_referee(
             if k in cur_st and cur_st[k].shape == v.shape
         }
         model.load_state_dict(filtered_st, strict=False)
+        warm_started = len(filtered_st) > 0
         logger.info(
             "Initialized tuning from checkpoint %s (%d/%d tensors matched)",
             init_from_checkpoint,
@@ -269,9 +274,15 @@ def train_ai_referee(
         max_views=profile.max_train_views,
         high_ram=profile.high_ram,
         gpu_preprocess=use_gpu_prep,
+        return_whistle_meta=True,
     )
 
     model.to(device)
+    warm_anchors: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
+    l2sp_alpha = 0.0
+    if warm_started:
+        warm_anchors = [(p, p.detach().float().clone()) for p in model.parameters() if p.requires_grad]
+        l2sp_alpha = min(4e-4, 250.0 / float(max(1, trainable_params)))
     criterion = MultiClassFocalLoss(
         class_weights=class_weights.to(device),
         gamma=float(focal_gamma),
@@ -357,7 +368,12 @@ def train_ai_referee(
                     batch_iter = train_loader
 
             for step, batch in enumerate(batch_iter, start=1):
-                if len(batch) == 5:
+                wtgt_cpu: Optional[torch.Tensor] = None
+                ww_cpu: Optional[torch.Tensor] = None
+                sw_cpu: Optional[torch.Tensor] = None
+                if len(batch) == 8:
+                    in_cpu, rk_cpu, vm_cpu, tgt_cpu, wtgt_cpu, ww_cpu, sw_cpu, _ = batch
+                elif len(batch) == 5:
                     in_cpu, rk_cpu, vm_cpu, tgt_cpu, _ = batch
                 else:
                     in_cpu, rk_cpu, tgt_cpu, _ = batch
@@ -376,6 +392,11 @@ def train_ai_referee(
                             sub_rk = rk_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
                             sub_tg = tgt_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy)
                             sub_vm = vm_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if vm_cpu is not None else None
+                            sub_wtgt = (
+                                wtgt_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if wtgt_cpu is not None else None
+                            )
+                            sub_ww = ww_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if ww_cpu is not None else None
+                            sub_sw = sw_cpu[s_lo:s_hi].to(device, non_blocking=nb_copy) if sw_cpu is not None else None
                             if sub_in.dtype == torch.uint8:
                                 sub_in, sub_rk = gpu_prepare_video_batch(
                                     sub_in, sub_rk, backbone_arch=b_arch, augment=True
@@ -386,8 +407,30 @@ def train_ai_referee(
                                 dtype=amp_dtype if use_cuda_amp else torch.float32,
                                 enabled=use_cuda_amp,
                             ):
-                                logits = model(sub_in, role_kinematics=sub_rk, view_mask=sub_vm)
-                                sub_loss = criterion(logits, sub_tg) * (weight_frac / accum)
+                                logits, _, _, frame_logits = model.forward_with_attention_and_frames(
+                                    sub_in,
+                                    role_kinematics=sub_rk,
+                                    view_mask=sub_vm,
+                                )
+                                cls_loss = criterion(logits, sub_tg, sample_weights=sub_sw)
+                                if sub_wtgt is not None and sub_ww is not None:
+                                    whistle_loss = compute_whistle_frame_loss(
+                                        frame_logits,
+                                        sub_vm,
+                                        sub_wtgt,
+                                        sub_ww,
+                                    )
+                                    combined_loss = cls_loss + 0.28 * whistle_loss
+                                else:
+                                    combined_loss = cls_loss
+
+                                if warm_anchors and l2sp_alpha > 0.0:
+                                    l2sp_reg = torch.zeros((), dtype=torch.float32, device=device)
+                                    for p_cur, p_anchor in warm_anchors:
+                                        l2sp_reg = l2sp_reg + (p_cur.float() - p_anchor).pow(2).sum()
+                                    combined_loss = combined_loss + 0.5 * l2sp_alpha * l2sp_reg
+
+                                sub_loss = combined_loss * (weight_frac / accum)
 
                             if use_grad_scaler:
                                 scaler.scale(sub_loss).backward()

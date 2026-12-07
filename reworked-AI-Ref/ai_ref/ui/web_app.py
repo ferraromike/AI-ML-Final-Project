@@ -35,6 +35,7 @@ from ai_ref.data.preprocess import (
     add_labeled_clip_for_tuning,
     generate_synthetic_demo_tubes,
     get_tubes_dataset_stats,
+    prepare_base_tuning_dataset,
 )
 from ai_ref.inference.referee import AIRefereeEngine, select_default_checkpoint
 from ai_ref.profiles import configure_runtime_environment, get_hardware_profile, is_running_in_colab
@@ -66,6 +67,15 @@ _TUNE_STATE: Dict[str, Any] = {
     "saved_name": None,
     "error": None,
     "elapsed_sec": 0.0,
+}
+
+_BASE_DATA_LOCK = threading.Lock()
+_BASE_DATA_STATE: Dict[str, Any] = {
+    "running": False,
+    "progress": 0.0,
+    "message": "Ready to expand real NBA base dataset.",
+    "error": None,
+    "last_result": None,
 }
 
 _BG_SERVER_LOCK = threading.Lock()
@@ -369,7 +379,15 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         }
         return r_dict["annotated_video_path"], _format_ruling_markdown(r_dict), probs_pretty, r_dict
 
-    def _gradio_add_sample(video_file: Any, cls_choice: str, start_s: float, end_s: float, box_scale: float) -> str:
+    def _gradio_add_sample(
+        video_file: Any,
+        cls_choice: str,
+        start_s: float,
+        end_s: float,
+        box_scale: float,
+        foul_f: float,
+        nofoul_f: float,
+    ) -> str:
         if isinstance(video_file, dict):
             video_file = video_file.get("name") or video_file.get("video") or video_file.get("path")
         if not video_file:
@@ -377,7 +395,10 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         cls_map = {"0: No Foul": 0, "1: Defensive Foul": 1, "2: Offensive Foul": 2}
         engine = _get_cached_engine("auto", "basketball_yolo11s", default_checkpoint)
         s_val, e_val, bs_val = float(start_s or 0.0), float(end_s or 0.0), float(box_scale)
+        cached_tr = engine.get_cached_tracking(video_file, s_val, e_val, bs_val)
         cached_tt = engine.get_cached_track_and_peak_tube(video_file, s_val, e_val, bs_val)
+        f_idx = int(round(foul_f)) if (foul_f is not None and int(round(foul_f)) >= 0) else None
+        nf_idx = int(round(nofoul_f)) if (nofoul_f is not None and int(round(nofoul_f)) >= 0) else None
         res = add_labeled_clip_for_tuning(
             video_path=video_file,
             class_id=cls_map.get(cls_choice, 0),
@@ -385,10 +406,18 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
             start_sec=s_val,
             end_sec=e_val,
             ball_box_scale=bs_val,
+            foul_frame_idx=f_idx,
+            no_foul_frame_idx=nf_idx,
             shared_tracker=engine.tracker,
+            cached_tracking=cached_tr,
             cached_track_and_tube=cached_tt,
         )
-        return f"Saved `{res['play_id']}` ({res['class_name']}). Dataset now has {res['stats']['total_tubes']} tubes: {res['stats']['by_class']}"
+        st_cnt = res.get("saved_tubes", 1)
+        n_saved = int(st_cnt) if isinstance(st_cnt, int) else len(st_cnt)
+        return (
+            f"Saved `{res['play_id']}` ({res['class_name']}, +{n_saved} tubes; "
+            f"whistle frame={res.get('foul_frame_idx')}). Dataset now has {res['stats']['total_tubes']} tubes: {res['stats']['by_class']}"
+        )
 
     def _gradio_tune(
         init_mode: str,
@@ -470,12 +499,15 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
                             spot_cb = gr.Checkbox(True, label="Ball Spotlight & Trail")
                             hud_cb = gr.Checkbox(True, label="Scoreboard HUD")
 
-                        with gr.Accordion("Teach Referee: Add Clip to Tuning Dataset", open=False):
+                        with gr.Accordion("Teach Referee: Add Clip & Whistle Timing to Tuning Dataset", open=False):
                             lbl_dd = gr.Dropdown(
                                 ["0: No Foul", "1: Defensive Foul", "2: Offensive Foul"],
                                 value="1: Defensive Foul",
                                 label="True On-Ball Ruling",
                             )
+                            with gr.Row():
+                                foul_f_num = gr.Number(value=-1, precision=0, label="Foul / Whistle Frame (-1 = auto)")
+                                nofoul_f_num = gr.Number(value=-1, precision=0, label="No-Foul Window Frame (-1 = none)")
                             add_btn = gr.Button("Save Clip to Tuning Set")
                             add_msg = gr.Markdown()
 
@@ -533,7 +565,7 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
         )
         add_btn.click(
             fn=_gradio_add_sample,
-            inputs=[video_in, lbl_dd, start_num, end_num, box_scale_sl],
+            inputs=[video_in, lbl_dd, start_num, end_num, box_scale_sl, foul_f_num, nofoul_f_num],
             outputs=[add_msg],
         )
         tune_btn.click(
@@ -827,6 +859,46 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
   .t-btn.whistle-btn:hover { background: rgba(239, 68, 68, 0.32); color: #fff; }
   .time-readout { font-family: var(--mono); font-size: 11.5px; color: #93c5fd; padding: 0 6px; }
 
+  /* Frame-by-Frame Scrubber & Whistle / No-Foul Pinning Bar */
+  .frame-scrub-bar {
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(11, 16, 27, 0.96));
+    border: 1px solid #2b3f66;
+  }
+  .fs-hdr {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    margin-bottom: 6px;
+  }
+  .fs-title { font-size: 11.5px; font-weight: 700; color: #dbeafe; display: flex; align-items: center; gap: 8px; }
+  .fs-readout {
+    font-family: var(--mono); font-size: 11.5px; font-weight: 800; color: var(--cyan);
+    background: #0b101b; border: 1px solid #243554; padding: 2px 8px; border-radius: 6px;
+  }
+  .pin-btn-foul {
+    background: rgba(244, 63, 94, 0.16); color: #fecdd3; border: 1px solid rgba(244, 63, 94, 0.52);
+    padding: 5px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .pin-btn-foul:hover { background: rgba(244, 63, 94, 0.32); color: #fff; }
+  .pin-btn-nofoul {
+    background: rgba(34, 197, 94, 0.15); color: #bbf7d0; border: 1px solid rgba(34, 197, 94, 0.50);
+    padding: 5px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .pin-btn-nofoul:hover { background: rgba(34, 197, 94, 0.30); color: #fff; }
+  .pin-chips-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .pin-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 7px;
+    font-size: 11px; font-family: var(--mono); font-weight: 700;
+  }
+  .pin-chip-foul { background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.45); color: #fda4af; }
+  .pin-chip-nofoul { background: rgba(34, 197, 94, 0.15); border: 1px solid rgba(34, 197, 94, 0.45); color: #86efac; }
+  .pin-chip-muted { background: var(--surface); border: 1px solid var(--border); color: var(--muted); font-family: inherit; font-weight: 600; }
+  .pin-act {
+    background: transparent; border: none; color: inherit; cursor: pointer; font-weight: 800; padding: 0 3px; opacity: 0.85;
+  }
+  .pin-act:hover { opacity: 1; color: #fff; }
+
   /* Interactive Contact Timeline */
   .timeline-wrap { margin-top: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
   .tl-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); margin-bottom: 6px; flex-wrap: wrap; gap: 8px; }
@@ -1024,13 +1096,24 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
 
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">4. Teach Referee (Active Learning)</h2>
+            <h2 class="sec-title">4. Teach Referee &amp; Whistle Timing</h2>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">
-            Label the current play to grow <code>data/tubes/</code> using cached tracking in &lt;1s.
+            Use the <b>Frame-by-Frame Slider</b> under the video to pin the exact frame where a foul <b>DID</b> or <b>DID NOT</b> occur so fine-tuning learns accurate whistle timing.
           </div>
+          <div class="row2" style="margin-bottom:8px;">
+            <button type="button" class="pin-btn-foul" onclick="pinFoulAtPlayhead()">&#128308; Pin Foul Frame Here</button>
+            <button type="button" class="pin-btn-nofoul" onclick="pinNoFoulAtPlayhead()">&#128994; Pin No-Foul Frame</button>
+          </div>
+          <div class="pin-chips-wrap" id="pinChipsCard" style="margin-bottom:8px;">
+            <span class="pin-chip pin-chip-muted">No whistle/non-foul frames pinned yet (uses peak contact if unpinned)</span>
+          </div>
+          <label class="tpill" id="autoNegWhistleRow" style="display:none;margin-bottom:8px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a;">
+            <input type="checkbox" id="autoNegWhistleCb" checked />
+            <span id="autoNegWhistleLbl">Also mark AI's mistimed whistle as No-Foul</span>
+          </label>
           <div class="row2">
-            <select id="trueLabel">
+            <select id="trueLabel" onchange="renderPinChips()">
               <option value="0">0: No Foul (Legal)</option>
               <option value="1" selected>1: Defensive Foul</option>
               <option value="2">2: Offensive Foul</option>
@@ -1136,14 +1219,34 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
 
+          <!-- Frame-by-Frame Slider for Whistle & No-Foul Fine-Tuning -->
+          <div class="frame-scrub-bar" id="frameScrubberBar" style="display:none;">
+            <div class="fs-hdr">
+              <div class="fs-title">
+                <span>Frame-by-Frame Whistle &amp; No-Foul Scrubber</span>
+                <span class="fs-readout" id="frameSliderReadout">Frame 0 / 0 (0.00s)</span>
+              </div>
+              <div class="t-group">
+                <button type="button" class="t-btn" style="padding:4px 8px;font-size:11px;" onclick="stepFrames(-1)">&lsaquo; -1f</button>
+                <button type="button" class="t-btn" style="padding:4px 8px;font-size:11px;" onclick="stepFrames(1)">+1f &rsaquo;</button>
+                <button type="button" class="pin-btn-foul" onclick="pinFoulAtPlayhead()">&#128308; Mark Foul Here</button>
+                <button type="button" class="pin-btn-nofoul" onclick="pinNoFoulAtPlayhead()">&#128994; Mark No-Foul Here</button>
+              </div>
+            </div>
+            <input type="range" id="frameSlider" min="0" max="150" step="1" value="0" oninput="onFrameSliderScrub(this.value)" />
+            <div class="pin-chips-wrap" id="pinChipsStage"></div>
+          </div>
+
           <!-- Interactive Contact & Kinematics Timeline -->
           <div class="timeline-wrap" id="timelineWrap" style="display:none;">
             <div class="tl-hdr">
-              <span style="font-weight:700;color:#cbd5e1;">In-Box Contact &amp; Role Velocity Timeline (click or drag to scrub)</span>
+              <span style="font-weight:700;color:#cbd5e1;">In-Box Contact, Neural Whistle &amp; Role Velocity Timeline (click or drag to scrub)</span>
               <div class="tl-legend">
                 <span class="leg-item"><span class="leg-swatch" style="background:#38bdf8;"></span>In-Box Contact</span>
+                <span class="leg-item"><span class="leg-swatch" style="background:#c084fc;"></span>Whistle Likelihood</span>
                 <span class="leg-item"><span class="leg-swatch" style="background:#f59e0b;"></span>Offense Speed</span>
-                <span class="leg-item"><span class="leg-swatch" style="background:#ef4444;"></span>Whistle Peak</span>
+                <span class="leg-item"><span class="leg-swatch" style="background:#ef4444;"></span>Whistle / Foul Pin</span>
+                <span class="leg-item"><span class="leg-swatch" style="background:#22c55e;"></span>No-Foul Pin</span>
               </div>
             </div>
             <canvas id="timelineCanvas" width="900" height="86"></canvas>
@@ -1198,7 +1301,7 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">Action-Tube Dataset (data/tubes/)</h2>
+            <h2 class="sec-title">Base + User Action-Tube Dataset (data/tubes/)</h2>
             <button type="button" class="mini-btn" style="flex:0;padding:3px 9px;" onclick="refreshStatus()">Refresh</button>
           </div>
           <div class="row3" style="text-align:center;margin-top:6px;">
@@ -1220,10 +1323,30 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
             <div id="distDef" style="width:33.3%;background:var(--red);"></div>
             <div id="distOff" style="width:33.4%;background:var(--amber);"></div>
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:10px;">
-            <span>Total Preprocessed Tubes: <b id="cntTotal" style="color:#fff;">0</b></span>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--muted);margin-bottom:10px;">
+            <span>Active Tubes: <b id="cntTotal" style="color:#fff;">0</b> (<span id="cntUniquePlays">0</span> plays)</span>
+            <span>NBA Base: <b id="cntRealBase" style="color:#7dd3fc;">0</b> &bull; User Taught: <b id="cntUserTubes" style="color:#fcd34d;">0</b></span>
           </div>
-          <button type="button" class="btn-secondary" onclick="seedDemoTubes()">+ Seed 24 Synthetic 3-Class Demo Tubes</button>
+
+          <div style="padding:10px 11px;border-radius:9px;background:var(--surface);border:1px solid var(--border);margin-bottom:8px;">
+            <div style="font-size:11.5px;font-weight:700;color:#dbeafe;margin-bottom:5px;">
+              Real NBA Base Dataset Builder (Prevents Small-Sample Overfitting)
+            </div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:7px;">
+              Builds a balanced 3-class real NBA action-tube base from <code>onball_plays.csv</code> + <code>data/raw/</code> so fine-tuned models generalize cleanly while up-weighting your user-labeled plays (2.5&times;) &amp; L2-SP warm-start anchor.
+            </div>
+            <div class="row2" style="align-items:center;">
+              <select id="baseTargetClips">
+                <option value="240">240 Real NBA Clips (Fast Base)</option>
+                <option value="360" selected>360 Real NBA Clips (Recommended)</option>
+                <option value="600">600 Real NBA Clips (Large Base)</option>
+              </select>
+              <button type="button" class="btn-secondary" id="buildBaseBtn" onclick="buildBaseDataset()">&#128229; Expand NBA Base</button>
+            </div>
+            <div id="baseBuildStatus" style="display:none;font-size:11.5px;color:#7dd3fc;margin-top:7px;"></div>
+          </div>
+
+          <button type="button" class="mini-btn" style="width:100%;padding:5px 8px;color:var(--muted);" onclick="seedDemoTubes()">Offline Fallback: Seed 24 Synthetic Demo Tubes</button>
         </div>
 
         <div class="card">
@@ -1333,6 +1456,9 @@ let renderedSettingsSig = '';
 let currentViewMode = 'hud';
 let sessionHistory = [];
 let syncingVideos = false;
+let pinnedFoulFrame = null;
+let pinnedNoFoulFrame = null;
+let isSliderScrubbing = false;
 
 function switchTab(name) {
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
@@ -1349,6 +1475,12 @@ function updateActiveClipBar(label, metaText) {
   bar.classList.add('show');
 }
 
+function resetPinnedFrames() {
+  pinnedFoulFrame = null;
+  pinnedNoFoulFrame = null;
+  renderPinChips();
+}
+
 function previewSourceUrl(url) {
   const srcVid = document.getElementById('srcVideo');
   srcVid.src = url;
@@ -1356,9 +1488,11 @@ function previewSourceUrl(url) {
     if (isFinite(srcVid.duration) && srcVid.duration > 0) {
       document.getElementById('clipDurBadge').innerText = `Duration: ${srcVid.duration.toFixed(2)}s`;
     }
+    syncFrameSliderBounds();
   };
   if (!currentRuling) {
     setViewMode('src');
+    document.getElementById('frameScrubberBar').style.display = 'block';
   }
 }
 
@@ -1380,6 +1514,8 @@ fileInput.addEventListener('change', () => {
 function onFileSelected(file) {
   if (currentSource.localObjectUrl) URL.revokeObjectURL(currentSource.localObjectUrl);
   const objUrl = URL.createObjectURL(file);
+  currentRuling = null;
+  resetPinnedFrames();
   currentSource = {
     mode: 'upload',
     file: file,
@@ -1396,6 +1532,8 @@ function onFileSelected(file) {
 
 function selectSampleClip(sample, chipEl) {
   fileInput.value = '';
+  currentRuling = null;
+  resetPinnedFrames();
   currentSource = {
     mode: 'sample',
     file: null,
@@ -1431,6 +1569,162 @@ function getActivePlayer() {
   return (currentViewMode === 'src' || outVid.style.display === 'none') ? srcVid : outVid;
 }
 
+function getClipFrameContext() {
+  const outVid = document.getElementById('outVideo');
+  const srcVid = document.getElementById('srcVideo');
+  if (currentRuling) {
+    const fps = Math.max(1.0, Number(currentRuling.fps || 30.0));
+    const tl = currentRuling.timeline || {};
+    const startFrame = (typeof tl.start_source_frame === 'number')
+      ? tl.start_source_frame
+      : Math.max(0, Math.round(Number(document.getElementById('startSec').value || 0) * fps));
+    const totalF = Math.max(startFrame + 1, Number(currentRuling.total_frames || Math.round((srcVid.duration || 5.0) * fps)));
+    const endFrame = (typeof tl.end_source_frame === 'number') ? Math.max(startFrame + 1, tl.end_source_frame) : totalF;
+    const isHud = (getActivePlayer() === outVid);
+    const spd = isHud ? Number(tl.playback_speed || 1.0) : 1.0;
+    return { fps, startFrame, endFrame, totalFrames: totalF, playbackSpeed: spd, isHudActive: isHud };
+  }
+  const fps = 30.0;
+  const dur = (isFinite(srcVid.duration) && srcVid.duration > 0) ? srcVid.duration : 5.0;
+  const totalF = Math.max(1, Math.round(dur * fps));
+  return { fps, startFrame: 0, endFrame: totalF, totalFrames: totalF, playbackSpeed: 1.0, isHudActive: false };
+}
+
+function getCurrentSourceFrame() {
+  const v = getActivePlayer();
+  const ctx = getClipFrameContext();
+  if (!v || !isFinite(v.currentTime)) return ctx.startFrame;
+  if (ctx.isHudActive) {
+    const f = Math.round(ctx.startFrame + v.currentTime * ctx.fps * ctx.playbackSpeed);
+    return Math.max(ctx.startFrame, Math.min(ctx.endFrame - 1, f));
+  }
+  const f = Math.round(v.currentTime * ctx.fps);
+  return Math.max(0, Math.min(ctx.totalFrames - 1, f));
+}
+
+function sourceFrameToRenderedTime(srcFrame) {
+  const ctx = getClipFrameContext();
+  if (ctx.isHudActive) {
+    return Math.max(0, (srcFrame - ctx.startFrame) / (ctx.fps * ctx.playbackSpeed));
+  }
+  return Math.max(0, srcFrame / ctx.fps);
+}
+
+function syncFrameSliderBounds() {
+  const slider = document.getElementById('frameSlider');
+  if (!slider) return;
+  const ctx = getClipFrameContext();
+  const lo = ctx.isHudActive ? ctx.startFrame : 0;
+  const hi = Math.max(lo, (ctx.isHudActive ? ctx.endFrame : ctx.totalFrames) - 1);
+  slider.min = String(lo);
+  slider.max = String(hi);
+  const curF = getCurrentSourceFrame();
+  if (!isSliderScrubbing) slider.value = String(Math.max(lo, Math.min(hi, curF)));
+  document.getElementById('frameSliderReadout').innerText =
+    `Frame ${curF} / ${hi} (${(curF / ctx.fps).toFixed(2)}s)`;
+  document.getElementById('frameScrubberBar').style.display = 'block';
+}
+
+function seekToSourceFrame(srcFrame) {
+  const v = getActivePlayer();
+  if (!v) return;
+  v.pause();
+  const ctx = getClipFrameContext();
+  const clamped = Math.max(0, Math.min(ctx.totalFrames - 1, Math.round(Number(srcFrame))));
+  const targetT = sourceFrameToRenderedTime(clamped);
+  try {
+    v.currentTime = Math.max(0, Math.min(isFinite(v.duration) ? v.duration : 9999, targetT));
+  } catch (e) {}
+  syncCompanionTime();
+  updateTransportReadout();
+  drawTimeline();
+}
+
+function onFrameSliderScrub(val) {
+  isSliderScrubbing = true;
+  seekToSourceFrame(Number(val));
+  isSliderScrubbing = false;
+  syncFrameSliderBounds();
+}
+
+function pinFoulAtPlayhead() {
+  if (!currentSource.mode) return;
+  pinnedFoulFrame = getCurrentSourceFrame();
+  const lblSel = document.getElementById('trueLabel');
+  if (lblSel && lblSel.value === '0') {
+    const sug = (currentRuling && (currentRuling.predicted_class_id === 1 || currentRuling.predicted_class_id === 2))
+      ? String(currentRuling.predicted_class_id)
+      : '1';
+    lblSel.value = sug;
+  }
+  renderPinChips();
+  drawTimeline();
+}
+
+function pinNoFoulAtPlayhead() {
+  if (!currentSource.mode) return;
+  pinnedNoFoulFrame = getCurrentSourceFrame();
+  renderPinChips();
+  drawTimeline();
+}
+
+function clearPinnedFrame(kind) {
+  if (kind === 'foul') pinnedFoulFrame = null;
+  if (kind === 'nofoul') pinnedNoFoulFrame = null;
+  renderPinChips();
+  drawTimeline();
+}
+
+function renderPinChips() {
+  const ctx = getClipFrameContext();
+  const chips = [];
+  if (pinnedFoulFrame !== null) {
+    const sec = (pinnedFoulFrame / ctx.fps).toFixed(2);
+    chips.push(
+      `<span class="pin-chip pin-chip-foul">&#128308; Foul @ Frame ${pinnedFoulFrame} (${sec}s)` +
+      `<button type="button" class="pin-act" title="Jump to frame" onclick="seekToSourceFrame(${pinnedFoulFrame})">&#8617;</button>` +
+      `<button type="button" class="pin-act" title="Clear foul pin" onclick="clearPinnedFrame('foul')">&times;</button></span>`
+    );
+  }
+  if (pinnedNoFoulFrame !== null) {
+    const sec = (pinnedNoFoulFrame / ctx.fps).toFixed(2);
+    chips.push(
+      `<span class="pin-chip pin-chip-nofoul">&#128994; No-Foul @ Frame ${pinnedNoFoulFrame} (${sec}s)` +
+      `<button type="button" class="pin-act" title="Jump to frame" onclick="seekToSourceFrame(${pinnedNoFoulFrame})">&#8617;</button>` +
+      `<button type="button" class="pin-act" title="Clear no-foul pin" onclick="clearPinnedFrame('nofoul')">&times;</button></span>`
+    );
+  }
+  const htmlStage = chips.join('');
+  const htmlCard = chips.length
+    ? htmlStage
+    : '<span class="pin-chip pin-chip-muted">No whistle/non-foul frames pinned yet (uses peak contact if unpinned)</span>';
+  const cardEl = document.getElementById('pinChipsCard');
+  const stageEl = document.getElementById('pinChipsStage');
+  if (cardEl) cardEl.innerHTML = htmlCard;
+  if (stageEl) stageEl.innerHTML = htmlStage;
+
+  // Smart auto-assist when user corrects a mistimed AI whistle on a foul play
+  const autoRow = document.getElementById('autoNegWhistleRow');
+  const clsVal = Number((document.getElementById('trueLabel') || {}).value || 1);
+  if (
+    autoRow &&
+    (clsVal === 1 || clsVal === 2) &&
+    pinnedFoulFrame !== null &&
+    pinnedNoFoulFrame === null &&
+    currentRuling &&
+    typeof currentRuling.whistle_frame_idx === 'number' &&
+    Math.abs(pinnedFoulFrame - currentRuling.whistle_frame_idx) >= 10
+  ) {
+    const oldF = currentRuling.whistle_frame_idx;
+    const oldS = (oldF / ctx.fps).toFixed(2);
+    document.getElementById('autoNegWhistleLbl').innerText =
+      `Also mark AI's old whistle @ Frame ${oldF} (${oldS}s) as No-Foul`;
+    autoRow.style.display = 'flex';
+  } else if (autoRow) {
+    autoRow.style.display = 'none';
+  }
+}
+
 function setTrimFromPlayer(which) {
   const v = getActivePlayer();
   if (!v || !isFinite(v.currentTime)) return;
@@ -1461,6 +1755,7 @@ function setViewMode(mode) {
     document.getElementById('vmSrc').classList.add('active');
     hudBox.style.display = 'none'; srcBox.style.display = 'flex';
   }
+  syncFrameSliderBounds();
 }
 
 /* Synchronize play/pause/seek in Side-by-Side mode */
@@ -1485,14 +1780,17 @@ outVidEl.addEventListener('timeupdate', () => {
   updateTransportReadout();
   drawTimeline();
 });
+srcVidEl.addEventListener('timeupdate', () => {
+  if (getActivePlayer() === srcVidEl) {
+    updateTransportReadout();
+  }
+});
 
 function updateTransportReadout() {
   const v = getActivePlayer();
+  syncFrameSliderBounds();
   if (!v || !isFinite(v.duration)) return;
-  const fps = (currentRuling && currentRuling.fps) ? currentRuling.fps : 30.0;
-  const spd = (currentRuling && currentRuling.timeline && currentRuling.timeline.playback_speed) || 1.0;
-  const startOff = Number(document.getElementById('startSec').value || 0);
-  const approxFrame = Math.round((startOff + v.currentTime * spd) * fps);
+  const approxFrame = getCurrentSourceFrame();
   document.getElementById('timeReadout').innerText =
     `${v.currentTime.toFixed(2)}s / ${v.duration.toFixed(2)}s (f=${approxFrame})`;
 }
@@ -1504,15 +1802,8 @@ function togglePlayPause() {
 }
 
 function stepFrames(deltaFrames) {
-  const v = getActivePlayer();
-  if (!v) return;
-  v.pause();
-  const fps = (currentRuling && currentRuling.fps) ? currentRuling.fps : 30.0;
-  const dt = deltaFrames / fps;
-  v.currentTime = Math.max(0, Math.min(v.duration || 9999, v.currentTime + dt));
-  syncCompanionTime();
-  updateTransportReadout();
-  drawTimeline();
+  const curF = getCurrentSourceFrame();
+  seekToSourceFrame(curF + deltaFrames);
 }
 
 function setPlaybackRate(rate, btnEl) {
@@ -1754,7 +2045,23 @@ function drawTimeline() {
   ctx.fillStyle = grad;
   ctx.fill();
 
-  // Whistle marker
+  // Neural whistle likelihood curve
+  const whistleSig = tl.whistle_signal || [];
+  if (whistleSig.length === contact.length) {
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.82)';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    whistleSig.forEach((v, i) => {
+      const x = ((times[i] !== undefined ? times[i] : (i / Math.max(1, whistleSig.length - 1)) * dur) / dur) * cssW;
+      const y = padT + plotH * (1 - Math.min(1.0, v));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // AI Whistle marker
   const wSec = (typeof tl.rendered_whistle_sec === 'number') ? tl.rendered_whistle_sec : currentRuling.whistle_timestamp_sec;
   const wx = Math.max(2, Math.min(cssW - 2, (wSec / dur) * cssW));
   const wCol = CLASS_COLORS[currentRuling.predicted_class_id] || '#ef4444';
@@ -1764,6 +2071,30 @@ function drawTimeline() {
   ctx.fillStyle = wCol;
   ctx.font = 'bold 10px system-ui, sans-serif';
   ctx.fillText('WHISTLE', Math.min(cssW - 52, wx + 4), 11);
+
+  // User-pinned Foul & No-Foul markers
+  if (pinnedFoulFrame !== null) {
+    const pfSec = sourceFrameToRenderedTime(pinnedFoulFrame);
+    const pfx = Math.max(2, Math.min(cssW - 2, (pfSec / dur) * cssW));
+    ctx.strokeStyle = '#fb7185';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.moveTo(pfx, 0); ctx.lineTo(pfx, cssH - padB); ctx.stroke();
+    ctx.fillStyle = '#fb7185';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.fillText(`FOUL f=${pinnedFoulFrame}`, Math.min(cssW - 68, pfx + 4), 22);
+  }
+  if (pinnedNoFoulFrame !== null) {
+    const nfSec = sourceFrameToRenderedTime(pinnedNoFoulFrame);
+    const nfx = Math.max(2, Math.min(cssW - 2, (nfSec / dur) * cssW));
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath(); ctx.moveTo(nfx, 0); ctx.lineTo(nfx, cssH - padB); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#22c55e';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.fillText(`NO-FOUL f=${pinnedNoFoulFrame}`, Math.min(cssW - 82, nfx + 4), 33);
+  }
 
   // Live Playhead
   const curT = outVidEl.currentTime || 0;
@@ -1833,6 +2164,12 @@ async function refreshStatus(selectCkpt) {
       document.getElementById('cntDef').innerText = n1;
       document.getElementById('cntOff').innerText = n2;
       document.getElementById('cntTotal').innerText = s.tubes_stats.total_tubes || 0;
+      const upEl = document.getElementById('cntUniquePlays');
+      const rbEl = document.getElementById('cntRealBase');
+      const utEl = document.getElementById('cntUserTubes');
+      if (upEl) upEl.innerText = s.tubes_stats.unique_plays ?? s.tubes_stats.total_tubes ?? 0;
+      if (rbEl) rbEl.innerText = s.tubes_stats.real_base_tubes ?? 0;
+      if (utEl) utEl.innerText = s.tubes_stats.user_tubes ?? 0;
       document.getElementById('distNo').style.width = `${(n0 / tot) * 100}%`;
       document.getElementById('distDef').style.width = `${(n1 / tot) * 100}%`;
       document.getElementById('distOff').style.width = `${(n2 / tot) * 100}%`;
@@ -1983,7 +2320,10 @@ function applyEvaluationResult(data, clipLabel, skipHistory) {
   dl.style.display = 'inline-block';
 
   document.getElementById('transportBar').style.display = 'flex';
+  document.getElementById('frameScrubberBar').style.display = 'block';
   document.getElementById('jumpWhistleBtn').innerHTML = `&#127919; Whistle @ ${r.whistle_timestamp_sec.toFixed(2)}s`;
+  syncFrameSliderBounds();
+  renderPinChips();
 
   // KPIs
   document.getElementById('kpiWhistle').innerText = `${r.whistle_timestamp_sec.toFixed(2)}s`;
@@ -2033,23 +2373,56 @@ function renderHistoryStrip() {
 async function addClipToTuning() {
   const msg = document.getElementById('teachMsg');
   if (!currentSource.mode) { msg.innerText = 'Select or upload a video clip above first.'; return; }
-  msg.innerText = 'Saving single Ball-Box tube & 16-D Pose kinematics to data/tubes/...';
+  msg.innerText = 'Saving single Ball-Box tube(s), 16-D Pose kinematics & whistle timing to data/tubes/...';
   const fd = new FormData();
   if (currentSource.clipId) fd.append('clip_id', currentSource.clipId);
   else if (currentSource.mode === 'sample' && currentSource.sampleKey) fd.append('sample_key', currentSource.sampleKey);
   else if (currentSource.file) fd.append('video', currentSource.file);
 
-  fd.append('class_id', document.getElementById('trueLabel').value);
+  const clsVal = Number(document.getElementById('trueLabel').value);
+  fd.append('class_id', String(clsVal));
   fd.append('start_sec', document.getElementById('startSec').value);
   fd.append('end_sec', document.getElementById('endSec').value);
   fd.append('ball_box_scale', document.getElementById('ballBoxScale').value);
 
+  let effFoulF = pinnedFoulFrame;
+  let effNoFoulF = pinnedNoFoulFrame;
+  const autoRow = document.getElementById('autoNegWhistleRow');
+  const autoCb = document.getElementById('autoNegWhistleCb');
+  if (
+    (clsVal === 1 || clsVal === 2) &&
+    effFoulF !== null &&
+    effNoFoulF === null &&
+    autoRow &&
+    autoRow.style.display !== 'none' &&
+    autoCb &&
+    autoCb.checked &&
+    currentRuling &&
+    typeof currentRuling.whistle_frame_idx === 'number'
+  ) {
+    effNoFoulF = currentRuling.whistle_frame_idx;
+  }
+
+  if (effFoulF !== null) fd.append('foul_frame_idx', String(effFoulF));
+  if (effNoFoulF !== null) fd.append('no_foul_frame_idx', String(effNoFoulF));
+
   try {
     const r = await fetch('/api/add_sample', { method: 'POST', body: fd });
     const d = await r.json();
-    msg.innerText = d.error
-      ? ('Error: ' + d.error)
-      : (`Saved ${d.play_id} (${d.class_name})! Dataset now has ${d.stats.total_tubes} tubes.`);
+    if (d.error) {
+      msg.innerText = 'Error: ' + d.error;
+    } else {
+      const nSaved = (typeof d.saved_tubes === 'number') ? d.saved_tubes : ((d.saved_tubes || []).length || 1);
+      const wTxt = (d.foul_frame_idx !== null && d.foul_frame_idx !== undefined)
+        ? ` | Whistle @ Frame ${d.foul_frame_idx}`
+        : '';
+      const nfTxt = (d.no_foul_frame_idx !== null && d.no_foul_frame_idx !== undefined)
+        ? ` + No-Foul @ Frame ${d.no_foul_frame_idx}`
+        : '';
+      msg.innerText =
+        `Saved ${d.play_id} (${d.class_name}, +${nSaved} tube${nSaved > 1 ? 's' : ''}${wTxt}${nfTxt})! ` +
+        `Active dataset: ${d.stats.total_tubes} tubes (${d.stats.real_base_tubes || 0} base + ${d.stats.user_tubes || 0} user).`;
+    }
     refreshStatus();
   } catch (err) {
     msg.innerText = 'Failed: ' + err;
@@ -2057,6 +2430,49 @@ async function addClipToTuning() {
 }
 
 /* ================= TAB 2: LIVE MODEL FINE-TUNING CHARTS & CONFUSION MATRIX ================= */
+let baseDataPollTimer = null;
+async function buildBaseDataset() {
+  const btn = document.getElementById('buildBaseBtn');
+  const stEl = document.getElementById('baseBuildStatus');
+  const targetClips = Number(document.getElementById('baseTargetClips').value || 360);
+  btn.disabled = true;
+  stEl.style.display = 'block';
+  stEl.innerText = `Preparing ${targetClips} balanced real NBA base clips...`;
+
+  try {
+    const r = await fetch('/api/build_base_dataset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_clips: targetClips, replay_quality: 'sd' })
+    });
+    const d = await r.json();
+    if (d.error) {
+      stEl.innerText = 'Error: ' + d.error;
+      btn.disabled = false;
+      return;
+    }
+  } catch (err) {
+    stEl.innerText = 'Failed: ' + err;
+    btn.disabled = false;
+    return;
+  }
+
+  if (baseDataPollTimer) clearInterval(baseDataPollTimer);
+  baseDataPollTimer = setInterval(async () => {
+    try {
+      const sr = await fetch('/api/base_dataset_status');
+      const st = await sr.json();
+      const pct = Math.round((st.progress || 0) * 100);
+      stEl.innerText = `${st.message} (${pct}%)`;
+      await refreshStatus();
+      if (!st.running) {
+        clearInterval(baseDataPollTimer);
+        btn.disabled = false;
+      }
+    } catch (e) {}
+  }, 850);
+}
+
 async function seedDemoTubes() {
   document.getElementById('tuneStatus').innerText = 'Generating 24 synthetic 3-class ball-focused tubes...';
   await fetch('/api/seed_demo', { method: 'POST' });
@@ -2422,9 +2838,22 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
             start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
             end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
             ball_box_scale = float(self.get_body_argument("ball_box_scale", "1.0") or 1.0)
+            foul_f_raw = self.get_body_argument("foul_frame_idx", "").strip()
+            nofoul_f_raw = self.get_body_argument("no_foul_frame_idx", "").strip()
+            foul_frame_idx = (
+                int(float(foul_f_raw))
+                if foul_f_raw not in ("", "null", "none", "undefined") and int(float(foul_f_raw)) >= 0
+                else None
+            )
+            no_foul_frame_idx = (
+                int(float(nofoul_f_raw))
+                if nofoul_f_raw not in ("", "null", "none", "undefined") and int(float(nofoul_f_raw)) >= 0
+                else None
+            )
 
             def _add_sync() -> Dict[str, Any]:
                 engine = _get_cached_engine("auto", "basketball_yolo11s", default_checkpoint)
+                cached_tr = engine.get_cached_tracking(tmp_in, start_sec, end_sec, ball_box_scale)
                 cached_tt = engine.get_cached_track_and_peak_tube(tmp_in, start_sec, end_sec, ball_box_scale)
                 return add_labeled_clip_for_tuning(
                     video_path=tmp_in,
@@ -2433,7 +2862,10 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
                     start_sec=start_sec,
                     end_sec=end_sec,
                     ball_box_scale=ball_box_scale,
+                    foul_frame_idx=foul_frame_idx,
+                    no_foul_frame_idx=no_foul_frame_idx,
                     shared_tracker=engine.tracker,
+                    cached_tracking=cached_tr,
                     cached_track_and_tube=cached_tt,
                 )
 
@@ -2444,6 +2876,62 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
             except Exception as exc:
                 self.set_status(500)
                 self.write(json.dumps({"error": str(exc)}))
+
+    class BuildBaseDatasetHandler(tornado.web.RequestHandler):
+        def post(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            with _BASE_DATA_LOCK:
+                if _BASE_DATA_STATE["running"]:
+                    self.set_status(409)
+                    self.write(json.dumps({"error": "Base dataset build is already running."}))
+                    return
+                body_params = json.loads(self.request.body.decode("utf-8") or "{}")
+                target_clips = int(body_params.get("target_clips") or 360)
+                replay_quality = str(body_params.get("replay_quality") or "sd")
+                _BASE_DATA_STATE["running"] = True
+                _BASE_DATA_STATE["progress"] = 0.03
+                _BASE_DATA_STATE["error"] = None
+                _BASE_DATA_STATE["message"] = f"Initializing balanced real NBA base dataset ({target_clips} clips)..."
+
+            def _bg_build() -> None:
+                try:
+                    prof = get_hardware_profile("auto")
+                    configure_runtime_environment(prof)
+
+                    def _on_prog(frac: float, msg: str) -> None:
+                        _BASE_DATA_STATE["progress"] = round(float(frac), 3)
+                        _BASE_DATA_STATE["message"] = msg
+
+                    res = prepare_base_tuning_dataset(
+                        profile=prof,
+                        target_clips=target_clips,
+                        replay_quality=replay_quality,
+                        tubes_dir=TUBES_DIR,
+                        raw_dir=RAW_DIR,
+                        progress_callback=_on_prog,
+                    )
+                    _BASE_DATA_STATE["last_result"] = res
+                    _BASE_DATA_STATE["progress"] = 1.0
+                    st = res["stats"]
+                    _BASE_DATA_STATE["message"] = (
+                        f"Base NBA dataset ready! {st['total_tubes']} active tubes "
+                        f"({st['real_base_tubes']} real NBA base + {st['user_tubes']} user-taught)."
+                    )
+                except Exception as exc:
+                    logger.exception("Base dataset build failed")
+                    _BASE_DATA_STATE["error"] = str(exc)
+                    _BASE_DATA_STATE["message"] = f"Base dataset error: {exc}"
+                finally:
+                    with _BASE_DATA_LOCK:
+                        _BASE_DATA_STATE["running"] = False
+
+            threading.Thread(target=_bg_build, daemon=True).start()
+            self.write(json.dumps({"started": True}))
+
+    class BaseDatasetStatusHandler(tornado.web.RequestHandler):
+        def get(self) -> None:
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps(_BASE_DATA_STATE))
 
     class SeedDemoHandler(tornado.web.RequestHandler):
         async def post(self) -> None:
@@ -2478,11 +2966,6 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
             def _bg_train() -> None:
                 t_start = time.perf_counter()
                 try:
-                    stats = get_tubes_dataset_stats(TUBES_DIR)
-                    if stats["total_tubes"] < 3:
-                        _TUNE_STATE["message"] = "No tubes found — generating synthetic 3-class tubes first..."
-                        generate_synthetic_demo_tubes(num_samples_per_class=8, output_dir=TUBES_DIR)
-
                     arch = str(params.get("backbone_arch") or "swin3d_s")
                     bmode = str(params.get("backbone_mode") or "frozen_cached")
                     epochs = int(params.get("epochs") or 8)
@@ -2496,6 +2979,26 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
 
                     prof = get_hardware_profile("auto", backbone_arch=arch)
                     configure_runtime_environment(prof)
+
+                    stats = get_tubes_dataset_stats(TUBES_DIR)
+                    if max_samples == 0 and stats.get("real_base_tubes", 0) < 60 and RAW_DIR.exists():
+                        local_mp4s = list(RAW_DIR.rglob("*.mp4"))
+                        if len(local_mp4s) >= 12:
+                            _TUNE_STATE["message"] = "Expanding real NBA base dataset from local data/raw/ clips..."
+                            prepare_base_tuning_dataset(
+                                profile=prof,
+                                target_clips=180,
+                                tubes_dir=TUBES_DIR,
+                                raw_dir=RAW_DIR,
+                                download_missing=False,
+                                progress_callback=lambda _f, m: _TUNE_STATE.update({"message": m}),
+                            )
+                            stats = get_tubes_dataset_stats(TUBES_DIR)
+
+                    if stats["total_tubes"] < 3:
+                        _TUNE_STATE["message"] = "No tubes found — generating synthetic 3-class tubes first..."
+                        generate_synthetic_demo_tubes(num_samples_per_class=8, output_dir=TUBES_DIR)
+
                     init_ckpt = select_default_checkpoint(prof) if params.get("init_mode") == "warm" else None
 
                     def _on_epoch(rec: Dict[str, Any]) -> None:
@@ -2560,6 +3063,8 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
             (r"/api/eval_progress", EvalProgressHandler),
             (r"/api/evaluate", EvaluateHandler),
             (r"/api/add_sample", AddSampleHandler),
+            (r"/api/build_base_dataset", BuildBaseDatasetHandler),
+            (r"/api/base_dataset_status", BaseDatasetStatusHandler),
             (r"/api/seed_demo", SeedDemoHandler),
             (r"/api/tune", TuneHandler),
             (r"/api/tune_status", TuneStatusHandler),

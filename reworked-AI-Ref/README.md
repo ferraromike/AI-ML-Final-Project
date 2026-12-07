@@ -13,8 +13,10 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
    - Inspired by **VARS (`SoccerNet-MVFoul`, Held et al., CVPRW)**, aggregates multiple replay camera angles or temporal windows per play via **Gated Multi-View Attention** while executing the 3D backbone only on unmasked views (`x[view_mask]`) to save T4 VRAM.
    - Trained with `shuffle=True` play-level bags + damped Class-Balanced Focal Loss (eliminating squared oversampling collapse) and calibrated temperature scaling.
 4. **2-Tab AI Referee Studio Web App (`app.py`)**:
-   - **Tab 1 (`Review Play & Live Controls`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity, Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, plus save labeled plays to your tuning set.
-   - **Tab 2 (`Fine-Tune / Train Model`)**: Warm-start or fine-tune models directly in the browser (`frozen_cached` finishes in seconds locally!) and hot-reload checkpoints into Tab 1.
+   - **Tab 1 (`Live Play Review & VAR Desk`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity, Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, **use the Frame-by-Frame Slider to pin exact Foul / Whistle and No-Foul frames**, and save labeled plays to your tuning set.
+   - **Tab 2 (`Model Studio & Fine-Tuner`)**: Expand a balanced multi-hundred-play **Real NBA Base Dataset** from `onball_plays.csv` + `data/raw/`, warm-start fine-tune with `L2-SP` + Whistle Frame Gaussian KL loss (`frozen_cached` finishes in seconds locally!), and hot-reload checkpoints into Tab 1.
+
+> **Full Technical Architecture, Model Implementation Details, Web Framework Specs & Bibliography**: See the root **[`../README.md`](../README.md)**.
 
 ---
 

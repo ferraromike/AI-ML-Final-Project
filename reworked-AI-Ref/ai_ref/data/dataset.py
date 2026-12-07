@@ -307,13 +307,39 @@ class OnBallActionTubeDataset(Dataset):
         return norm_tube, role_tensor, torch.tensor(label, dtype=torch.long), play_id
 
 
+def _extract_whistle_supervision(
+    payload: Dict[str, Any],
+    role_tensor: torch.Tensor,
+    label: int,
+) -> Tuple[int, float]:
+    """Return `(whistle_target_idx in [-1..T-1], whistle_loss_weight)` for a single 16-frame view."""
+    t_len = max(1, int(role_tensor.shape[0]))
+    is_user_sup = bool(payload.get("user_whistle_supervised", False))
+    if int(label) == 0:
+        return -1, (1.25 if is_user_sup else 0.30)
+
+    raw_tgt = payload.get("whistle_target_idx")
+    if raw_tgt is not None and int(raw_tgt) >= 0:
+        tgt_i = int(np.clip(int(raw_tgt), 0, t_len - 1))
+        return tgt_i, (2.50 if is_user_sup else 0.85)
+
+    # Heuristic peak collision frame inside the 16-frame kinematic sequence for pre-existing scraped tubes
+    t_idx = torch.arange(t_len, dtype=torch.float32)
+    center_prior = torch.exp(-0.5 * ((t_idx - 0.5 * (t_len - 1)) / max(1.0, 0.35 * t_len)) ** 2)
+    iou = role_tensor[:, 2] if role_tensor.shape[1] > 2 else torch.zeros(t_len)
+    closing = role_tensor[:, 6].clamp(min=0.0) if role_tensor.shape[1] > 6 else torch.zeros(t_len)
+    torso_pen = role_tensor[:, 12] if role_tensor.shape[1] > 12 else torch.zeros(t_len)
+    score = 0.38 * iou + 0.34 * torso_pen + 0.18 * closing + 0.14 * center_prior
+    return int(torch.argmax(score).item()), 0.45
+
+
 class OnBallPlayBagDataset(Dataset):
     """
     VARS-Style Multi-View Play-Grouped Dataset:
       - Groups multi-angle `.pt` tubes (`_ang0`, `_ang1`, ...) of the same `base_play_id` into one
         play bag `(views_x, views_role, view_mask, label, base_play_id)` of up to `max_views` views.
-      - Prevents multi-angle Replay clips from dominating single-angle L2M plays and lets
-        `ViewAttentionAggregator` attend to the clearest unoccluded camera angle per play.
+      - Supports optional `return_whistle_meta=True` exposing per-view `whistle_target_idx`,
+        `whistle_weight`, and `sample_loss_weight` (up-weighting user-annotated plays & whistle frames).
     """
 
     def __init__(
@@ -326,6 +352,7 @@ class OnBallPlayBagDataset(Dataset):
         cached_embeddings: Optional[Dict[str, torch.Tensor]] = None,
         cache_in_ram: bool = False,
         return_uint8_for_gpu: bool = False,
+        return_whistle_meta: bool = False,
     ) -> None:
         self.target_size = target_size
         self.backbone_arch = backbone_arch
@@ -334,6 +361,7 @@ class OnBallPlayBagDataset(Dataset):
         self.cached_embeddings = cached_embeddings
         self.cache_in_ram = cache_in_ram
         self.return_uint8_for_gpu = return_uint8_for_gpu
+        self.return_whistle_meta = return_whistle_meta
         self._ram_cache: Dict[Path, Dict[str, Any]] = {}
 
         idx_map = _read_tube_index(pt_files)
@@ -357,7 +385,7 @@ class OnBallPlayBagDataset(Dataset):
     def __len__(self) -> int:
         return len(self.play_bags)
 
-    def _load_single_view(self, pt_path: Path, play_id: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _load_single_view(self, pt_path: Path, play_id: str, label: int) -> Tuple[torch.Tensor, torch.Tensor, int, float]:
         if self.cache_in_ram and pt_path in self._ram_cache:
             payload = self._ram_cache[pt_path]
         else:
@@ -366,27 +394,28 @@ class OnBallPlayBagDataset(Dataset):
                 self._ram_cache[pt_path] = {
                     "rgb_tube": payload["rgb_tube"],
                     "role_kinematics": payload.get("role_kinematics"),
+                    "whistle_target_idx": payload.get("whistle_target_idx"),
+                    "user_whistle_supervised": payload.get("user_whistle_supervised", False),
                 }
 
         role_tensor = harmonize_role_kinematics(payload.get("role_kinematics"))
+        w_tgt, w_weight = _extract_whistle_supervision(payload, role_tensor, label)
         if self.cached_embeddings is not None and play_id in self.cached_embeddings:
             if self.augment:
                 role_tensor = (role_tensor + 0.015 * torch.randn_like(role_tensor)).clamp(-2.0, 2.5)
-            return self.cached_embeddings[play_id].float(), role_tensor
+            return self.cached_embeddings[play_id].float(), role_tensor, w_tgt, w_weight
 
         raw_tube: torch.Tensor = payload["rgb_tube"]
         if self.return_uint8_for_gpu:
-            return _prepare_uint8_tube(raw_tube, self.target_size), role_tensor
+            return _prepare_uint8_tube(raw_tube, self.target_size), role_tensor, w_tgt, w_weight
 
         x = raw_tube.float().div(255.0) if raw_tube.dtype == torch.uint8 else raw_tube.float()
         if self.augment:
             x, role_tensor = augment_tube_and_role_consistent(x, role_tensor)
         norm_tube = normalize_rgb_tube(x, target_size=self.target_size, backbone_arch=self.backbone_arch)
-        return norm_tube, role_tensor
+        return norm_tube, role_tensor, w_tgt, w_weight
 
-    def __getitem__(
-        self, idx: int
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    def __getitem__(self, idx: int) -> Any:
         base_pid, label, views_list = self.play_bags[idx]
         chosen = list(views_list)
         if self.augment and len(chosen) > 1:
@@ -396,10 +425,14 @@ class OnBallPlayBagDataset(Dataset):
 
         loaded_x: List[torch.Tensor] = []
         loaded_rk: List[torch.Tensor] = []
+        loaded_wtgt: List[int] = []
+        loaded_ww: List[float] = []
         for p_path, p_id in chosen:
-            vx, vrk = self._load_single_view(p_path, p_id)
+            vx, vrk, wtgt, ww = self._load_single_view(p_path, p_id, label)
             loaded_x.append(vx)
             loaded_rk.append(vrk)
+            loaded_wtgt.append(wtgt)
+            loaded_ww.append(ww)
 
         n_real = len(loaded_x)
         view_mask = torch.zeros((self.max_views,), dtype=torch.bool)
@@ -408,10 +441,20 @@ class OnBallPlayBagDataset(Dataset):
         while len(loaded_x) < self.max_views:
             loaded_x.append(torch.zeros_like(loaded_x[0]))
             loaded_rk.append(torch.zeros_like(loaded_rk[0]))
+            loaded_wtgt.append(-1)
+            loaded_ww.append(0.0)
 
         bag_x = torch.stack(loaded_x, dim=0)
         bag_rk = torch.stack(loaded_rk, dim=0)
-        return bag_x, bag_rk, view_mask, torch.tensor(label, dtype=torch.long), base_pid
+        lbl_t = torch.tensor(label, dtype=torch.long)
+        if not self.return_whistle_meta:
+            return bag_x, bag_rk, view_mask, lbl_t, base_pid
+
+        is_user_play = base_pid.startswith("user_")
+        sample_w = torch.tensor(2.50 if is_user_play else 1.0, dtype=torch.float32)
+        wtgt_t = torch.tensor(loaded_wtgt, dtype=torch.long)
+        ww_t = torch.tensor(loaded_ww, dtype=torch.float32)
+        return bag_x, bag_rk, view_mask, lbl_t, wtgt_t, ww_t, sample_w, base_pid
 
 
 def discover_tube_files(tubes_dir: Path = TUBES_DIR, max_samples: int = 0) -> List[Path]:
@@ -419,12 +462,14 @@ def discover_tube_files(tubes_dir: Path = TUBES_DIR, max_samples: int = 0) -> Li
     if not resolved.exists():
         return []
     test_stems = get_isolated_test_stems()
-    files: List[Path] = []
+    all_files: List[Path] = []
     for f in sorted(resolved.glob("*.pt")):
         base_stem = _infer_base_play_id(f.stem)
         if "cache" in f.stem.lower() or f.stem in test_stems or base_stem in test_stems:
             continue
-        files.append(f)
+        all_files.append(f)
+    non_synth = [f for f in all_files if not f.name.startswith("synth_")]
+    files = non_synth if len(non_synth) >= 6 else all_files
     if max_samples > 0:
         files = files[:max_samples]
     return files
@@ -502,6 +547,7 @@ def build_dataloaders(
     max_views: int = 2,
     high_ram: bool = False,
     gpu_preprocess: bool = False,
+    return_whistle_meta: bool = False,
 ) -> Tuple[DataLoader, DataLoader, torch.Tensor]:
     use_u8 = bool(gpu_preprocess and cached_embeddings is None)
     if multiview:
@@ -514,6 +560,7 @@ def build_dataloaders(
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
             return_uint8_for_gpu=use_u8,
+            return_whistle_meta=return_whistle_meta,
         )
         val_ds: Dataset = OnBallPlayBagDataset(
             val_files,
@@ -524,6 +571,7 @@ def build_dataloaders(
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
             return_uint8_for_gpu=use_u8,
+            return_whistle_meta=return_whistle_meta,
         )
         train_labels = train_ds.labels  # type: ignore[attr-defined]
     else:
