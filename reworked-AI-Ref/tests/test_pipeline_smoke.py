@@ -525,6 +525,14 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
 
     def test_colab_notebook_main_branch_and_cell_syntax(self) -> None:
         import ast
+        import inspect
+
+        sig = inspect.signature(train_ai_referee)
+        self.assertEqual(sig.parameters["early_stopping_patience"].default, 0)
+
+        swin_model = BallCentricR2Plus1DReferee(pretrained=False, backbone_arch="swin3d_s")
+        trainable_p, _ = swin_model.configure_trainable_layers("partial_finetune")
+        self.assertGreater(trainable_p, 22_000_000)
 
         nb_path = PROJECT_ROOT / "AI_Referee_Colab_T4.ipynb"
         self.assertTrue(nb_path.exists())
@@ -532,6 +540,8 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
         full_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn('REPO_BRANCH = "main"', full_text)
         self.assertIn("blob/main/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb", full_text)
+        self.assertIn("early_stopping_patience=0", full_text)
+        self.assertIn('train_result["checkpoint_path"]', full_text)
         self.assertNotIn('REPO_BRANCH = "rework"', full_text)
         self.assertNotIn("blob/rework/", full_text)
         self.assertNotIn("files.upload()", full_text)

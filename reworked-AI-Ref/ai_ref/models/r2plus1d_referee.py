@@ -320,6 +320,13 @@ class BallCentricR2Plus1DReferee(nn.Module):
             if self.backbone_arch.startswith("swin3d"):
                 feats = getattr(self.backbone, "features", None)
                 if feats is not None and len(feats) >= 2:
+                    # Unfreeze top 6 shifted-window blocks of Stage 3 (`14x14` fine arm/wrist motion)
+                    # plus Stage 4 (`feats[-2]`, `feats[-1]`) for higher-accuracy foul discrimination.
+                    if len(feats) >= 3 and hasattr(feats[-3], "__len__") and len(feats[-3]) > 0:
+                        stage3_tail = list(feats[-3])[-6:]
+                        for sub_blk in stage3_tail:
+                            for param in sub_blk.parameters():
+                                param.requires_grad = True
                     for blk in (feats[-2], feats[-1]):
                         for param in blk.parameters():
                             param.requires_grad = True

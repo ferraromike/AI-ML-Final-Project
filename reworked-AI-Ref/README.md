@@ -87,7 +87,7 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
    - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,033` verified on-ball plays**, **`7,944` unique direct CDN URLs**, including `617` Offensive Fouls) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced clips (`3,200` on High-RAM).
-   - Archives extracted tubes to Google Drive (`onball_tubes_v3_fullscale.tar`) and downloads `best_ai_ref_local_lite.pt`.
+   - Archives extracted tubes to Google Drive (`onball_tubes_v3_fullscale.tar`) and downloads full-precision `best_ai_ref.pt` (plus compact `best_ai_ref_local_lite.pt`).
 
 ### B. Run Locally via Web Studio or CLI
 ```bash

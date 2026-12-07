@@ -98,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--init-checkpoint", default=None, help="Optional checkpoint to warm-start fine-tuning.")
     p_train.add_argument("--focal-gamma", type=float, default=1.5)
     p_train.add_argument("--dropout", type=float, default=0.35)
+    p_train.add_argument("--early-stopping-patience", type=int, default=0, help="Early stopping patience (0 = disabled).")
     p_train.add_argument("--no-pretrained", action="store_true")
     p_train.add_argument("--max-samples", type=int, default=0)
     p_train.add_argument("--drive-export-dir", default=None, help="Optional Google Drive folder to mirror checkpoints.")
@@ -215,6 +216,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             backbone_mode=args.backbone_mode,
             focal_gamma=args.focal_gamma,
             dropout=args.dropout,
+            early_stopping_patience=args.early_stopping_patience,
             pretrained=not args.no_pretrained,
             max_samples=args.max_samples,
         )

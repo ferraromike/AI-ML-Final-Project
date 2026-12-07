@@ -171,12 +171,13 @@ def select_default_checkpoint(profile: HardwareProfile, custom_ckpt: Optional[Pa
         if resolved.exists():
             return resolved
 
-    candidates = (
-        [LOCAL_LITE_CHECKPOINT_PATH, DEFAULT_CHECKPOINT_PATH]
-        if profile.name == "local-lite"
-        else [DEFAULT_CHECKPOINT_PATH, LOCAL_LITE_CHECKPOINT_PATH]
-    )
-    for cand in candidates:
+    if DEFAULT_CHECKPOINT_PATH.exists() and LOCAL_LITE_CHECKPOINT_PATH.exists():
+        # Prefer full-precision FP32 `best_ai_ref.pt` unless `best_ai_ref_local_lite.pt` is strictly newer
+        if LOCAL_LITE_CHECKPOINT_PATH.stat().st_mtime > DEFAULT_CHECKPOINT_PATH.stat().st_mtime + 60.0:
+            return LOCAL_LITE_CHECKPOINT_PATH
+        return DEFAULT_CHECKPOINT_PATH
+
+    for cand in (DEFAULT_CHECKPOINT_PATH, LOCAL_LITE_CHECKPOINT_PATH):
         if cand.exists():
             return cand
     return None
@@ -695,7 +696,7 @@ class AIRefereeEngine:
         end_f = int(round(end_sec * fps)) if (end_sec > start_sec and end_sec > 0.0) else track_result.total_frames
         total_span = max(1, end_f - start_f)
 
-        scale = max(0.55, min(1.35, even_w / 1280.0))
+        scale = max(0.42, min(1.15, even_w / 1280.0))
         font = cv2.FONT_HERSHEY_SIMPLEX
         trail_len = 18
         tracks = track_result.frame_tracks
@@ -706,11 +707,12 @@ class AIRefereeEngine:
         cv2.circle(circle_mask_u8, (spot_r, spot_r), spot_r, 255, -1)
         circle_mask_bool = circle_mask_u8 > 0
 
-        hud_x, hud_y = int(18 * scale), int(18 * scale)
-        hud_w = min(even_w - hud_x - 4, int(484 * scale))
-        hud_h = min(even_h - hud_y - 4, int(236 * scale))
+        # Compact corner scorebug (~77% smaller area than before, sitting neatly in top-left corner)
+        hud_x, hud_y = max(6, int(round(10 * scale))), max(6, int(round(10 * scale)))
+        hud_w = min(even_w - hud_x - 4, max(145, int(round(252 * scale))))
+        hud_h = min(even_h - hud_y - 4, max(76, int(round(108 * scale))))
         hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (14, 17, 26), dtype=np.uint8)
-        hud_hdr_h = min(hud_h, max(1, int(32 * scale)))
+        hud_hdr_h = min(hud_h, max(1, int(round(19 * scale))))
         hud_bg[:hud_hdr_h, :] = (22, 27, 42)
 
         f_idx = 0
@@ -815,88 +817,83 @@ class AIRefereeEngine:
                     cv2.line(frame, (cx, cy), (cx, cy + dy * corner_len), box_color, c_thick, cv2.LINE_AA)
 
                 if predicted_class_id != 0 and not is_foul_active:
-                    badge_txt = "BALL BOX  |  MONITORING CONTACT"
+                    badge_txt = "BALL BOX | MONITORING"
                 else:
                     badge_txt = _BALL_BOX_BADGES[active_cls]
 
-                (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.48 * scale, max(1, int(round(1.8 * scale))))
-                by_top = max(th + 12, iy1)
-                bx_right = min(even_w - 2, ix1 + tw + 16)
-                cv2.rectangle(frame, (ix1, by_top - th - 11), (bx_right, by_top), box_color, -1)
+                (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.38 * scale, max(1, int(round(1.3 * scale))))
+                pill_h = th + 7
+                pill_w = tw + 12
+                bx_left = ix1
+                by_top = max(pill_h, iy1)
+                # Avoid colliding with the top-left HUD when the ball travels near the upper-left corner
+                if show_hud and bx_left < (hud_x + hud_w + 6) and (by_top - pill_h) < (hud_y + hud_h + 6):
+                    if (ix2 - pill_w) >= (hud_x + hud_w + 4):
+                        bx_left = max(0, ix2 - pill_w)
+                    elif (iy2 + pill_h) < even_h - 2:
+                        by_top = iy2 + pill_h
+                bx_right = min(even_w - 2, bx_left + pill_w)
+                cv2.rectangle(frame, (bx_left, by_top - pill_h), (bx_right, by_top), box_color, -1)
                 cv2.putText(
                     frame,
                     badge_txt,
-                    (ix1 + 8, by_top - 6),
+                    (bx_left + 6, by_top - 4),
                     font,
-                    0.48 * scale,
+                    0.38 * scale,
                     (255, 255, 255),
-                    max(1, int(round(1.8 * scale))),
+                    max(1, int(round(1.3 * scale))),
                     cv2.LINE_AA,
                 )
 
-            # 3. Broadcast VAR Scoreboard HUD (sub-ROI alpha blend)
+            # 3. Compact Top-Left Broadcast VAR Scorebug HUD (sub-ROI alpha blend)
             if show_hud and hud_w > 10 and hud_h > 10:
                 hud_roi = frame[hud_y : hud_y + hud_h, hud_x : hud_x + hud_w]
-                cv2.addWeighted(hud_bg, 0.86, hud_roi, 0.14, 0, dst=hud_roi)
-                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (58, 70, 96), 1)
-                accent_w = max(4, int(round(5 * scale)))
+                cv2.addWeighted(hud_bg, 0.84, hud_roi, 0.16, 0, dst=hud_roi)
+                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (55, 66, 90), 1)
+                accent_w = max(3, int(round(3.5 * scale)))
                 cv2.rectangle(frame, (hud_x, hud_y), (hud_x + accent_w, hud_y + hud_h), box_color, -1)
 
-                pad_l = hud_x + accent_w + int(12 * scale)
-                prof_tag = f"AI REFEREE VAR  |  {self.backbone_arch.upper()} ({self.profile.name.upper()})"
+                pad_l = hud_x + accent_w + max(4, int(round(7 * scale)))
+                prof_tag = f"AI REF ({self.backbone_arch.upper()})"
                 cv2.putText(
                     frame,
                     prof_tag,
-                    (pad_l, hud_y + int(21 * scale)),
+                    (pad_l, hud_y + max(9, int(round(13 * scale)))),
                     font,
-                    0.43 * scale,
+                    0.31 * scale,
                     (195, 210, 235),
                     1,
                     cv2.LINE_AA,
                 )
-                time_badge = f"t = {ft.timestamp_sec:05.2f}s"
-                (tb_w, _), _ = cv2.getTextSize(time_badge, font, 0.42 * scale, 1)
+                time_badge = f"{ft.timestamp_sec:04.2f}s | C:{ft.contact_score:.2f}"
+                (tb_w, _), _ = cv2.getTextSize(time_badge, font, 0.30 * scale, 1)
                 cv2.putText(
                     frame,
                     time_badge,
-                    (hud_x + hud_w - tb_w - int(12 * scale), hud_y + int(21 * scale)),
+                    (hud_x + hud_w - tb_w - max(4, int(round(7 * scale))), hud_y + max(9, int(round(13 * scale)))),
                     font,
-                    0.42 * scale,
+                    0.30 * scale,
                     (130, 225, 255),
                     1,
                     cv2.LINE_AA,
                 )
 
-                zone_line = (
-                    f"BOX: {track_result.ball_box_side}px   |   "
-                    f"PLAYERS IN BOX: {ft.bodies_in_box}   |   CONTACT: {ft.contact_score:.2f}"
-                )
-                cv2.putText(
-                    frame,
-                    zone_line[:58],
-                    (pad_l, hud_y + int(48 * scale)),
-                    font,
-                    0.43 * scale,
-                    (135, 215, 250),
-                    1,
-                    cv2.LINE_AA,
-                )
-
+                short_calls = {0: "NO FOUL", 1: "DEF FOUL", 2: "OFF FOUL"}
                 if predicted_class_id == 0:
-                    ruling_headline = "CALL: NO FOUL (LEGAL ON-BALL GUARDING)"
+                    ruling_headline = "NO FOUL (Legal Guarding)"
                 elif is_foul_active:
-                    ruling_headline = f"WHISTLE @ {whistle_frame_idx / fps:.2f}s: {CLASS_DISPLAY_NAMES[predicted_class_id]}"
+                    ruling_headline = f"WHISTLE {whistle_frame_idx / fps:.2f}s: {short_calls.get(predicted_class_id, 'FOUL')}"
                 else:
-                    ruling_headline = f"TRACKING PLAY  (Whistle @ {whistle_frame_idx / fps:.2f}s)"
+                    ruling_headline = f"WATCHING (Whistle @ {whistle_frame_idx / fps:.2f}s)"
 
                 cv2.putText(
                     frame,
-                    ruling_headline[:50],
-                    (pad_l, hud_y + int(74 * scale)),
+                    ruling_headline[:36],
+                    (pad_l, hud_y + max(19, int(round(31 * scale)))),
                     font,
-                    0.48 * scale,
+                    0.33 * scale,
                     CLASS_BGR_COLORS[predicted_class_id if is_foul_active else 0],
-                    max(1, int(round(1.9 * scale))),
+                    1,
                     cv2.LINE_AA,
                 )
 
@@ -905,50 +902,49 @@ class AIRefereeEngine:
                     ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1], 1),
                     ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2], 2),
                 ]
-                bx_start = pad_l + int(146 * scale)
-                bx_max_w = max(40, hud_x + hud_w - bx_start - int(14 * scale))
+                bx_start = pad_l + max(48, int(round(84 * scale)))
+                bx_max_w = max(26, hud_x + hud_w - bx_start - max(5, int(round(8 * scale))))
+                bar_h_px = max(4, int(round(6 * scale)))
                 for row_i, (lbl, p_val, b_col, c_idx) in enumerate(bar_labels):
-                    ry = hud_y + int((103 + row_i * 28) * scale)
+                    ry = hud_y + int(round((47 + row_i * 15) * scale))
                     is_win = c_idx == predicted_class_id
                     cv2.putText(
                         frame,
-                        f"{lbl:<8} {p_val * 100:5.1f}%",
+                        f"{lbl:<8} {p_val * 100:4.1f}%",
                         (pad_l, ry),
                         font,
-                        0.45 * scale,
-                        (255, 255, 255) if is_win else (195, 202, 216),
-                        max(1, int(round((1.7 if is_win else 1.0) * scale))),
+                        0.29 * scale,
+                        (255, 255, 255) if is_win else (188, 196, 212),
+                        1,
                         cv2.LINE_AA,
                     )
-                    bar_top = ry - int(11 * scale)
-                    bar_bot = ry + int(3 * scale)
-                    cv2.rectangle(frame, (bx_start, bar_top), (bx_start + bx_max_w, bar_bot), (42, 48, 64), -1)
+                    bar_top = ry - bar_h_px
+                    bar_bot = ry
+                    cv2.rectangle(frame, (bx_start, bar_top), (bx_start + bx_max_w, bar_bot), (40, 46, 62), -1)
                     fill_w = int(round(bx_max_w * float(np.clip(p_val, 0.0, 1.0))))
                     if fill_w > 0:
                         cv2.rectangle(frame, (bx_start, bar_top), (bx_start + fill_w, bar_bot), b_col, -1)
                     if is_win:
                         cv2.rectangle(frame, (bx_start, bar_top), (bx_start + bx_max_w, bar_bot), b_col, 1)
 
-                # Mini live contact intensity meter + lock source footer
-                c_bar_y = hud_y + int(186 * scale)
-                c_bar_w = hud_w - (pad_l - hud_x) - int(14 * scale)
-                cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_bar_w, c_bar_y + max(3, int(5 * scale))), (40, 46, 62), -1)
+                # Slim 2px live contact bar + compact footer
+                c_bar_y = hud_y + int(round(86 * scale))
+                c_bar_h = max(2, int(round(2.5 * scale)))
+                c_bar_w = hud_w - (pad_l - hud_x) - max(5, int(round(8 * scale)))
+                cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_bar_w, c_bar_y + c_bar_h), (38, 44, 58), -1)
                 c_fill = int(round(c_bar_w * float(np.clip(ft.contact_score, 0.0, 1.0))))
                 if c_fill > 0:
                     c_col = (55, 75, 245) if ft.contact_score >= 0.55 else (235, 195, 50)
-                    cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_fill, c_bar_y + max(3, int(5 * scale))), c_col, -1)
+                    cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_fill, c_bar_y + c_bar_h), c_col, -1)
 
-                telem_txt = (
-                    f"Lock: {ft.ball_source.upper()}  |  Frame {f_idx}/{max(1, end_f)}  |  "
-                    f"Whistle Frame: {whistle_frame_idx}"
-                )
+                telem_txt = f"Box {track_result.ball_box_side}px | In-Box:{ft.bodies_in_box} | F:{f_idx}"
                 cv2.putText(
                     frame,
                     telem_txt,
-                    (pad_l, hud_y + int(216 * scale)),
+                    (pad_l, hud_y + int(round(101 * scale))),
                     font,
-                    0.41 * scale,
-                    (165, 180, 202),
+                    0.28 * scale,
+                    (158, 174, 196),
                     1,
                     cv2.LINE_AA,
                 )

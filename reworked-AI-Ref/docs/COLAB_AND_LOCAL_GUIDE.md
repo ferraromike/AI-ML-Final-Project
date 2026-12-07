@@ -31,9 +31,9 @@
 The **exact same `Swin3D-S` `.pt` checkpoint** trained at `224x224` on Colab runs natively at `112x112` on macOS (Apple Silicon M1–M4 `MPS` or Intel), Windows, and Linux CPU:
 
 ### Step 1: Place Your Checkpoint (Optional — Pre-Trained Weights Auto-Detected)
-Copy `best_ai_ref_local_lite.pt` (or `best_ai_ref.pt`) into:
+Copy `best_ai_ref.pt` (preferred full-precision FP32 primary checkpoint, or `best_ai_ref_local_lite.pt`) into:
 ```text
-reworked-AI-Ref/weights/best_ai_ref_local_lite.pt
+reworked-AI-Ref/weights/best_ai_ref.pt
 ```
 
 ### Step 2: Install Dependencies

@@ -114,4 +114,4 @@ python -m unittest tests/test_pipeline_smoke.py -v
 ```
 
 ### Option C: Full-Scale Training on Google Colab (Normal-RAM T4)
-Open [`reworked-AI-Ref/AI_Referee_Colab_T4.ipynb`](reworked-AI-Ref/AI_Referee_Colab_T4.ipynb) in Google Colab (**Runtime -> T4 GPU -> Run all**), then download `best_ai_ref_local_lite.pt` into `reworked-AI-Ref/weights/` to use your cloud-trained weights locally at `112x112`!
+Open [`reworked-AI-Ref/AI_Referee_Colab_T4.ipynb`](reworked-AI-Ref/AI_Referee_Colab_T4.ipynb) in Google Colab (**Runtime -> T4 GPU -> Run all**), then drop the downloaded full-precision `best_ai_ref.pt` checkpoint into `reworked-AI-Ref/weights/` to use your cloud-trained weights locally!

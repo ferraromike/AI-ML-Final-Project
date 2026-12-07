@@ -174,7 +174,7 @@ def train_ai_referee(
     backbone_mode: Optional[str] = None,
     focal_gamma: float = 1.5,
     dropout: float = 0.35,
-    early_stopping_patience: int = 6,
+    early_stopping_patience: int = 0,
     pretrained: bool = True,
     max_samples: int = 0,
     seed: int = 42,
@@ -531,15 +531,18 @@ def train_ai_referee(
                             "best_metrics": best_metrics,
                             "history": history,
                         }
+                        primary_ckpt = resolve_path(checkpoint_path)
+                        save_referee_checkpoint(model, primary_ckpt, metadata=live_meta, fp16_storage=False)
+                        drv_primary_tmp = drv / (primary_ckpt.name + ".part")
+                        shutil.copy2(primary_ckpt, drv_primary_tmp)
+                        drv_primary_tmp.replace(drv / primary_ckpt.name)
+
                         if local_lite_path is not None:
-                            src_ckpt = resolve_path(local_lite_path)
-                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=True)
-                        else:
-                            src_ckpt = resolve_path(checkpoint_path)
-                            save_referee_checkpoint(model, src_ckpt, metadata=live_meta, fp16_storage=False)
-                        drv_tmp = drv / (src_ckpt.name + ".part")
-                        shutil.copy2(src_ckpt, drv_tmp)
-                        drv_tmp.replace(drv / src_ckpt.name)
+                            lite_ckpt = resolve_path(local_lite_path)
+                            save_referee_checkpoint(model, lite_ckpt, metadata=live_meta, fp16_storage=True)
+                            drv_lite_tmp = drv / (lite_ckpt.name + ".part")
+                            shutil.copy2(lite_ckpt, drv_lite_tmp)
+                            drv_lite_tmp.replace(drv / lite_ckpt.name)
                     except Exception as drv_exc:
                         logger.warning("Live Drive epoch checkpoint mirror skipped: %s", drv_exc)
             else:
