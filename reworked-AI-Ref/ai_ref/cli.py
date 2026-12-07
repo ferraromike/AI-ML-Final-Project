@@ -122,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=7860)
     p_ui.add_argument("--share", action="store_true")
+    p_ui.add_argument("--gradio", action="store_true")
     p_ui.add_argument("--checkpoint", default=None)
     p_ui.add_argument("--no-browser", action="store_true")
 
@@ -269,6 +270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             share=True if args.share else None,
             checkpoint_path=args.checkpoint,
             open_browser=not args.no_browser,
+            prefer_gradio=bool(args.gradio),
         )
         return 0
 

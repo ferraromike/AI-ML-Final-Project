@@ -161,7 +161,8 @@ def decode_video_scan_frames(
 
     frame_idx = 0
     total_read = 0
-    while True:
+    hard_cap = max(7200, (max_frame_excl + 60) if max_frame_excl > 0 else 7200)
+    while frame_idx < hard_cap:
         if max_frame_excl > 0 and frame_idx >= max_frame_excl:
             break
         if not cap.grab():
@@ -1761,8 +1762,9 @@ class BallCentricTracker:
 
         cap = cv2.VideoCapture(str(video_path))
         cur_f = 0
+        hard_cap = min(max_f, 10800)
         last_valid_patch: Optional[np.ndarray] = None
-        while cur_f <= max_f:
+        while cur_f <= hard_cap:
             if not cap.grab():
                 break
             if cur_f in needed_set:

@@ -319,12 +319,21 @@ def scrape_replay_onball_metadata(
 
     collected: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 16))) as pool:
         futures = [pool.submit(_resolve_candidate, item) for item in candidates]
         try:
-            from tqdm.auto import tqdm
+            import sys
+            from tqdm.std import tqdm
 
-            iterator = tqdm(as_completed(futures), total=len(futures), desc="Inspecting Replay Archive", unit="play")
+            iterator = tqdm(
+                as_completed(futures),
+                total=len(futures),
+                desc="Inspecting Replay Archive",
+                unit="play",
+                file=sys.stdout,
+                mininterval=1.0,
+                dynamic_ncols=True,
+            )
         except ImportError:
             iterator = as_completed(futures)
 

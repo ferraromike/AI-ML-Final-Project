@@ -443,7 +443,39 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=60.0) as eval_resp:
                     payload = json.loads(eval_resp.read().decode("utf-8"))
                     self.assertIn("ruling", payload)
+                    self.assertTrue(payload.get("clip_id"))
+                    self.assertIn("timeline", payload["ruling"])
+                    self.assertGreater(len(payload["ruling"]["timeline"].get("contact", [])), 0)
                     Path(payload["ruling"]["annotated_video_path"]).unlink(missing_ok=True)
+
+                # Verify zero-reupload cached `clip_id` re-evaluation & progress endpoint
+                re_body = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="clip_id"\r\n\r\n{payload["clip_id"]}\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="job_id"\r\n\r\ntest_job_1\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="profile"\r\n\r\nlocal-lite\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="detector"\r\n\r\nyolo11n\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="sensitivity"\r\n\r\n0.65\r\n'
+                    f"--{boundary}--\r\n"
+                ).encode("utf-8")
+                re_req = urllib.request.Request(
+                    f"{base_url}/api/evaluate",
+                    data=re_body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(re_req, timeout=30.0) as re_resp:
+                    re_payload = json.loads(re_resp.read().decode("utf-8"))
+                    self.assertIn("ruling", re_payload)
+                    Path(re_payload["ruling"]["annotated_video_path"]).unlink(missing_ok=True)
+
+                with urllib.request.urlopen(f"{base_url}/api/eval_progress?job_id=test_job_1", timeout=5.0) as pr_resp:
+                    pr_data = json.loads(pr_resp.read().decode("utf-8"))
+                    self.assertEqual(pr_data["progress"], 1.0)
 
                 tune_req = urllib.request.Request(
                     f"{base_url}/api/tune",
@@ -490,6 +522,28 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
                 for f in TUBES_DIR.glob("*"):
                     if f.is_file():
                         f.unlink(missing_ok=True)
+
+    def test_colab_notebook_main_branch_and_cell_syntax(self) -> None:
+        import ast
+
+        nb_path = PROJECT_ROOT / "AI_Referee_Colab_T4.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        full_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        self.assertIn('REPO_BRANCH = "main"', full_text)
+        self.assertIn("blob/main/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb", full_text)
+        self.assertNotIn('REPO_BRANCH = "rework"', full_text)
+        self.assertNotIn("blob/rework/", full_text)
+        self.assertNotIn("files.upload()", full_text)
+
+        for idx, cell in enumerate(nb["cells"]):
+            if cell.get("cell_type") == "code":
+                src = "".join(cell.get("source", []))
+                ast.parse(src, filename=f"cell_{idx}")
+
+        repo_root = PROJECT_ROOT.parent
+        self.assertFalse((repo_root / "NBA-Replay-Foul-Classifier").exists())
+        self.assertFalse((repo_root / "NBA-Foul-Classifier-WIP").exists())
 
 
 if __name__ == "__main__":

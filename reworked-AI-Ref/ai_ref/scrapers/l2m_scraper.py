@@ -369,14 +369,23 @@ def scrape_l2m_onball_metadata(
             out["mp4_url"] = mp4
             return out
 
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, 16))) as pool:
             futs = [pool.submit(_resolve_row, r) for r in ordered_pending]
             try:
-                from tqdm.auto import tqdm
+                import sys
+                from tqdm.std import tqdm
 
-                iterator = tqdm(as_completed(futs), total=len(futs), desc="Resolving L2M video URLs", unit="play")
+                iterator = tqdm(
+                    as_completed(futs),
+                    total=len(futs),
+                    desc="Resolving L2M video URLs",
+                    unit="play",
+                    file=sys.stdout,
+                    mininterval=1.0,
+                    dynamic_ncols=True,
+                )
             except ImportError:
-                iterator = as_completed(futures := futs)
+                iterator = as_completed(futs)
 
             for fut in iterator:
                 res_row = fut.result()

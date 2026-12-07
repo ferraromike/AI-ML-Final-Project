@@ -1,6 +1,6 @@
 # AI Referee Studio (`reworked-AI-Ref`)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/rework/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/main/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
 
 A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant Referee (VAR) System** engineered to officiate **strictly on-ball NBA fouls** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) seamlessly on **Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **any local laptop (`local-lite`)**:
 

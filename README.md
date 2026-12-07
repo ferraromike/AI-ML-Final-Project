@@ -1,10 +1,10 @@
 # AI Basketball Referee: Single Ball-Box Spatiotemporal & Multi-View Foul Detection
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/rework/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/main/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
 
 A cross-platform Computer Vision, Pose Estimation, and Multi-View Video Assistant Referee (VAR) system engineered to **detect and classify on-ball NBA basketball fouls** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) seamlessly on **Standard Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **local laptops (`macOS Apple Silicon MPS / Intel`, `Windows`, `Linux`)**.
 
-> **Primary Flagship Pipeline**: All production code, tests, web studio UI, and Colab T4 notebooks live in **[`reworked-AI-Ref/`](reworked-AI-Ref/README.md)**. Earlier single-source research prototypes (`NBA-Foul-Classifier-WIP/` and `NBA-Replay-Foul-Classifier/`) are preserved in the repository for reference.
+> **Flagship Pipeline**: All production code, tests, Broadcast VAR Studio web app, and Colab T4 notebooks live in **[`reworked-AI-Ref/`](reworked-AI-Ref/README.md)**.
 
 ---
 
@@ -73,8 +73,6 @@ AI-ML-Final-Project/
 │       ├── tubes/                             # Preprocessed (3,16,S,S) RGB + (16,16) Role/Pose .pt tubes
 │       ├── test/                              # Strictly isolated held-out test clips (zero train leakage)
 │       └── annotated/                         # Exported single Ball-Box HUD MP4s & test_rulings.json
-├── NBA-Foul-Classifier-WIP/                   # Legacy Prototype 1: L2M binary R(2+1)D-18 pipeline (reference)
-├── NBA-Replay-Foul-Classifier/                # Legacy Prototype 2: Replay Archive multi-head pipeline (reference)
 └── discord-bot/                               # Team engineering assistant ("Fred")
 ```
 

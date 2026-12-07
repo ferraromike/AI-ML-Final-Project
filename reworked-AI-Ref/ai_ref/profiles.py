@@ -6,6 +6,7 @@ import gc
 import logging
 import os
 import sys
+import time
 import urllib.request
 import warnings
 from dataclasses import asdict, dataclass
@@ -149,7 +150,19 @@ class HardwareProfile:
                 part_path = bball_dest.with_suffix(".pt.part")
                 try:
                     logger.info("Downloading Basketball-Fine-Tuned YOLO11s -> %s ...", bball_dest)
-                    urllib.request.urlretrieve(BASKETBALL_YOLO_HF_URL, str(part_path))
+                    req = urllib.request.Request(
+                        BASKETBALL_YOLO_HF_URL,
+                        headers={"User-Agent": "AI-Referee-Studio/2.0"},
+                    )
+                    t0 = time.monotonic()
+                    with urllib.request.urlopen(req, timeout=15) as resp, open(part_path, "wb") as out_f:
+                        while True:
+                            if (time.monotonic() - t0) > 75.0:
+                                raise TimeoutError("YOLO weight download exceeded 75s deadline")
+                            chunk = resp.read(262144)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
                     if part_path.exists() and part_path.stat().st_size > 1_000_000:
                         part_path.replace(bball_dest)
                         return str(bball_dest)
@@ -254,9 +267,9 @@ def get_hardware_profile(
             live_sec = 18.0
         elif amp_enabled:
             yolo_imgsz = 960 if is_high_ram else 768
-            yolo_sb = 256
-            pose_sb = 512
-            chunk_clips = 20 if is_high_ram else 8
+            yolo_sb = 224 if is_high_ram else 192
+            pose_sb = 512 if is_high_ram else 384
+            chunk_clips = 16 if is_high_ram else 8
             train_bs = 10 if is_high_ram else 8
             accum = 2
             scan_hz = 10.0
@@ -271,9 +284,12 @@ def get_hardware_profile(
             scan_hz = 8.0
             live_sec = 16.0
 
-        dec_workers = min(8, cpu_cores) if is_high_ram else min(4, max(2, cpu_cores * 2))
-        if amp_enabled and sys.platform.startswith("linux"):
-            dl_workers = min(4, cpu_cores) if is_high_ram else min(2, cpu_cores)
+        dec_workers = min(6, cpu_cores) if is_high_ram else min(2, max(1, cpu_cores))
+        in_interactive_nb = in_colab or ("ipykernel" in sys.modules)
+        # Keep `num_workers=0` inside Colab/Jupyter & 2-vCPU Normal-RAM VMs to prevent Linux `os.fork()`
+        # deadlocks after CUDA/OpenCV threads initialize and avoid 4x copy-on-write RAM duplication.
+        if amp_enabled and sys.platform.startswith("linux") and is_high_ram and not in_interactive_nb:
+            dl_workers = min(2, cpu_cores)
         else:
             dl_workers = 0
 
@@ -355,6 +371,9 @@ def configure_runtime_environment(profile: HardwareProfile, seed: int = 42) -> N
     warnings.filterwarnings("ignore", message=".*constant padding of more than 3 dimensions.*")
     os.environ.setdefault("OMP_NUM_THREADS", str(profile.opencv_threads))
     os.environ.setdefault("MKL_NUM_THREADS", str(profile.opencv_threads))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(profile.opencv_threads))
+    os.environ.setdefault("OPENCV_FFMPEG_THREADS", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     if profile.device.startswith("cuda"):
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     try:

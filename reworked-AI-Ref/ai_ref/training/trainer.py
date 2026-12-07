@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -335,7 +336,27 @@ def train_ai_referee(
             running_loss = 0.0
             n_batches = 0
 
-            for step, batch in enumerate(train_loader, start=1):
+            batch_iter: Any = train_loader
+            ep_pbar: Any = None
+            if len(train_loader) >= 6:
+                try:
+                    from tqdm.std import tqdm
+
+                    ep_pbar = tqdm(
+                        train_loader,
+                        total=len(train_loader),
+                        desc=f"Epoch {epoch:02d}/{num_epochs:02d}",
+                        unit="batch",
+                        leave=False,
+                        file=sys.stdout,
+                        mininterval=1.0,
+                        dynamic_ncols=True,
+                    )
+                    batch_iter = ep_pbar
+                except ImportError:
+                    batch_iter = train_loader
+
+            for step, batch in enumerate(batch_iter, start=1):
                 if len(batch) == 5:
                     in_cpu, rk_cpu, vm_cpu, tgt_cpu, _ = batch
                 else:
@@ -397,6 +418,11 @@ def train_ai_referee(
 
                 running_loss += batch_loss_val
                 n_batches += 1
+                if ep_pbar is not None and (step % 4 == 0 or step == len(train_loader)):
+                    ep_pbar.set_postfix(loss=f"{running_loss / n_batches:.3f}")
+
+            if ep_pbar is not None:
+                ep_pbar.close()
 
             scheduler.step()
             train_loss = running_loss / max(1, n_batches)
@@ -478,6 +504,7 @@ def train_ai_referee(
                 bal_acc,
                 macro_f1,
             )
+            sys.stdout.flush()
 
             if composite > best_score + 1e-4:
                 best_score = composite

@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -103,7 +103,7 @@ class _FFmpegPipeWriter:
         if not self._broken and self._proc.stdin is not None:
             try:
                 self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            except BrokenPipeError:
+            except (BrokenPipeError, OSError):
                 self._broken = True
 
     def release(self) -> None:
@@ -113,7 +113,7 @@ class _FFmpegPipeWriter:
             except Exception:
                 pass
         try:
-            self._proc.wait(timeout=90)
+            self._proc.wait(timeout=60)
         except Exception:
             self._proc.kill()
 
@@ -144,6 +144,14 @@ class RefereeRuling:
     inference_windows_evaluated: int
     latency_sec: float
     view_attention_weights: List[float] = field(default_factory=list)
+    fps: float = 30.0
+    total_frames: int = 0
+    duration_sec: float = 0.0
+    calibrated_temperature: float = 1.0
+    base_probabilities: Dict[str, float] = field(default_factory=dict)
+    raw_view_logits: List[List[float]] = field(default_factory=list)
+    shot_cut_timestamps: List[float] = field(default_factory=list)
+    timeline: Dict[str, List[float]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -330,8 +338,16 @@ class AIRefereeEngine:
         show_ball_spotlight: bool = True,
         show_hud: bool = True,
         playback_speed: float = 1.0,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
         **_ignored_legacy: Any,
     ) -> RefereeRuling:
+        def _report(frac: float, msg: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(float(frac), msg)
+                except Exception:
+                    pass
+
         ensure_data_directories()
         t0 = time.perf_counter()
         vpath = resolve_path(video_path)
@@ -345,6 +361,7 @@ class AIRefereeEngine:
         amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
 
         if cache_key in self._clip_cache:
+            _report(0.55, "Reusing cached Ball-Box trajectory & Swin3D-S multi-view logits...")
             cached = self._clip_cache[cache_key]
             self._clip_cache.move_to_end(cache_key)
             track_res = cached["track_res"]
@@ -363,6 +380,7 @@ class AIRefereeEngine:
                 w_arr = cached["legacy_win_weights"]
                 avg_probs = (probs_batch * w_arr[:, None]).sum(axis=0)
         else:
+            _report(0.12, "Scanning court & locking single Ball Box (Basketball-YOLO11s + RTS Kalman)...")
             track_res = self.tracker.analyze_video(
                 vpath,
                 start_sec=start_sec,
@@ -371,6 +389,7 @@ class AIRefereeEngine:
             )
             centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
 
+            _report(0.42, "Extracting 1:1 Ball-Box crops & confidence-gated 16-D Pose contact mechanics...")
             extracted_windows = self.tracker.extract_multi_window_tubes_and_poses(
                 video_path=vpath,
                 track_result=track_res,
@@ -380,6 +399,7 @@ class AIRefereeEngine:
                 run_pose=True,
             )
 
+            _report(0.64, f"Evaluating {self.backbone_arch.upper()} + VARS Multi-View Referee Head...")
             norm_views: List[torch.Tensor] = []
             role_views: List[torch.Tensor] = []
             contact_priors = []
@@ -475,7 +495,7 @@ class AIRefereeEngine:
                 }
 
             self._clip_cache[cache_key] = cache_entry
-            while len(self._clip_cache) > 3:
+            while len(self._clip_cache) > 6:
                 self._clip_cache.popitem(last=False)
 
         # Select decisive whistle frame guided by VARS view attention * contact intensity
@@ -496,6 +516,12 @@ class AIRefereeEngine:
                 avg_probs[2] += 0.10
             elif contester_speed >= 0.35 and contester_stationary <= 0.45:
                 avg_probs[1] += 0.08
+
+        base_unbiased = np.clip(avg_probs.copy(), 1e-5, None)
+        base_unbiased = base_unbiased / float(base_unbiased.sum())
+        base_probs_dict = {CLASS_NAMES[i]: round(float(base_unbiased[i]), 4) for i in range(len(CLASS_NAMES))}
+        cal_temp = round(float(torch.clamp(self.model.temperature.float(), min=0.25, max=5.0).item()), 4)
+        raw_logits_list = [[round(float(v), 4) for v in row] for row in raw_logits.tolist()]
 
         if abs(charge_block_bias) > 1e-4:
             shift = float(np.clip(charge_block_bias, -0.40, 0.40)) * float(avg_probs[1] + avg_probs[2]) * 0.5
@@ -519,8 +545,59 @@ class AIRefereeEngine:
 
         probs_dict = {CLASS_NAMES[i]: round(float(avg_probs[i]), 4) for i in range(len(CLASS_NAMES))}
 
+        fps_val = max(1.0, float(track_res.fps))
+        start_f_tl = max(0, int(round(start_sec * fps_val))) if start_sec > 0.0 else 0
+        end_f_tl = (
+            min(track_res.total_frames, int(round(end_sec * fps_val)))
+            if (end_sec > start_sec and end_sec > 0.0)
+            else track_res.total_frames
+        )
+        end_f_tl = max(start_f_tl + 1, min(len(track_res.frame_tracks), end_f_tl))
+        n_span = max(1, end_f_tl - start_f_tl)
+        step_tl = max(1, int(np.ceil(n_span / 160.0)))
+        tl_indices = list(range(start_f_tl, end_f_tl, step_tl))
+        eff_speed = float(np.clip(playback_speed, 0.25, 2.0))
+        rendered_whistle_sec = round(max(0.0, float(whistle_frame - start_f_tl) / (fps_val * eff_speed)), 3)
+        rendered_duration_sec = round(max(0.05, float(end_f_tl - start_f_tl) / (fps_val * eff_speed)), 3)
+
+        shot_cuts_sec = [
+            round(max(0.0, float(s_f - start_f_tl) / (fps_val * eff_speed)), 3)
+            for s_f, _ in track_res.shot_boundaries[1:]
+            if start_f_tl < s_f < end_f_tl
+        ]
+        timeline_dict: Dict[str, Any] = {
+            "rendered_whistle_sec": rendered_whistle_sec,
+            "rendered_duration_sec": rendered_duration_sec,
+            "playback_speed": eff_speed,
+            "rendered_times": [round(float(i - start_f_tl) / (fps_val * eff_speed), 3) for i in tl_indices],
+            "source_times": [round(float(track_res.frame_tracks[i].timestamp_sec), 3) for i in tl_indices],
+            "frames": [int(i) for i in tl_indices],
+            "contact": [round(float(track_res.frame_tracks[i].contact_score), 3) for i in tl_indices],
+            "bodies": [int(track_res.frame_tracks[i].bodies_in_box) for i in tl_indices],
+            "ball_conf": [round(float(track_res.frame_tracks[i].ball_conf), 3) for i in tl_indices],
+            "off_speed": [
+                round(
+                    float(track_res.frame_tracks[i].role_kinematics[4])
+                    if len(track_res.frame_tracks[i].role_kinematics) > 5
+                    else 0.0,
+                    3,
+                )
+                for i in tl_indices
+            ],
+            "def_speed": [
+                round(
+                    float(track_res.frame_tracks[i].role_kinematics[5])
+                    if len(track_res.frame_tracks[i].role_kinematics) > 5
+                    else 0.0,
+                    3,
+                )
+                for i in tl_indices
+            ],
+        }
+
         annotated_str: Optional[str] = None
         if render_annotated:
+            _report(0.76, "Rendering single Ball-Box Broadcast VAR HUD MP4...")
             dest_mp4 = (
                 resolve_path(output_video_path)
                 if output_video_path is not None
@@ -539,9 +616,11 @@ class AIRefereeEngine:
                 show_ball_spotlight=show_ball_spotlight,
                 show_hud=show_hud,
                 playback_speed=playback_speed,
+                progress_callback=progress_callback,
             )
             annotated_str = str(dest_mp4)
 
+        _report(1.0, "Complete")
         elapsed = round(time.perf_counter() - t0, 3)
         ckpt_name = self.checkpoint_file.name if self.checkpoint_file is not None else f"{self.backbone_arch}_baseline"
 
@@ -562,12 +641,20 @@ class AIRefereeEngine:
             confidence=round(float(avg_probs[pred_id]), 4),
             probabilities=probs_dict,
             whistle_frame_idx=whistle_frame,
-            whistle_timestamp_sec=round(float(whistle_frame / max(1.0, track_res.fps)), 2),
+            whistle_timestamp_sec=round(float(whistle_frame / fps_val), 2),
             peak_contact_score=round(float(track_res.peak_contact_score), 3),
             ball_detection_rate=round(float(track_res.ball_detection_rate), 3),
             inference_windows_evaluated=len(centers),
             latency_sec=elapsed,
             view_attention_weights=[round(float(w), 4) for w in view_weights_arr.tolist()],
+            fps=round(fps_val, 3),
+            total_frames=int(track_res.total_frames),
+            duration_sec=round(float(track_res.total_frames / fps_val), 2),
+            calibrated_temperature=cal_temp,
+            base_probabilities=base_probs_dict,
+            raw_view_logits=raw_logits_list,
+            shot_cut_timestamps=shot_cuts_sec,
+            timeline=timeline_dict,
         )
 
     def render_annotated_video(
@@ -584,11 +671,12 @@ class AIRefereeEngine:
         show_ball_spotlight: bool = True,
         show_hud: bool = True,
         playback_speed: float = 1.0,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
         **_ignored_legacy: Any,
     ) -> Path:
         """
         Render ONLY the single smooth `ball_box` around the basketball (ZERO individual player boxes)
-        and highlight when a foul occurs inside that box (`whistle_frame_idx`).
+        with a broadcast VAR scoreboard overlay and whistle impact pulse at `whistle_frame_idx`.
         """
         dest_video.parent.mkdir(parents=True, exist_ok=True)
         cap = cv2.VideoCapture(str(source_video))
@@ -605,6 +693,7 @@ class AIRefereeEngine:
 
         start_f = max(0, int(round(start_sec * fps))) if start_sec > 0.0 else 0
         end_f = int(round(end_sec * fps)) if (end_sec > start_sec and end_sec > 0.0) else track_result.total_frames
+        total_span = max(1, end_f - start_f)
 
         scale = max(0.55, min(1.35, even_w / 1280.0))
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -617,10 +706,12 @@ class AIRefereeEngine:
         cv2.circle(circle_mask_u8, (spot_r, spot_r), spot_r, 255, -1)
         circle_mask_bool = circle_mask_u8 > 0
 
-        hud_x, hud_y = int(16 * scale), int(16 * scale)
-        hud_w = min(even_w - hud_x, int(470 * scale))
-        hud_h = min(even_h - hud_y, int(225 * scale))
-        hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (16, 18, 24), dtype=np.uint8)
+        hud_x, hud_y = int(18 * scale), int(18 * scale)
+        hud_w = min(even_w - hud_x - 4, int(484 * scale))
+        hud_h = min(even_h - hud_y - 4, int(236 * scale))
+        hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (14, 17, 26), dtype=np.uint8)
+        hud_hdr_h = min(hud_h, max(1, int(32 * scale)))
+        hud_bg[:hud_hdr_h, :] = (22, 27, 42)
 
         f_idx = 0
         while True:
@@ -638,8 +729,16 @@ class AIRefereeEngine:
             if frame.shape[1] != even_w or frame.shape[0] != even_h:
                 frame = frame[:even_h, :even_w].copy()
 
+            if progress_callback is not None and (f_idx - start_f) % 45 == 0:
+                try:
+                    frac = 0.76 + 0.22 * min(1.0, (f_idx - start_f) / float(total_span))
+                    progress_callback(frac, f"Encoding Broadcast VAR HUD ({f_idx - start_f}/{total_span} frames)...")
+                except Exception:
+                    pass
+
             ft = tracks[min(f_idx, n_tracked - 1)]
             is_foul_active = (predicted_class_id != 0) and (f_idx >= max(0, whistle_frame_idx - 2))
+            whistle_delta = f_idx - whistle_frame_idx
             active_cls = predicted_class_id if is_foul_active else 0
             box_color = CLASS_BGR_COLORS[active_cls]
             bx_i, by_i = int(round(ft.ball_xy[0])), int(round(ft.ball_xy[1]))
@@ -682,7 +781,7 @@ class AIRefereeEngine:
                             frame,
                             (int(round(p_prev[0])), int(round(p_prev[1]))),
                             (int(round(p_curr[0])), int(round(p_curr[1]))),
-                            (25, 175, 255),
+                            (25, 185, 255),
                             thickness,
                             cv2.LINE_AA,
                         )
@@ -693,11 +792,19 @@ class AIRefereeEngine:
 
             # 2. Single Smooth Bounding Box Around the Ball (`ft.ball_box`) — NO Player Boxes!
             if show_ball_box:
-                box_thick = max(2, int(round((4 if is_foul_active else 2) * scale)))
-                cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick)
+                # Expanding whistle pulse bracket right at `whistle_frame_idx` for unmistakable visual impact
+                if predicted_class_id != 0 and -1 <= whistle_delta <= 14:
+                    pad_p = int(round((4 + whistle_delta * 1.6) * scale))
+                    px1, py1 = max(0, ix1 - pad_p), max(0, iy1 - pad_p)
+                    px2, py2 = min(even_w - 1, ix2 + pad_p), min(even_h - 1, iy2 + pad_p)
+                    p_thick = max(1, int(round((3.0 - 0.16 * max(0, whistle_delta)) * scale)))
+                    cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, p_thick, cv2.LINE_AA)
+
+                box_thick = max(2, int(round((3.5 if is_foul_active else 2) * scale)))
+                cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick, cv2.LINE_AA)
 
                 corner_len = max(12, int(round(0.14 * (ix2 - ix1))))
-                c_thick = max(3, int(round((5 if is_foul_active else 3) * scale)))
+                c_thick = max(3, int(round((5 if is_foul_active else 3.5) * scale)))
                 for (cx, cy), (dx, dy) in (
                     ((ix1, iy1), (1, 1)),
                     ((ix2, iy1), (-1, 1)),
@@ -708,123 +815,140 @@ class AIRefereeEngine:
                     cv2.line(frame, (cx, cy), (cx, cy + dy * corner_len), box_color, c_thick, cv2.LINE_AA)
 
                 if predicted_class_id != 0 and not is_foul_active:
-                    badge_txt = "BALL BOX | WATCHING CONTACT"
+                    badge_txt = "BALL BOX  |  MONITORING CONTACT"
                 else:
                     badge_txt = _BALL_BOX_BADGES[active_cls]
 
-                (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.50 * scale, max(1, int(round(2 * scale))))
-                by_top = max(th + 10, iy1)
-                bx_right = min(even_w - 2, ix1 + tw + 14)
-                cv2.rectangle(frame, (ix1, by_top - th - 10), (bx_right, by_top), box_color, -1)
+                (tw, th), _ = cv2.getTextSize(badge_txt, font, 0.48 * scale, max(1, int(round(1.8 * scale))))
+                by_top = max(th + 12, iy1)
+                bx_right = min(even_w - 2, ix1 + tw + 16)
+                cv2.rectangle(frame, (ix1, by_top - th - 11), (bx_right, by_top), box_color, -1)
                 cv2.putText(
                     frame,
                     badge_txt,
-                    (ix1 + 7, by_top - 6),
+                    (ix1 + 8, by_top - 6),
                     font,
-                    0.50 * scale,
+                    0.48 * scale,
                     (255, 255, 255),
-                    max(1, int(round(2 * scale))),
+                    max(1, int(round(1.8 * scale))),
                     cv2.LINE_AA,
                 )
 
-            # 3. Broadcast AI Referee HUD (sub-ROI alpha blend instead of full-frame copy)
+            # 3. Broadcast VAR Scoreboard HUD (sub-ROI alpha blend)
             if show_hud and hud_w > 10 and hud_h > 10:
                 hud_roi = frame[hud_y : hud_y + hud_h, hud_x : hud_x + hud_w]
-                cv2.addWeighted(hud_bg, 0.82, hud_roi, 0.18, 0, dst=hud_roi)
-                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), box_color, 2)
+                cv2.addWeighted(hud_bg, 0.86, hud_roi, 0.14, 0, dst=hud_roi)
+                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (58, 70, 96), 1)
+                accent_w = max(4, int(round(5 * scale)))
+                cv2.rectangle(frame, (hud_x, hud_y), (hud_x + accent_w, hud_y + hud_h), box_color, -1)
 
-                prof_tag = f"AI REFEREE [{self.backbone_arch.upper()} | {self.profile.name.upper()}]"
+                pad_l = hud_x + accent_w + int(12 * scale)
+                prof_tag = f"AI REFEREE VAR  |  {self.backbone_arch.upper()} ({self.profile.name.upper()})"
                 cv2.putText(
                     frame,
                     prof_tag,
-                    (hud_x + int(12 * scale), hud_y + int(22 * scale)),
+                    (pad_l, hud_y + int(21 * scale)),
                     font,
-                    0.45 * scale,
-                    (190, 205, 225),
+                    0.43 * scale,
+                    (195, 210, 235),
+                    1,
+                    cv2.LINE_AA,
+                )
+                time_badge = f"t = {ft.timestamp_sec:05.2f}s"
+                (tb_w, _), _ = cv2.getTextSize(time_badge, font, 0.42 * scale, 1)
+                cv2.putText(
+                    frame,
+                    time_badge,
+                    (hud_x + hud_w - tb_w - int(12 * scale), hud_y + int(21 * scale)),
+                    font,
+                    0.42 * scale,
+                    (130, 225, 255),
                     1,
                     cv2.LINE_AA,
                 )
 
                 zone_line = (
-                    f"BALL BOX: {track_result.ball_box_side}px  |  "
-                    f"BODIES IN BOX: {ft.bodies_in_box}  |  CONTACT: {ft.contact_score:.2f}"
+                    f"BOX: {track_result.ball_box_side}px   |   "
+                    f"PLAYERS IN BOX: {ft.bodies_in_box}   |   CONTACT: {ft.contact_score:.2f}"
                 )
                 cv2.putText(
                     frame,
-                    zone_line[:56],
-                    (hud_x + int(12 * scale), hud_y + int(43 * scale)),
+                    zone_line[:58],
+                    (pad_l, hud_y + int(48 * scale)),
                     font,
-                    0.44 * scale,
-                    (130, 220, 255),
+                    0.43 * scale,
+                    (135, 215, 250),
                     1,
                     cv2.LINE_AA,
                 )
 
                 if predicted_class_id == 0:
-                    ruling_headline = "NO FOUL IN BALL BOX (Legal Play)"
+                    ruling_headline = "CALL: NO FOUL (LEGAL ON-BALL GUARDING)"
                 elif is_foul_active:
-                    ruling_headline = f"FOUL IN BOX @ {whistle_frame_idx / fps:.2f}s: {CLASS_DISPLAY_NAMES[predicted_class_id]}"
+                    ruling_headline = f"WHISTLE @ {whistle_frame_idx / fps:.2f}s: {CLASS_DISPLAY_NAMES[predicted_class_id]}"
                 else:
-                    ruling_headline = f"WATCHING BALL BOX (Whistle @ {whistle_frame_idx / fps:.2f}s)"
+                    ruling_headline = f"TRACKING PLAY  (Whistle @ {whistle_frame_idx / fps:.2f}s)"
 
                 cv2.putText(
                     frame,
-                    ruling_headline[:48],
-                    (hud_x + int(12 * scale), hud_y + int(68 * scale)),
+                    ruling_headline[:50],
+                    (pad_l, hud_y + int(74 * scale)),
                     font,
-                    0.49 * scale,
+                    0.48 * scale,
                     CLASS_BGR_COLORS[predicted_class_id if is_foul_active else 0],
-                    max(1, int(round(2 * scale))),
+                    max(1, int(round(1.9 * scale))),
                     cv2.LINE_AA,
                 )
 
                 bar_labels = [
-                    ("No Foul", probabilities.get("no_foul", 0.0), CLASS_BGR_COLORS[0]),
-                    ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1]),
-                    ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2]),
+                    ("No Foul", probabilities.get("no_foul", 0.0), CLASS_BGR_COLORS[0], 0),
+                    ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1], 1),
+                    ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2], 2),
                 ]
-                for row_i, (lbl, p_val, b_col) in enumerate(bar_labels):
-                    ry = hud_y + int((96 + row_i * 28) * scale)
+                bx_start = pad_l + int(146 * scale)
+                bx_max_w = max(40, hud_x + hud_w - bx_start - int(14 * scale))
+                for row_i, (lbl, p_val, b_col, c_idx) in enumerate(bar_labels):
+                    ry = hud_y + int((103 + row_i * 28) * scale)
+                    is_win = c_idx == predicted_class_id
                     cv2.putText(
                         frame,
                         f"{lbl:<8} {p_val * 100:5.1f}%",
-                        (hud_x + int(12 * scale), ry),
+                        (pad_l, ry),
                         font,
-                        0.46 * scale,
-                        (235, 235, 240),
-                        1,
+                        0.45 * scale,
+                        (255, 255, 255) if is_win else (195, 202, 216),
+                        max(1, int(round((1.7 if is_win else 1.0) * scale))),
                         cv2.LINE_AA,
                     )
-                    bx_start = hud_x + int(162 * scale)
-                    bx_max_w = int(275 * scale)
-                    cv2.rectangle(
-                        frame,
-                        (bx_start, ry - int(11 * scale)),
-                        (bx_start + bx_max_w, ry + int(3 * scale)),
-                        (55, 60, 72),
-                        -1,
-                    )
+                    bar_top = ry - int(11 * scale)
+                    bar_bot = ry + int(3 * scale)
+                    cv2.rectangle(frame, (bx_start, bar_top), (bx_start + bx_max_w, bar_bot), (42, 48, 64), -1)
                     fill_w = int(round(bx_max_w * float(np.clip(p_val, 0.0, 1.0))))
                     if fill_w > 0:
-                        cv2.rectangle(
-                            frame,
-                            (bx_start, ry - int(11 * scale)),
-                            (bx_start + fill_w, ry + int(3 * scale)),
-                            b_col,
-                            -1,
-                        )
+                        cv2.rectangle(frame, (bx_start, bar_top), (bx_start + fill_w, bar_bot), b_col, -1)
+                    if is_win:
+                        cv2.rectangle(frame, (bx_start, bar_top), (bx_start + bx_max_w, bar_bot), b_col, 1)
+
+                # Mini live contact intensity meter + lock source footer
+                c_bar_y = hud_y + int(186 * scale)
+                c_bar_w = hud_w - (pad_l - hud_x) - int(14 * scale)
+                cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_bar_w, c_bar_y + max(3, int(5 * scale))), (40, 46, 62), -1)
+                c_fill = int(round(c_bar_w * float(np.clip(ft.contact_score, 0.0, 1.0))))
+                if c_fill > 0:
+                    c_col = (55, 75, 245) if ft.contact_score >= 0.55 else (235, 195, 50)
+                    cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_fill, c_bar_y + max(3, int(5 * scale))), c_col, -1)
 
                 telem_txt = (
-                    f"Ball Lock: {ft.ball_source.upper()} | Whistle Frame: {whistle_frame_idx} | "
-                    f"t={ft.timestamp_sec:.2f}s"
+                    f"Lock: {ft.ball_source.upper()}  |  Frame {f_idx}/{max(1, end_f)}  |  "
+                    f"Whistle Frame: {whistle_frame_idx}"
                 )
                 cv2.putText(
                     frame,
                     telem_txt,
-                    (hud_x + int(12 * scale), hud_y + int(206 * scale)),
+                    (pad_l, hud_y + int(216 * scale)),
                     font,
-                    0.43 * scale,
-                    (175, 190, 205),
+                    0.41 * scale,
+                    (165, 180, 202),
                     1,
                     cv2.LINE_AA,
                 )
@@ -834,7 +958,7 @@ class AIRefereeEngine:
 
         cap.release()
         writer.release()
-        if not is_native_h264:
+        if not is_native_h264 or (dest_video.exists() and dest_video.stat().st_size < 1024):
             _remux_h264_for_browsers(dest_video)
         logger.info("Rendered annotated Ball-Box AI Referee video -> %s", dest_video)
         return dest_video

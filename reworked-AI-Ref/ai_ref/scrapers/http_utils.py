@@ -6,10 +6,11 @@ import csv
 import json
 import logging
 import re
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 try:
     import requests
@@ -82,7 +83,7 @@ class _StdlibSession:
         url: str,
         headers: Optional[Dict[str, str]] = None,
         params: Optional[Dict[str, Any]] = None,
-        timeout: int = 20,
+        timeout: Union[int, float, Tuple[float, float]] = 15,
         stream: bool = False,
     ) -> _StdlibResponse:
         if params:
@@ -91,7 +92,8 @@ class _StdlibSession:
         clean_headers = dict(headers or {})
         clean_headers.pop("Accept-Encoding", None)
         req = urllib.request.Request(url, headers=clean_headers, method="GET")
-        resp = urllib.request.urlopen(req, timeout=timeout)
+        eff_timeout = float(timeout[1] if isinstance(timeout, tuple) else timeout)
+        resp = urllib.request.urlopen(req, timeout=eff_timeout)
         status = getattr(resp, "status", 200)
         if stream:
             return _StdlibResponse(status, b"", stream_handle=resp)
@@ -100,7 +102,7 @@ class _StdlibSession:
         return _StdlibResponse(status, payload)
 
 
-def build_http_session(retries: int = 2, backoff_factor: float = 0.3, pool_maxsize: int = 32) -> Any:
+def build_http_session(retries: int = 1, backoff_factor: float = 0.25, pool_maxsize: int = 24) -> Any:
     """Create a retry-enabled keep-alive HTTP session."""
     if not HAS_REQUESTS or requests is None:
         return _StdlibSession()
@@ -135,10 +137,11 @@ def download_video_file(
     session: Any,
     mp4_url: str,
     dest_path: Path,
-    timeout: int = 25,
+    timeout: int = 12,
     min_bytes: int = 10_240,
+    max_wall_sec: float = 25.0,
 ) -> bool:
-    """Atomically stream-download an MP4 video clip to `dest_path` if not already cached."""
+    """Atomically stream-download an MP4 video clip with strict connect/read AND total wall-clock deadlines."""
     if dest_path.exists() and dest_path.stat().st_size >= min_bytes:
         return True
     if not mp4_url:
@@ -150,12 +153,16 @@ def download_video_file(
     if "_1280x720.mp4" in mp4_url:
         urls_to_try.append(mp4_url.replace("_1280x720.mp4", "_320x180.mp4"))
 
+    req_timeout = (min(5.0, float(timeout)), float(timeout))
     for cand_url in urls_to_try:
+        t0 = time.monotonic()
         try:
-            with session.get(cand_url, headers=OFFICIAL_NBA_HEADERS, stream=True, timeout=timeout) as resp:
+            with session.get(cand_url, headers=OFFICIAL_NBA_HEADERS, stream=True, timeout=req_timeout) as resp:
                 resp.raise_for_status()
                 with open(part_path, "wb") as handle:
-                    for chunk in resp.iter_content(chunk_size=524288):
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if (time.monotonic() - t0) > max_wall_sec:
+                            raise TimeoutError(f"Exceeded {max_wall_sec:.0f}s wall-clock limit for {cand_url}")
                         if chunk:
                             handle.write(chunk)
             if part_path.exists() and part_path.stat().st_size >= min_bytes:

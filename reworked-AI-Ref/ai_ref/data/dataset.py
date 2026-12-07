@@ -551,8 +551,11 @@ def build_dataloaders(
 
     # Compact `uint8` batches are 4x smaller (~38 MB), making `pin_memory=True` safe even on 12.7 GB Colab T4!
     pin = bool(torch.cuda.is_available() and (high_ram or use_u8 or cached_embeddings is not None))
-    use_persist = num_workers > 0
-    extra_dl: Dict[str, Any] = {"prefetch_factor": 3} if num_workers > 0 else {}
+    extra_dl: Dict[str, Any] = {}
+    if num_workers > 0:
+        extra_dl["prefetch_factor"] = 2
+        extra_dl["timeout"] = 60
+        extra_dl["multiprocessing_context"] = "spawn"
 
     train_loader = DataLoader(
         train_ds,
@@ -560,7 +563,7 @@ def build_dataloaders(
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin,
-        persistent_workers=use_persist,
+        persistent_workers=False,
         **extra_dl,
     )
     val_loader = DataLoader(
@@ -569,7 +572,7 @@ def build_dataloaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin,
-        persistent_workers=use_persist,
+        persistent_workers=False,
         **extra_dl,
     )
     return train_loader, val_loader, class_weights
