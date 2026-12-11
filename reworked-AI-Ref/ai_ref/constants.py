@@ -22,6 +22,12 @@ EMBEDDING_CACHE_PATH: Path = TUBES_DIR / "backbone_embeddings_cache.pt"
 UNIFIED_METADATA_CSV: Path = METADATA_DIR / "onball_plays.csv"
 L2M_METADATA_CSV: Path = METADATA_DIR / "l2m_onball.csv"
 REPLAY_METADATA_CSV: Path = METADATA_DIR / "replay_onball.csv"
+TEST_METADATA_CSV: Path = METADATA_DIR / "test_onball.csv"
+
+# Default Whistle Sensitivity & Calibration Bounds (centered around 0.65)
+DEFAULT_WHISTLE_SENSITIVITY: float = 0.65
+MIN_WHISTLE_SENSITIVITY: float = 0.25
+MAX_WHISTLE_SENSITIVITY: float = 0.95
 
 # Fine-tuned Basketball Broadcast YOLOv11s Detector (12 basketball classes: ball_vis_*, player-in-possession, referee, rim)
 BASKETBALL_YOLO_HF_URL: str = (

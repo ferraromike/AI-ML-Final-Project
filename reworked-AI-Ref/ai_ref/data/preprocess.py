@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import gc
+import hashlib
 import json
 import logging
 import re
 import shutil
 import sys
 import threading
-import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -25,6 +26,7 @@ from ai_ref.constants import (
     RAW_DIR,
     ROLE_KINEMATIC_DIM,
     TEST_DIR,
+    TEST_METADATA_CSV,
     TUBES_DIR,
     UNIFIED_METADATA_CSV,
     ensure_data_directories,
@@ -32,21 +34,40 @@ from ai_ref.constants import (
 )
 from ai_ref.data.drive_cache import save_tubes_to_drive_tar
 from ai_ref.profiles import HardwareProfile, release_gpu_memory
-from ai_ref.scrapers.unified_builder import build_unified_onball_dataset, load_metadata_csv
+from ai_ref.scrapers.unified_builder import (
+    build_unified_onball_dataset,
+    interleave_recent_class_and_source,
+    load_metadata_csv,
+)
 from ai_ref.tracking.ball_tracker import BallCentricTracker, DecodedClipScan, decode_video_scan_frames
 
 logger = logging.getLogger("ai_ref.data.preprocess")
 
 
 def get_isolated_test_stems(test_dir: Path = TEST_DIR) -> Set[str]:
-    """Return video stems inside `data/test/` to enforce zero train/test data leakage."""
-    resolved = resolve_path(test_dir)
-    if not resolved.exists():
-        return set()
+    """Return video stems inside `data/test/` and `test_onball.csv` to enforce zero train/test data leakage."""
     stems: Set[str] = set()
-    for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
-        for f in resolved.glob(ext):
-            stems.add(f.stem)
+    resolved = resolve_path(test_dir)
+    if resolved.exists():
+        for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
+            for f in resolved.glob(ext):
+                stems.add(f.stem)
+    test_csv = resolve_path(TEST_METADATA_CSV)
+    if test_csv.exists():
+        try:
+            with open(test_csv, "r", encoding="utf-8-sig") as handle:
+                for row in csv.DictReader(handle):
+                    pid = str(row.get("play_id") or "").strip()
+                    vp = str(row.get("video_path") or "").strip()
+                    mu = str(row.get("mp4_url") or "").strip()
+                    if pid:
+                        stems.add(pid)
+                    if vp:
+                        stems.add(Path(vp).stem)
+                    if mu:
+                        stems.add(Path(mu.split("?")[0]).stem)
+        except Exception:
+            pass
     return stems
 
 
@@ -305,7 +326,12 @@ def add_labeled_clip_for_tuning(
         elif no_foul_sec is not None and float(no_foul_sec) >= 0.0:
             resolved_nofoul_f = int(np.clip(int(round(float(no_foul_sec) * fps)), 0, max_valid_f))
 
-        base_play_id = f"user_{cls_name}_{vpath.stem[:16]}_{uuid.uuid4().hex[:6]}"
+        sig_blob = (
+            f"{vpath.name}:{vpath.stat().st_size}:{cls_id}:{round(start_sec, 2)}:{round(end_sec, 2)}:"
+            f"{resolved_foul_f}:{resolved_nofoul_f}"
+        ).encode("utf-8")
+        det_sig = hashlib.blake2b(sig_blob, digest_size=3).hexdigest()
+        base_play_id = f"user_{cls_name}_{vpath.stem[:16]}_{det_sig}"
         manifest_updates: Dict[str, Dict[str, Any]] = {}
         saved_tubes_count = 0
         negative_saved = False
@@ -411,7 +437,11 @@ def add_labeled_clip_for_tuning(
 
                 if include_neg and resolved_nofoul_f is not None:
                     neg_rgb, neg_kin = extracted[-1]
-                    neg_pid = f"user_no_foul_{vpath.stem[:14]}_{uuid.uuid4().hex[:6]}"
+                    neg_sig = hashlib.blake2b(
+                        f"{vpath.name}:{vpath.stat().st_size}:neg:{resolved_nofoul_f}".encode("utf-8"),
+                        digest_size=3,
+                    ).hexdigest()
+                    neg_pid = f"user_no_foul_{vpath.stem[:14]}_{neg_sig}"
                     neg_fname = f"{neg_pid}.pt"
                     ft_neg = track_res.frame_tracks[min(int(resolved_nofoul_f), len(track_res.frame_tracks) - 1)]
                     neg_payload = {
@@ -681,23 +711,9 @@ def preprocess_onball_videos(
             row_copy["_resolved_video"] = vpath
             candidates.append(row_copy)
 
+    candidates = interleave_recent_class_and_source(candidates)
     if max_clips > 0 and len(candidates) > max_clips:
-        buckets: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
-        for row_c in candidates:
-            cid_c = int(row_c.get("class_id", 0))
-            buckets.setdefault(cid_c, []).append(row_c)
-        balanced_cands: List[Dict[str, Any]] = []
-        max_b = max((len(v) for v in buckets.values()), default=0)
-        for idx_b in range(max_b):
-            for cid_k in (2, 1, 0):
-                b_list = buckets.get(cid_k, [])
-                if idx_b < len(b_list):
-                    balanced_cands.append(b_list[idx_b])
-                    if len(balanced_cands) >= max_clips:
-                        break
-            if len(balanced_cands) >= max_clips:
-                break
-        candidates = balanced_cands
+        candidates = candidates[:max_clips]
 
     if not candidates:
         if synthetic_if_empty:

@@ -16,6 +16,7 @@ from ai_ref.constants import (
     PROJECT_ROOT,
     REPLAY_METADATA_CSV,
     TEST_DIR,
+    TEST_METADATA_CSV,
     TUBES_DIR,
     UNIFIED_METADATA_COLUMNS,
     UNIFIED_METADATA_CSV,
@@ -27,21 +28,87 @@ from ai_ref.scrapers.http_utils import (
     download_video_file,
     write_rows_to_csv,
 )
-from ai_ref.scrapers.l2m_scraper import scrape_l2m_onball_metadata
+from ai_ref.scrapers.l2m_scraper import chronological_nba_game_key, scrape_l2m_onball_metadata
 from ai_ref.scrapers.replay_scraper import scrape_replay_onball_metadata
 
 logger = logging.getLogger("ai_ref.scrapers.unified")
 
 
 def _get_test_stems() -> Set[str]:
-    resolved = resolve_path(TEST_DIR)
-    if not resolved.exists():
-        return set()
     stems: Set[str] = set()
-    for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
-        for f in resolved.glob(ext):
-            stems.add(f.stem)
+    resolved = resolve_path(TEST_DIR)
+    if resolved.exists():
+        for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
+            for f in resolved.glob(ext):
+                stems.add(f.stem)
+    test_csv = resolve_path(TEST_METADATA_CSV)
+    if test_csv.exists():
+        try:
+            with open(test_csv, "r", encoding="utf-8-sig") as handle:
+                for row in csv.DictReader(handle):
+                    pid = str(row.get("play_id") or "").strip()
+                    vpath = str(row.get("video_path") or "").strip()
+                    mp4_u = str(row.get("mp4_url") or "").strip()
+                    if pid:
+                        stems.add(pid)
+                    if vpath:
+                        stems.add(Path(vpath).stem)
+                    if mp4_u:
+                        stems.add(Path(mp4_u.split("?")[0]).stem)
+        except Exception:
+            pass
     return stems
+
+
+def interleave_recent_class_and_source(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Order plays strictly newest-first (`2026-27` most recent games first) within each
+    `(class_id, source)` bucket, then round-robin interleave across classes `(2, 1, 0)` AND
+    sources `("replay_archive", "l2m")` so both Replay multi-angle challenges and L2M live-play
+    clips are balanced in every finite download/training slice.
+    """
+    buckets: Dict[tuple[int, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        cid = int(r.get("class_id", 0))
+        src_raw = str(r.get("source") or "other").strip().lower()
+        src_key = "replay_archive" if "replay" in src_raw else ("l2m" if "l2m" in src_raw else "other")
+        buckets.setdefault((cid, src_key), []).append(r)
+
+    for b_rows in buckets.values():
+        b_rows.sort(
+            key=lambda it: (
+                1 if str(it.get("mp4_url") or "").strip() else 0,
+                *chronological_nba_game_key(
+                    str(it.get("game_id") or ""),
+                    str(it.get("season") or ""),
+                    str(it.get("play_id") or ""),
+                ),
+            ),
+            reverse=True,
+        )
+
+    per_class: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
+    for cid in (0, 1, 2):
+        rep_b = buckets.get((cid, "replay_archive"), [])
+        l2m_b = buckets.get((cid, "l2m"), [])
+        oth_b = buckets.get((cid, "other"), [])
+        max_s = max(len(rep_b), len(l2m_b), len(oth_b))
+        for idx in range(max_s):
+            if idx < len(rep_b):
+                per_class[cid].append(rep_b[idx])
+            if idx < len(l2m_b):
+                per_class[cid].append(l2m_b[idx])
+            if idx < len(oth_b):
+                per_class[cid].append(oth_b[idx])
+
+    interleaved: List[Dict[str, Any]] = []
+    max_c = max((len(v) for v in per_class.values()), default=0)
+    for idx in range(max_c):
+        for cid in (2, 1, 0):
+            c_list = per_class[cid]
+            if idx < len(c_list):
+                interleaved.append(c_list[idx])
+    return interleaved
 
 
 def load_metadata_csv(csv_path: Path = UNIFIED_METADATA_CSV) -> List[Dict[str, Any]]:
@@ -156,19 +223,7 @@ def download_dataset_videos(
         if url or (dest.exists() and dest.stat().st_size >= 10_240):
             usable_rows.append(r)
 
-    by_class: Dict[int, List[Dict[str, Any]]] = {0: [], 1: [], 2: []}
-    for r in usable_rows:
-        cid = int(r.get("class_id", 0))
-        by_class.setdefault(cid, []).append(r)
-
-    interleaved: List[Dict[str, Any]] = []
-    max_len = max((len(v) for v in by_class.values()), default=0)
-    for i in range(max_len):
-        for cid in (0, 1, 2):
-            bucket = by_class.get(cid, [])
-            if i < len(bucket):
-                interleaved.append(bucket[i])
-
+    interleaved = interleave_recent_class_and_source(usable_rows)
     targets = interleaved[:max_clips] if max_clips > 0 else interleaved
     if not targets:
         return 0
@@ -290,10 +345,9 @@ def build_unified_onball_dataset(
             workers=workers,
         )
 
-    merged: List[Dict[str, Any]] = []
+    raw_deduped: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
     test_stems = _get_test_stems()
-    # Put rows with direct CDN `mp4_url` first so Colab downloads succeed immediately
     ordered_candidates = [
         *live_replay_rows,
         *live_l2m_rows,
@@ -302,10 +356,12 @@ def build_unified_onball_dataset(
     ]
     for row in ordered_candidates:
         pid = str(row["play_id"])
-        if pid not in seen_ids and pid not in test_stems:
+        url_stem = Path(str(row.get("mp4_url") or "").split("?")[0]).stem if row.get("mp4_url") else ""
+        if pid not in seen_ids and pid not in test_stems and (not url_stem or url_stem not in test_stems):
             seen_ids.add(pid)
-            merged.append(row)
+            raw_deduped.append(row)
 
+    merged = interleave_recent_class_and_source(raw_deduped)
     if merged:
         write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, merged)
 

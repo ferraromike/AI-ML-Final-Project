@@ -2,11 +2,11 @@
 
 ## 1. Instant Startup + Two Official NBA Ground-Truth Sources
 
-`reworked-AI-Ref` combines an **out-of-the-box pre-seeded manifest** (`data/metadata/onball_plays.csv`, `1,051` verified on-ball plays) with live scrapers for two complementary NBA officiating portals:
+`reworked-AI-Ref` combines an **out-of-the-box pre-seeded manifest** (`data/metadata/onball_plays.csv`, `8,710` verified on-ball plays through Dec 2026) with live scrapers for two complementary NBA officiating portals and an isolated held-out benchmark (`data/metadata/test_onball.csv`):
 
 | Source | Module | Endpoints / Files | Why It Matters |
 | :--- | :--- | :--- | :--- |
-| **Pre-Seeded On-Ball Manifest** | `ai_ref/scrapers/unified_builder.py` | `data/metadata/onball_plays.csv` (`610` Replay CDN URLs + `441` L2M Shooting Fouls) | Eliminates multi-minute WordPress HTML scraping on Google Colab; starts parallel CDN MP4 downloads in `< 0.1s` with strict test-set stem exclusion. |
+| **Pre-Seeded On-Ball Manifest** | `ai_ref/scrapers/unified_builder.py` | `data/metadata/onball_plays.csv` (`6,195` Replay CDN URLs + `2,517` L2M CDN URLs -> `8,710` deduplicated plays; `1,468` `2026-27` plays) | Eliminates multi-minute WordPress HTML scraping on Google Colab; interleaves newest `2026-27` Replay & L2M plays across all 3 classes in `< 0.1s` with strict `data/test/` + `test_onball.csv` exclusion. |
 | **NBA Official Replay Archive** | `ai_ref/scrapers/replay_scraper.py` | `official.nba.com/wp-json/api/v1/query_replay_feed` + Bulk WordPress RSS `/archive/feed/` + Replay CDN (`1280x720` w/ SD fallback) | Multi-angle HD Coach's Challenge clips with definitive Replay Center rulings (`STANDS`, `OVERTURNED TO NO FOUL`, `OVERTURNED TO OFFENSIVE FOUL`). Primary source of verified **Offensive Fouls** and multi-view VARS bags. |
 | **NBA Last Two Minute (L2M) Reports** | `ai_ref/scrapers/l2m_scraper.py` | `official.nba.com/l2m/json/{game_id}.json` (UTF-8 BOM-safe) + HTML fallback + Referee Clips CDN | Play-by-play late-game officiating audits grading every contested drive/shot as `CC`, `INC`, `CNC`, or `IC`. Rich source of **Correct Non-Calls (`CNC`)** and **Uncalled Fouls (`INC`)**. |
 

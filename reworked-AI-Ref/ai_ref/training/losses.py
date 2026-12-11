@@ -21,8 +21,8 @@ class MultiClassFocalLoss(nn.Module):
     def __init__(
         self,
         class_weights: Optional[torch.Tensor] = None,
-        gamma: float = 1.5,
-        label_smoothing: float = 0.05,
+        gamma: float = 1.35,
+        label_smoothing: float = 0.07,
     ) -> None:
         super().__init__()
         if class_weights is not None:
@@ -75,7 +75,7 @@ def compute_whistle_frame_loss(
     """
     Soft Gaussian KL temporal supervision over per-frame whistle logits `(B, V, T)`:
       - On foul views (`whistle_targets >= 0`), pulls the frame-attention peak onto the exact
-        foul/whistle frame (`sigma = 1.05` for user-pinned whistle frames, `1.50` for heuristic priors).
+        foul/whistle frame (`sigma = 0.85` for user-pinned whistle frames, `1.50` for heuristic priors).
       - On non-foul views (`whistle_targets < 0`), gently regularizes toward a flat uniform temporal
         distribution so legal-contact / non-foul windows suppress sharp whistle spikes.
     """
@@ -102,7 +102,7 @@ def compute_whistle_frame_loss(
     t_star = wtgt.clamp(min=0, max=t_len - 1).float().unsqueeze(-1)
     sigma = torch.where(
         ww >= 2.0,
-        torch.full_like(ww, 1.05),
+        torch.full_like(ww, 0.85),
         torch.full_like(ww, 1.50),
     ).unsqueeze(-1)
 

@@ -385,6 +385,12 @@ class BallCentricR2Plus1DReferee(nn.Module):
         valid_flat_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encode flattened views into `(fused_feats: (N, D_fused), frame_logits: (N, T))`."""
+        def _run_backbone_safe(v_in: torch.Tensor) -> torch.Tensor:
+            if not self.training and v_in.device.type == "mps" and v_in.shape[-1] >= 160 and v_in.shape[0] > 4:
+                parts = [self.backbone(v_in[i : i + 4]) for i in range(0, v_in.shape[0], 4)]
+                return torch.cat(parts, dim=0)
+            return self.backbone(v_in)
+
         n_total = x_flat.shape[0]
         if x_flat.ndim == 5:
             t_len = x_flat.shape[2]
@@ -392,7 +398,7 @@ class BallCentricR2Plus1DReferee(nn.Module):
                 valid_idx = torch.nonzero(valid_flat_mask, as_tuple=False).squeeze(-1)
                 if valid_idx.numel() == 0:
                     valid_idx = torch.zeros((1,), dtype=torch.long, device=x_flat.device)
-                vis_valid = self.backbone(x_flat.index_select(0, valid_idx))
+                vis_valid = _run_backbone_safe(x_flat.index_select(0, valid_idx))
                 vis_feats = torch.zeros(
                     (n_total, self.vis_dim),
                     dtype=vis_valid.dtype,
@@ -400,7 +406,7 @@ class BallCentricR2Plus1DReferee(nn.Module):
                 )
                 vis_feats.index_copy_(0, valid_idx, vis_valid)
             else:
-                vis_feats = self.backbone(x_flat)
+                vis_feats = _run_backbone_safe(x_flat)
         elif x_flat.ndim == 2 and x_flat.shape[-1] == self.vis_dim:
             vis_feats = x_flat
             t_len = rk_flat.shape[1] if (rk_flat is not None and rk_flat.ndim >= 2) else DEFAULT_TUBE_FRAMES
@@ -428,6 +434,12 @@ class BallCentricR2Plus1DReferee(nn.Module):
                     )
                     rk = torch.cat([rk, pad], dim=-1)
             role_feats, frame_scores = self.role_encoder.forward_with_frame_scores(rk)
+            if self.training and x_flat.ndim == 5 and n_total > 0:
+                # Modality + channel dropout during live RGB video training prevents unfrozen 3D visual
+                # layers from overfitting arena pixels and drowning out 192-D Role+Pose physics
+                drop_vis = torch.rand((n_total, 1), device=vis_feats.device) < 0.12
+                vis_feats = torch.where(drop_vis, torch.zeros_like(vis_feats), vis_feats)
+                vis_feats = torch.nn.functional.dropout(vis_feats, p=0.15, training=True)
             return torch.cat([vis_feats, role_feats], dim=-1), frame_scores
 
         zero_frames = torch.zeros((n_total, t_len), dtype=torch.float32, device=vis_feats.device)

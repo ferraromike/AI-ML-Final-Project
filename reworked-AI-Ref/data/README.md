@@ -3,9 +3,10 @@
 ## Subdirectories
 
 - **`metadata/`**:
-  - `onball_plays.csv`: Pre-seeded & deduplicated master manifest (`1,051` verified on-ball plays across Replay Archive + L2M Reports; `610` direct HD NBA CDN URLs ready for instant Colab download).
-  - `replay_onball.csv`: Filtered on-ball Coach's Challenge plays from the NBA Official Replay Archive.
-  - `l2m_onball.csv`: Filtered on-ball foul plays from NBA Last Two Minute (L2M) reports.
+  - `onball_plays.csv`: Pre-seeded, chronologically ordered & multi-source interleaved master manifest (`8,710` verified on-ball plays across 8 NBA Replay Archive seasons + multi-season L2M Reports through Dec 2026, including `629` Offensive Fouls and `1,468` `2026-27` plays).
+  - `replay_onball.csv`: Filtered on-ball Coach's Challenge plays (`6,195` training plays) from the NBA Official Replay Archive (`2019-20`..`2026-27`).
+  - `l2m_onball.csv`: Filtered on-ball foul plays (`2,517` training plays with resolved CDN `.mp4` streams) from NBA Last Two Minute (L2M) reports.
+  - `test_onball.csv`: Official NBA ground-truth rulings for held-out `data/test/` clips (spanning recent `2026-27` Replay Archive and L2M plays across all 3 classes).
 - **`raw/{no_foul,defensive_foul,offensive_foul}/`**:
   - Downloaded broadcast and Replay Center `.mp4` clips organized by their 3-class ground-truth label (gitignored).
 - **`tubes/`**:

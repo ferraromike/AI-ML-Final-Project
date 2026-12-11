@@ -55,10 +55,10 @@ $$
 pooling $\mathbf{z}_b = \sum_{v=1}^V \alpha_{b,v}\mathbf{z}_{b,v}$ into `RefereeDecisionHead`. When $V = 1$, $\alpha_{b,1} \equiv 1$, guaranteeing exact equivalence between single-view and multi-view execution.
 
 ### 3.3 Damped Class-Balanced Focal Loss & Temperature Calibration
-Play-grouped DataLoaders (`OnBallPlayBagDataset`, `shuffle=True` with zero duplicate oversampling) minimize damped Class-Balanced Multi-Class Focal Loss ($\gamma = 1.5, \epsilon = 0.05$, $w_c \propto (N / (3 n_c))^{0.60}$):
+Play-grouped DataLoaders (`OnBallPlayBagDataset`, `shuffle=True` with zero duplicate oversampling) minimize damped Class-Balanced Multi-Class Focal Loss ($\gamma = 1.35, \epsilon = 0.07$, $w_c \propto (N / (3 n_c))^{0.60}$) with per-view VARS auxiliary supervision and training-time visual modality dropout ($p = 0.12$):
 
 $$
 \mathcal{L}_{\text{focal}}(\mathbf{u}, y) = - \sum_{c=0}^{2} w_c \, \tilde{y}_c \, (1 - p_c)^\gamma \log(p_c)
 $$
 
-Post-training temperature scaling $T^* \in [0.65, 2.15]$ minimizes class-balanced validation NLL, and at inference `whistle_frame_idx` locks onto the peak contact frame inside the highest-attended VARS window.
+Post-training temperature scaling $T^* \in [0.65, 3.45]$ minimizes class-balanced validation NLL + Brier score. At inference, Whistle Sensitivity defaults to `0.65` (`[0.25, 0.95]`) with smooth asymmetric log-odds & hierarchical threshold scaling around `0.65`, and `whistle_frame_idx` locks onto the peak foul frame inside the highest-attended VARS window.

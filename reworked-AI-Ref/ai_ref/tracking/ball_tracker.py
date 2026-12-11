@@ -937,9 +937,9 @@ class BallCentricTracker:
         ball_box_side = int(
             round(
                 np.clip(
-                    1.75 * median_bh * eff_scale,
-                    0.24 * min_dim,
-                    0.75 * min_dim,
+                    1.84 * median_bh * eff_scale,
+                    0.25 * min_dim,
+                    0.76 * min_dim,
                 )
             )
         )
@@ -1561,12 +1561,16 @@ class BallCentricTracker:
                 shot_s, shot_e = s, e
                 break
 
+        peak_c = float(track_result.frame_tracks[min(peak, n_frames - 1)].contact_score)
+        min_offset_contact = max(0.08, 0.28 * peak_c)
         for mult in (-1, 1, -2, 2):
             if len(centers) >= k:
                 break
             cand = int(np.clip(peak + mult * delta, shot_s, shot_e))
             if cand not in centers:
-                centers.append(cand)
+                cand_c = float(track_result.frame_tracks[min(cand, n_frames - 1)].contact_score)
+                if len(centers) < 2 or cand_c >= min_offset_contact:
+                    centers.append(cand)
         return sorted(centers)
 
     def _compute_window_indices(
@@ -1574,7 +1578,7 @@ class BallCentricTracker:
         track_result: VideoTrackingResult,
         center_frame: Optional[int] = None,
         tube_frames: Optional[int] = None,
-        window_duration_sec: float = 1.25,
+        window_duration_sec: float = 1.40,
     ) -> np.ndarray:
         t_len = tube_frames or self.profile.tube_frames
         c_idx = track_result.peak_frame_idx if center_frame is None else int(center_frame)
@@ -1601,7 +1605,7 @@ class BallCentricTracker:
         center_frame: int,
         tube_frames: Optional[int] = None,
         tube_size: Optional[int] = None,
-        window_duration_sec: float = 1.25,
+        window_duration_sec: float = 1.40,
     ) -> Tuple[List[np.ndarray], np.ndarray]:
         """Fallback RAM cropper preserving backward compatibility."""
         spatial = tube_size or self.profile.tube_size
@@ -1756,7 +1760,7 @@ class BallCentricTracker:
         center_frames: Sequence[int],
         tube_frames: Optional[int] = None,
         tube_size: Optional[int] = None,
-        window_duration_sec: float = 1.25,
+        window_duration_sec: float = 1.40,
         run_pose: bool = True,
     ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         """
@@ -1869,7 +1873,7 @@ class BallCentricTracker:
         center_frame: Optional[int] = None,
         tube_frames: Optional[int] = None,
         tube_size: Optional[int] = None,
-        window_duration_sec: float = 1.25,
+        window_duration_sec: float = 1.40,
         run_pose: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Crop 1:1 from `track_result.frame_tracks[i].ball_box` so model input == visible Ball Box!"""
@@ -1891,7 +1895,7 @@ class BallCentricTracker:
         center_frame: Optional[int] = None,
         tube_frames: Optional[int] = None,
         tube_size: Optional[int] = None,
-        window_duration_sec: float = 1.25,
+        window_duration_sec: float = 1.40,
     ) -> torch.Tensor:
         rgb_tensor, _ = self.extract_tube_and_role_pose(
             video_path=video_path,

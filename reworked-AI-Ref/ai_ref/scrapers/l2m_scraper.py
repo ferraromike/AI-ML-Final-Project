@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import html
 import logging
 import re
@@ -214,18 +215,56 @@ def _infer_season_from_game_id(game_id: str) -> str:
     return ""
 
 
+def chronological_nba_game_key(game_id: str, season: str = "", tie_id: str = "") -> Tuple[str, str, int, str, str]:
+    """
+    Sort key ordering NBA games strictly newest-season & most-recent-game first:
+      - `0022601215` (2026-27 Reg/Cup) sorts ABOVE `0042500407` (2025-26 Playoffs), avoiding raw
+        game-type prefix (`004`/`005` > `002`) inversion across seasons.
+    """
+    gid = normalize_game_id(game_id)
+    yr_str = gid[3:5] if (len(gid) == 10 and gid[3:5].isdigit()) else "00"
+    eff_season = season or _infer_season_from_game_id(gid)
+    gtype = int(gid[2]) if (len(gid) == 10 and gid[2].isdigit()) else 0
+    stage_rank = {4: 3, 5: 2, 2: 1, 3: 1, 1: 0}.get(gtype, 0)
+    gnum = gid[5:] if len(gid) == 10 else gid
+    return (eff_season, yr_str, stage_rank, gnum, str(tie_id))
+
+
+def _load_existing_l2m_cache(csv_path: Optional[Path]) -> Tuple[Dict[str, str], Dict[str, Dict[str, Any]]]:
+    url_by_pid: Dict[str, str] = {}
+    rows_by_pid: Dict[str, Dict[str, Any]] = {}
+    if csv_path is None or not csv_path.exists():
+        return url_by_pid, rows_by_pid
+    try:
+        with open(csv_path, "r", encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                pid = str(row.get("play_id") or "").strip()
+                if not pid:
+                    continue
+                row["class_id"] = int(row.get("class_id", 0) or 0)
+                rows_by_pid[pid] = row
+                mp4 = str(row.get("mp4_url") or "").strip()
+                if mp4:
+                    url_by_pid[pid] = mp4
+    except Exception:
+        pass
+    return url_by_pid, rows_by_pid
+
+
 def scrape_l2m_onball_metadata(
-    max_games: int = 300,
+    max_games: int = 350,
     include_archive: bool = True,
     resolve_videos: bool = True,
-    max_resolved_clips: int = 1200,
+    max_resolved_clips: int = 2400,
     workers: int = 12,
     output_csv: Optional[Path] = L2M_METADATA_CSV,
+    reuse_existing_cache: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Scrape multi-season NBA L2M reports concurrently, keep strictly ON-BALL foul plays,
-    and resolve direct CDN `.mp4` streams.
+    prioritize the newest season/games & scarce Offensive Fouls, and resolve direct CDN `.mp4` streams.
     """
+    cached_urls, cached_rows = _load_existing_l2m_cache(output_csv if reuse_existing_cache else None)
     session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(16, workers * 2))
     urls = list(DEFAULT_L2M_INDEX_URLS if include_archive else DEFAULT_L2M_INDEX_URLS[:4])
     game_ids = discover_l2m_game_ids(session, index_urls=urls, max_games=max_games)
@@ -237,7 +276,7 @@ def scrape_l2m_onball_metadata(
             gfuts = [gpool.submit(_fetch_game_l2m_entries, session, g) for g in game_ids]
             for fut in as_completed(gfuts):
                 fetched_games.append(fut.result())
-        fetched_games.sort(key=lambda item: item[0], reverse=True)
+        fetched_games.sort(key=lambda item: chronological_nba_game_key(item[0]), reverse=True)
 
     pending: List[Dict[str, Any]] = []
     seen_play_ids: Set[str] = set()
@@ -361,7 +400,8 @@ def scrape_l2m_onball_metadata(
     collected: List[Dict[str, Any]] = []
     if resolve_videos and ordered_pending:
         def _resolve_row(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            mp4 = _resolve_l2m_mp4_url(session, str(item["game_id"]), str(item["_video_ref"]))
+            pid_k = str(item["play_id"])
+            mp4 = cached_urls.get(pid_k) or _resolve_l2m_mp4_url(session, str(item["game_id"]), str(item["_video_ref"]))
             if not mp4:
                 return None
             out = dict(item)
@@ -393,12 +433,30 @@ def scrape_l2m_onball_metadata(
                     collected.append(res_row)
         if max_resolved_clips > 0:
             collected = collected[:max_resolved_clips]
-        collected.sort(key=lambda r: str(r["play_id"]), reverse=True)
     else:
         for item in ordered_pending:
             out = dict(item)
             out.pop("_video_ref", None)
+            if out["play_id"] in cached_urls and not out.get("mp4_url"):
+                out["mp4_url"] = cached_urls[str(out["play_id"])]
             collected.append(out)
+
+    # Preserve previously verified L2M plays from disk so partial/delta scrapes only grow the manifest
+    if cached_rows:
+        seen_out = {str(r["play_id"]) for r in collected}
+        for pid_old, row_old in cached_rows.items():
+            if pid_old not in seen_out and (not resolve_videos or row_old.get("mp4_url")):
+                collected.append(dict(row_old))
+                seen_out.add(pid_old)
+
+    collected.sort(
+        key=lambda r: chronological_nba_game_key(
+            str(r.get("game_id") or ""),
+            str(r.get("season") or ""),
+            str(r.get("play_id") or ""),
+        ),
+        reverse=True,
+    )
 
     if output_csv is not None:
         write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, collected)

@@ -23,9 +23,13 @@ from ai_ref.constants import (
     CLASS_DISPLAY_NAMES,
     CLASS_NAMES,
     DEFAULT_CHECKPOINT_PATH,
+    DEFAULT_WHISTLE_SENSITIVITY,
     ID_TO_CLASS,
     LOCAL_LITE_CHECKPOINT_PATH,
+    MAX_WHISTLE_SENSITIVITY,
+    MIN_WHISTLE_SENSITIVITY,
     TEST_DIR,
+    TEST_METADATA_CSV,
     WEIGHTS_DIR,
     ensure_data_directories,
     resolve_path,
@@ -251,6 +255,55 @@ def _remux_h264_for_browsers(mp4_path: Path) -> None:
         tmp_h264.unlink(missing_ok=True)
 
 
+def apply_whistle_calibration(
+    base_probs: np.ndarray,
+    foul_sensitivity: float = DEFAULT_WHISTLE_SENSITIVITY,
+    charge_block_bias: float = 0.0,
+) -> Tuple[np.ndarray, int, float]:
+    """
+    Smoothly recalibrate 3-class probabilities and ruling around `DEFAULT_WHISTLE_SENSITIVITY` (0.65):
+      - Maps `[0.25, 0.95]` asymmetrically around `0.65` (`u in [-1.0, +1.0]`, `u = 0` at `0.65`)
+        so tightening (`0.65 -> 0.95`) and loosening (`0.65 -> 0.25`) each span full dynamic range.
+      - Modulates foul-vs-legal odds via `exp(1.30 * u + 0.12)` so all 3 probability bars scale
+        smoothly and monotonically with zero discontinuity, while shifting Def <-> Off via `charge_block_bias`.
+      - Applies hierarchical foul threshold `clip(0.50 - 0.16 * u, 0.28, 0.74)` (`0.50` at `0.65`).
+    """
+    probs = np.clip(np.asarray(base_probs, dtype=np.float64).copy(), 1e-5, None)
+    probs = probs / float(probs.sum())
+
+    if abs(charge_block_bias) > 1e-4:
+        shift = float(np.clip(charge_block_bias, -0.45, 0.45)) * float(probs[1] + probs[2]) * 0.5
+        probs[2] = max(1e-4, probs[2] + shift)
+        probs[1] = max(1e-4, probs[1] - shift)
+        probs = probs / float(probs.sum())
+
+    s = float(np.clip(foul_sensitivity, 0.20, 0.95))
+    anchor = DEFAULT_WHISTLE_SENSITIVITY
+    if s <= anchor:
+        u = (s - anchor) / max(1e-4, anchor - MIN_WHISTLE_SENSITIVITY)
+    else:
+        u = (s - anchor) / max(1e-4, MAX_WHISTLE_SENSITIVITY - anchor)
+    u = float(np.clip(u, -1.15, 1.0))
+
+    foul_gain = float(np.exp(1.35 * u + 0.08))
+    probs[1] *= foul_gain
+    probs[2] *= foul_gain
+    probs = np.clip(probs, 1e-5, None)
+    probs = probs / float(probs.sum())
+
+    foul_prob_total = float(probs[1] + probs[2])
+    top_foul_prob = float(max(probs[1], probs[2]))
+    foul_threshold = float(np.clip(0.52 - 0.16 * u, 0.30, 0.74))
+    max_nofoul_lead = float(np.clip(0.06 + 0.08 * u, -0.02, 0.16))
+
+    if foul_prob_total >= foul_threshold and (top_foul_prob + max_nofoul_lead) >= float(probs[0]):
+        pred_id = 1 if probs[1] >= probs[2] else 2
+    else:
+        pred_id = 0
+
+    return probs, pred_id, foul_threshold
+
+
 class AIRefereeEngine:
     """
     Pure Single Ball-Box Referee Engine (`Basketball-YOLO11s` + `Swin3D-S` + `YOLOv11-Pose` + VARS Attention):
@@ -346,13 +399,23 @@ class AIRefereeEngine:
             eff_temp = float(torch.clamp(self.model.temperature.float(), min=0.25, max=5.0).item())
         return torch.softmax(raw_logits.float() / eff_temp, dim=-1).cpu().numpy()
 
+    def _resolve_eval_tube_size(self) -> int:
+        """
+        Match checkpoint's trained spatial tube resolution (e.g. `224` for Colab Swin3D-S) on GPU/MPS
+        accelerators to avoid Swin3D shifted-window relative-position bias distortion at `112px`.
+        """
+        trained_sz = int(self.model_meta.get("tube_size_trained") or 0)
+        if trained_sz >= 112 and self._exec_device != "cpu":
+            return trained_sz
+        return int(self.profile.tube_size)
+
     @torch.no_grad()
     def evaluate_video(
         self,
         video_path: str | Path,
         render_annotated: bool = True,
         output_video_path: Optional[str | Path] = None,
-        foul_sensitivity: float = 0.50,
+        foul_sensitivity: float = DEFAULT_WHISTLE_SENSITIVITY,
         charge_block_bias: float = 0.0,
         temperature_override: Optional[float] = None,
         start_sec: float = 0.0,
@@ -379,7 +442,8 @@ class AIRefereeEngine:
             raise FileNotFoundError(f"Video clip not found: {vpath}")
 
         cache_key = self._make_clip_cache_key(vpath, start_sec, end_sec, ball_box_scale)
-        use_tta = self.profile.name == "colab-t4"
+        eval_tube_size = self._resolve_eval_tube_size()
+        use_tta = (self.profile.name == "colab-t4") or (self._exec_device in ("cuda", "mps"))
         use_vars = bool(self.model_meta.get("use_vars_multiview", False))
         use_amp = bool(self.profile.amp_fp16 and self._exec_device.startswith("cuda"))
         amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
@@ -399,7 +463,7 @@ class AIRefereeEngine:
             if cached["mode"] == "vars":
                 avg_probs = (
                     (0.54 * probs_batch[0] + 0.46 * probs_batch[1])
-                    if (use_tta and probs_batch.shape[0] == 2)
+                    if probs_batch.shape[0] == 2
                     else probs_batch[0].copy()
                 )
             else:
@@ -421,7 +485,7 @@ class AIRefereeEngine:
                 track_result=track_res,
                 center_frames=centers,
                 tube_frames=self.profile.tube_frames,
-                tube_size=self.profile.tube_size,
+                tube_size=eval_tube_size,
                 run_pose=True,
             )
 
@@ -433,7 +497,7 @@ class AIRefereeEngine:
             for c_idx, (raw_tube, role_kin) in zip(centers, extracted_windows):
                 norm_t = normalize_rgb_tube(
                     raw_tube,
-                    target_size=self.profile.tube_size,
+                    target_size=eval_tube_size,
                     backbone_arch=self.backbone_arch,
                 )
                 norm_views.append(norm_t)
@@ -464,10 +528,20 @@ class AIRefereeEngine:
                         )
                     )
 
-                raw_logits = logits_out.float().cpu()
-                attn_np = attn_out.float().cpu().numpy()
+                vars_logits_cpu = logits_out.float().cpu()
+                attn_cpu = attn_out.float().cpu()
                 pv_cpu = pv_logits_out.float().cpu()
                 fprobs_all = torch.softmax(frame_logits_out.float(), dim=-1).cpu().numpy()
+
+                # Contact-prior-gated view logit fusion so decisive high-contact windows dominate off-peak views
+                cp_t = torch.tensor(contact_priors, dtype=torch.float32)
+                cp_rel = cp_t / torch.clamp(cp_t.max(), min=1e-5)
+                gated_vw = attn_cpu * (0.35 + 0.65 * cp_rel.unsqueeze(0))
+                gated_vw = gated_vw / torch.clamp(gated_vw.sum(dim=-1, keepdim=True), min=1e-6)
+                contact_pooled_logits = (gated_vw.unsqueeze(-1) * pv_cpu).sum(dim=1)
+                raw_logits = 0.68 * vars_logits_cpu + 0.32 * contact_pooled_logits
+                attn_np = gated_vw.numpy()
+
                 probs_np = self._logits_to_probs(raw_logits, temperature_override)
                 if use_tta and probs_np.shape[0] == 2:
                     avg_probs = 0.54 * probs_np[0] + 0.46 * probs_np[1]
@@ -564,25 +638,11 @@ class AIRefereeEngine:
         cal_temp = round(float(torch.clamp(self.model.temperature.float(), min=0.25, max=5.0).item()), 4)
         raw_logits_list = [[round(float(v), 4) for v in row] for row in raw_logits.tolist()]
 
-        if abs(charge_block_bias) > 1e-4:
-            shift = float(np.clip(charge_block_bias, -0.40, 0.40)) * float(avg_probs[1] + avg_probs[2]) * 0.5
-            avg_probs[2] = max(1e-4, avg_probs[2] + shift)
-            avg_probs[1] = max(1e-4, avg_probs[1] - shift)
-
-        avg_probs = np.clip(avg_probs, 1e-5, None)
-        avg_probs = avg_probs / float(avg_probs.sum())
-
-        foul_prob_total = float(avg_probs[1] + avg_probs[2])
-        foul_threshold = float(np.clip(1.0 - foul_sensitivity, 0.18, 0.82))
-        if abs(foul_sensitivity - 0.50) < 1e-4 and is_ckpt_loaded:
-            # Respect calibrated 3-class argmax when user leaves sensitivity at neutral 0.50
-            pred_id = int(np.argmax(avg_probs))
-        elif foul_prob_total >= foul_threshold and max(avg_probs[1], avg_probs[2]) >= 0.22:
-            pred_id = 1 if avg_probs[1] >= avg_probs[2] else 2
-        else:
-            pred_id = int(np.argmax(avg_probs))
-            if pred_id in (1, 2) and foul_prob_total < foul_threshold:
-                pred_id = 0
+        avg_probs, pred_id, _ = apply_whistle_calibration(
+            base_unbiased,
+            foul_sensitivity=foul_sensitivity,
+            charge_block_bias=charge_block_bias,
+        )
 
         # Select decisive whistle window + exact temporal whistle frame using neural foul & frame attention
         per_view_probs = self._logits_to_probs(per_view_logits, temperature_override)
@@ -1074,9 +1134,12 @@ def evaluate_test_directory(
     profile: HardwareProfile,
     test_dir: Path = TEST_DIR,
     checkpoint_path: Optional[Path] = None,
-    foul_sensitivity: float = 0.50,
+    foul_sensitivity: float = DEFAULT_WHISTLE_SENSITIVITY,
     ball_box_scale: float = 1.0,
+    render_annotated: bool = True,
 ) -> List[Dict[str, Any]]:
+    import csv
+
     resolved_dir = resolve_path(test_dir)
     if not resolved_dir.exists():
         return []
@@ -1089,16 +1152,51 @@ def evaluate_test_directory(
         logger.warning("No video clips found in %s", resolved_dir)
         return []
 
+    gt_by_stem: Dict[str, Dict[str, Any]] = {}
+    if TEST_METADATA_CSV.exists():
+        try:
+            with open(TEST_METADATA_CSV, "r", encoding="utf-8-sig") as handle:
+                for row in csv.DictReader(handle):
+                    pid = str(row.get("play_id") or "").strip()
+                    vstem = Path(str(row.get("video_path") or "")).stem
+                    if pid:
+                        gt_by_stem[pid] = row
+                    if vstem:
+                        gt_by_stem[vstem] = row
+        except Exception:
+            pass
+
     engine = AIRefereeEngine(profile=profile, checkpoint_path=checkpoint_path)
     results: List[Dict[str, Any]] = []
+    correct_cnt = 0
+    labeled_cnt = 0
     for clip in clips:
         ruling = engine.evaluate_video(
             clip,
-            render_annotated=True,
+            render_annotated=render_annotated,
             foul_sensitivity=foul_sensitivity,
             ball_box_scale=ball_box_scale,
         )
-        results.append(ruling.to_dict())
+        r_dict = ruling.to_dict()
+        gt_row = gt_by_stem.get(clip.stem)
+        if gt_row is not None and str(gt_row.get("class_id", "")).strip().isdigit():
+            true_cid = int(gt_row["class_id"])
+            r_dict["ground_truth_class_id"] = true_cid
+            r_dict["ground_truth_class_name"] = ID_TO_CLASS.get(true_cid, str(gt_row.get("class_name") or ""))
+            r_dict["correct"] = bool(ruling.predicted_class_id == true_cid)
+            labeled_cnt += 1
+            if r_dict["correct"]:
+                correct_cnt += 1
+        results.append(r_dict)
+
+    if labeled_cnt > 0:
+        logger.info(
+            "Held-Out Test Accuracy: %d / %d (%.1f%%) at whistle_sensitivity=%.2f",
+            correct_cnt,
+            labeled_cnt,
+            100.0 * correct_cnt / labeled_cnt,
+            foul_sensitivity,
+        )
 
     summary_json = ANNOTATED_DIR / "test_rulings.json"
     summary_json.parent.mkdir(parents=True, exist_ok=True)

@@ -401,9 +401,12 @@ class OnBallPlayBagDataset(Dataset):
         role_tensor = harmonize_role_kinematics(payload.get("role_kinematics"))
         w_tgt, w_weight = _extract_whistle_supervision(payload, role_tensor, label)
         if self.cached_embeddings is not None and play_id in self.cached_embeddings:
+            emb = self.cached_embeddings[play_id].float()
             if self.augment:
                 role_tensor = (role_tensor + 0.015 * torch.randn_like(role_tensor)).clamp(-2.0, 2.5)
-            return self.cached_embeddings[play_id].float(), role_tensor, w_tgt, w_weight
+                emb_std = emb.std().clamp(min=0.05)
+                emb = emb + 0.04 * emb_std * torch.randn_like(emb)
+            return emb, role_tensor, w_tgt, w_weight
 
         raw_tube: torch.Tensor = payload["rgb_tube"]
         if self.return_uint8_for_gpu:
@@ -517,19 +520,30 @@ def stratified_train_val_split(
     return train_files, val_files
 
 
-def compute_class_weights(labels: Sequence[int]) -> torch.Tensor:
+def compute_class_weights(
+    labels: Sequence[int],
+    play_ids: Optional[Sequence[str]] = None,
+) -> torch.Tensor:
     """
-    Compute damped inverse-frequency class weights (`power = 0.60`) for Focal Loss.
-    Paired with standard `shuffle=True` DataLoaders (NOT duplicate `WeightedRandomSampler`),
-    this balances gradients without the squared minority-class false-positive collapse.
+    Compute damped inverse-frequency class weights (`power = 0.65`) for Focal Loss.
+    Accounts for `2.5x` user-play `sample_weights` when `play_ids` are provided so user-uploaded
+    clips prioritize those plays within their class without skewing global 3-class priors.
     """
-    counts = Counter(int(y) for y in labels)
-    total = max(1, len(labels))
+    eff_counts: Dict[int, float] = {c: 0.0 for c in range(NUM_CLASSES)}
+    if play_ids is not None and len(play_ids) == len(labels):
+        for y, pid in zip(labels, play_ids):
+            w_s = 2.50 if str(pid).startswith("user_") else 1.0
+            eff_counts[int(y)] = eff_counts.get(int(y), 0.0) + w_s
+    else:
+        for y in labels:
+            eff_counts[int(y)] = eff_counts.get(int(y), 0.0) + 1.0
+
+    total = max(1.0, sum(eff_counts.values()))
     weights = []
     for c in range(NUM_CLASSES):
-        cnt = counts.get(c, 0)
-        raw_w = ((total / (NUM_CLASSES * cnt)) ** 0.60) if cnt > 0 else 1.0
-        weights.append(float(np.clip(raw_w, 0.60, 2.20)))
+        cnt = eff_counts.get(c, 0.0)
+        raw_w = ((total / (NUM_CLASSES * cnt)) ** 0.65) if cnt > 0.0 else 1.0
+        weights.append(float(np.clip(raw_w, 0.55, 2.20)))
     w_tensor = torch.tensor(weights, dtype=torch.float32)
     return w_tensor / w_tensor.mean()
 
@@ -574,6 +588,7 @@ def build_dataloaders(
             return_whistle_meta=return_whistle_meta,
         )
         train_labels = train_ds.labels  # type: ignore[attr-defined]
+        train_pids = getattr(train_ds, "play_ids", None)
     else:
         train_ds = OnBallActionTubeDataset(
             train_files,
@@ -594,8 +609,9 @@ def build_dataloaders(
             return_uint8_for_gpu=use_u8,
         )
         train_labels = train_ds.labels  # type: ignore[attr-defined]
+        train_pids = None
 
-    class_weights = compute_class_weights(train_labels)
+    class_weights = compute_class_weights(train_labels, play_ids=train_pids if return_whistle_meta else None)
 
     # Compact `uint8` batches are 4x smaller (~38 MB), making `pin_memory=True` safe even on 12.7 GB Colab T4!
     pin = bool(torch.cuda.is_available() and (high_ram or use_u8 or cached_embeddings is not None))

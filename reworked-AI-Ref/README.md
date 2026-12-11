@@ -12,9 +12,10 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
 3. **Pretrained `Swin3D-S` (`49.8M`) + VARS Multi-View Gated Attention Pooling**:
    - Inspired by **VARS (`SoccerNet-MVFoul`, Held et al., CVPRW)**, aggregates multiple replay camera angles or temporal windows per play via **Gated Multi-View Attention** while executing the 3D backbone only on unmasked views (`x[view_mask]`) to save T4 VRAM.
    - Trained with `shuffle=True` play-level bags + damped Class-Balanced Focal Loss (eliminating squared oversampling collapse) and calibrated temperature scaling.
-4. **2-Tab AI Referee Studio Web App (`app.py`)**:
-   - **Tab 1 (`Live Play Review & VAR Desk`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity, Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, **use the Frame-by-Frame Slider to pin exact Foul / Whistle and No-Foul frames**, and save labeled plays to your tuning set.
-   - **Tab 2 (`Model Studio & Fine-Tuner`)**: Expand a balanced multi-hundred-play **Real NBA Base Dataset** from `onball_plays.csv` + `data/raw/`, warm-start fine-tune with `L2-SP` + Whistle Frame Gaussian KL loss (`frozen_cached` finishes in seconds locally!), and hot-reload checkpoints into Tab 1.
+4. **2-Tab AI Referee Studio Web App (`app.py` — Async Python Tornado + Zero-Build HTML5/CSS3/ES6 JS & `<canvas>`, optional Gradio fallback)**:
+   - **Web Framework**: Non-blocking **Python Tornado** HTTP/REST server (`512 MB` upload buffer, byte-range MP4 `<video>` streaming, BLAKE2b upload/tracking caches, background thread-pool GPU execution, Colab iframe proxy) serving a self-contained **Vanilla HTML5 + CSS3 + ES6 JavaScript + HTML5 `<canvas>` Single-Page App** with zero Node/Webpack build steps (plus an optional `gradio.Blocks` public-tunnel mode via `--gradio` / `--share`).
+   - **Tab 1 (`Live Play Review & VAR Desk`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity (default `0.65` with `< 0.5 ms` client-side odds & threshold scaling across `[0.25, 0.95]`), Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, **use the Frame-by-Frame Slider to pin exact Foul / Whistle and No-Foul frames**, and save labeled plays to your tuning set in `< 1 s`.
+   - **Tab 2 (`Model Studio & Fine-Tuner`)**: Expand a balanced multi-hundred-play **Real NBA Base Dataset** from `onball_plays.csv` (`6,195` Replay + `2,517` L2M -> `8,710` deduplicated plays) + `data/raw/`, warm-start fine-tune with `L2-SP` + Whistle Frame Gaussian KL loss (`frozen_cached` finishes in `~3–6 s` locally!), and hot-reload checkpoints into Tab 1.
 
 > **Full Technical Architecture, Model Implementation Details, Web Framework Specs & Bibliography**: See the root **[`../README.md`](../README.md)**.
 
@@ -25,7 +26,7 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
 ```mermaid
 flowchart TD
     subgraph S1["Stage 1: Pre-Seeded On-Ball Manifest + Live NBA Scrapers"]
-        SEED["Pre-Seeded onball_plays.csv<br/>(8,033 Verified On-Ball Plays Ready Instantly)"]
+        SEED["Pre-Seeded onball_plays.csv<br/>(8,710 Verified On-Ball Plays Ready Instantly)"]
         A1["NBA Official Replay Archive<br/>(8 Seasons 2019-27 + Bulk RSS)"]
         A2["NBA Last Two Minute (L2M) Reports<br/>(UTF-8 BOM-Safe JSON + CDN)"]
         F["Strict Two-Gate On-Ball Filter<br/>(0: No Foul | 1: Defensive Foul | 2: Offensive Foul)"]
@@ -88,7 +89,7 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 ### A. Train Full-Scale Weights on Google Colab (Normal-RAM T4 Ready)
 1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
-   - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,033` verified on-ball plays**, **`7,944` unique direct CDN URLs**, including `617` Offensive Fouls) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced clips (`3,200` on High-RAM).
+   - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,710` verified on-ball plays** across all 8 Replay Archive seasons + multi-season L2M reports through Dec 2026, including `629` Offensive Fouls and `1,468` `2026-27` plays) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced & Replay/L2M-interleaved clips (`3,200` on High-RAM).
    - Archives extracted tubes to Google Drive (`onball_tubes_v3_fullscale.tar`) and downloads full-precision `best_ai_ref.pt` (plus compact `best_ai_ref_local_lite.pt`).
 
 ### B. Run Locally via Web Studio or CLI

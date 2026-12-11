@@ -21,7 +21,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from ai_ref.constants import NUM_CLASSES, ROLE_KINEMATIC_DIM, TUBES_DIR, WEIGHTS_DIR  # noqa: E402
+from ai_ref.constants import (  # noqa: E402
+    DEFAULT_WHISTLE_SENSITIVITY,
+    NUM_CLASSES,
+    ROLE_KINEMATIC_DIM,
+    TUBES_DIR,
+    WEIGHTS_DIR,
+)
 from ai_ref.data.dataset import (  # noqa: E402
     OnBallPlayBagDataset,
     gpu_prepare_video_batch,
@@ -35,7 +41,7 @@ from ai_ref.data.preprocess import (  # noqa: E402
     get_tubes_dataset_stats,
     preprocess_onball_videos,
 )
-from ai_ref.inference.referee import AIRefereeEngine  # noqa: E402
+from ai_ref.inference.referee import AIRefereeEngine, apply_whistle_calibration  # noqa: E402
 from ai_ref.models.r2plus1d_referee import (  # noqa: E402
     BallCentricR2Plus1DReferee,
     OffenseDefenseRoleEncoder,
@@ -43,10 +49,12 @@ from ai_ref.models.r2plus1d_referee import (  # noqa: E402
     save_referee_checkpoint,
 )
 from ai_ref.profiles import get_hardware_profile  # noqa: E402
+from ai_ref.scrapers.l2m_scraper import chronological_nba_game_key  # noqa: E402
 from ai_ref.scrapers.onball_filter import (  # noqa: E402
     classify_l2m_onball_play,
     classify_replay_onball_play,
 )
+from ai_ref.scrapers.unified_builder import interleave_recent_class_and_source  # noqa: E402
 from ai_ref.tracking.ball_tracker import BallCentricTracker, _compute_single_crop_pose_features  # noqa: E402
 from ai_ref.training.losses import MultiClassFocalLoss, compute_whistle_frame_loss  # noqa: E402
 from ai_ref.training.trainer import calibrate_temperature, train_ai_referee  # noqa: E402
@@ -383,14 +391,49 @@ class TestAIRefereeStudioPipeline(unittest.TestCase):
             clip_mp4 = _write_synthetic_basketball_mp4(Path(tmp) / "cache_test.mp4", num_frames=24)
             lite_prof = get_hardware_profile("local-lite", device_override="cpu", detector_mode="yolo11n")
             eng = AIRefereeEngine(profile=lite_prof)
-            r1 = eng.evaluate_video(clip_mp4, render_annotated=False, foul_sensitivity=0.50)
+            r1 = eng.evaluate_video(clip_mp4, render_annotated=False)
             t0 = time.perf_counter()
-            r2 = eng.evaluate_video(clip_mp4, render_annotated=False, foul_sensitivity=0.70, temperature_override=1.4)
+            r2 = eng.evaluate_video(clip_mp4, render_annotated=False, foul_sensitivity=0.80, temperature_override=1.4)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.assertLess(dt_ms, 50.0)
             self.assertEqual(r1.whistle_frame_idx, r2.whistle_frame_idx)
             cached_tt = eng.get_cached_track_and_peak_tube(clip_mp4)
             self.assertIsNotNone(cached_tt)
+
+    def test_whistle_sensitivity_065_scaling_and_multi_source_interleaving(self) -> None:
+        self.assertAlmostEqual(DEFAULT_WHISTLE_SENSITIVITY, 0.65, places=3)
+
+        # 1. Clear legal guarding play stays NO FOUL at default 0.65 sensitivity
+        p_clean, pred_clean, _ = apply_whistle_calibration(np.array([0.62, 0.22, 0.16]), foul_sensitivity=0.65)
+        self.assertEqual(pred_clean, 0)
+        self.assertAlmostEqual(float(p_clean.sum()), 1.0, places=5)
+
+        # 2. Split-foul collision (57% total foul mass split across Def/Off) calls DEFENSIVE FOUL at 0.65
+        p_split, pred_split, _ = apply_whistle_calibration(np.array([0.43, 0.35, 0.22]), foul_sensitivity=0.65)
+        self.assertEqual(pred_split, 1)
+        self.assertGreater(float(p_split[1] + p_split[2]), 0.50)
+
+        # 3. Monotonic smooth foul-probability scaling across [0.25 .. 0.95] around 0.65
+        foul_totals = []
+        for s_val in (0.25, 0.45, 0.65, 0.80, 0.95):
+            ps, _, _ = apply_whistle_calibration(np.array([0.48, 0.30, 0.22]), foul_sensitivity=s_val)
+            self.assertAlmostEqual(float(ps.sum()), 1.0, places=5)
+            foul_totals.append(float(ps[1] + ps[2]))
+        for idx in range(len(foul_totals) - 1):
+            self.assertLess(foul_totals[idx], foul_totals[idx + 1])
+
+        # 4. Chronological newest-first sorting & Replay/L2M source interleaving
+        self.assertGreater(
+            chronological_nba_game_key("0022601215", "2026-27"),
+            chronological_nba_game_key("0042500407", "2025-26"),
+        )
+        mixed_rows = [
+            {"play_id": "rep_old", "source": "replay_archive", "game_id": "0042500401", "season": "2025-26", "class_id": 1, "mp4_url": "u1"},
+            {"play_id": "rep_new", "source": "replay_archive", "game_id": "0022601230", "season": "2026-27", "class_id": 1, "mp4_url": "u2"},
+            {"play_id": "l2m_new", "source": "l2m", "game_id": "0022601215", "season": "2026-27", "class_id": 1, "mp4_url": "u3"},
+        ]
+        ordered = interleave_recent_class_and_source(mixed_rows)
+        self.assertEqual([r["play_id"] for r in ordered], ["rep_new", "l2m_new", "rep_old"])
 
     def test_frame_slider_whistle_supervision_and_temporal_loss(self) -> None:
         torch.manual_seed(11)

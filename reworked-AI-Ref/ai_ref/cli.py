@@ -10,6 +10,7 @@ from typing import Optional, Sequence
 
 from ai_ref.constants import (
     DEFAULT_CHECKPOINT_PATH,
+    DEFAULT_WHISTLE_SENSITIVITY,
     LOCAL_LITE_CHECKPOINT_PATH,
     TEST_DIR,
     TUBES_DIR,
@@ -96,8 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p_train.add_argument("--init-checkpoint", default=None, help="Optional checkpoint to warm-start fine-tuning.")
-    p_train.add_argument("--focal-gamma", type=float, default=1.5)
-    p_train.add_argument("--dropout", type=float, default=0.35)
+    p_train.add_argument("--focal-gamma", type=float, default=1.35)
+    p_train.add_argument("--dropout", type=float, default=0.40)
     p_train.add_argument("--early-stopping-patience", type=int, default=0, help="Early stopping patience (0 = disabled).")
     p_train.add_argument("--no-pretrained", action="store_true")
     p_train.add_argument("--max-samples", type=int, default=0)
@@ -112,7 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred.add_argument("--checkpoint", default=None, help="Custom .pt checkpoint path.")
     p_pred.add_argument("--output", default=None, help="Custom output annotated MP4 path.")
     p_pred.add_argument("--no-render", action="store_true", help="Return JSON ruling only without rendering MP4.")
-    p_pred.add_argument("--sensitivity", type=float, default=0.50, help="Whistle sensitivity in [0.20, 0.80].")
+    p_pred.add_argument(
+        "--sensitivity",
+        type=float,
+        default=DEFAULT_WHISTLE_SENSITIVITY,
+        help="Whistle sensitivity in [0.25, 0.95] (default: 0.65).",
+    )
     p_pred.add_argument("--charge-block-bias", type=float, default=0.0, help="Shift between Defensive (-) & Offensive (+).")
     p_pred.add_argument("--start-sec", type=float, default=0.0)
     p_pred.add_argument("--end-sec", type=float, default=0.0)

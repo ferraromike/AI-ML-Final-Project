@@ -23,6 +23,9 @@ from ai_ref.constants import (
     ANNOTATED_DIR,
     CLASS_HEX_COLORS,
     CLASS_NAMES,
+    DEFAULT_WHISTLE_SENSITIVITY,
+    MAX_WHISTLE_SENSITIVITY,
+    MIN_WHISTLE_SENSITIVITY,
     PROJECT_ROOT,
     RAW_DIR,
     TEST_DIR,
@@ -490,8 +493,14 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
                                 value=1.0,
                                 label="Export Speed",
                             )
-                        sens_sl = gr.Slider(0.20, 0.80, value=0.50, step=0.05, label="Whistle Sensitivity")
-                        bias_sl = gr.Slider(-0.30, 0.30, value=0.0, step=0.05, label="Charge <-> Block Balance (-Def / +Off)")
+                        sens_sl = gr.Slider(
+                            MIN_WHISTLE_SENSITIVITY,
+                            MAX_WHISTLE_SENSITIVITY,
+                            value=DEFAULT_WHISTLE_SENSITIVITY,
+                            step=0.01,
+                            label="Whistle Sensitivity",
+                        )
+                        bias_sl = gr.Slider(-0.35, 0.35, value=0.0, step=0.05, label="Charge <-> Block Balance (-Def / +Off)")
                         temp_sl = gr.Slider(0.0, 2.50, value=0.0, step=0.10, label="Temperature Override (0 = Calibrated)")
                         box_scale_sl = gr.Slider(0.70, 1.40, value=1.00, step=0.05, label="Ball Box Size Multiplier")
                         with gr.Row():
@@ -535,10 +544,10 @@ def build_gradio_interface(default_checkpoint: Optional[str] = None) -> Any:
                         label="Tuning Scope ('frozen_cached' runs in seconds locally!)",
                     )
                 with gr.Row():
-                    ep_sl = gr.Slider(1, 30, value=8, step=1, label="Epochs")
-                    lr_num = gr.Number(value=0.0003, label="Learning Rate")
-                    gamma_sl = gr.Slider(0.5, 3.0, value=1.5, step=0.25, label="Focal Loss Gamma")
-                    drop_sl = gr.Slider(0.10, 0.60, value=0.35, step=0.05, label="Head Dropout")
+                    ep_sl = gr.Slider(1, 30, value=14, step=1, label="Epochs")
+                    lr_num = gr.Number(value=0.00028, label="Learning Rate")
+                    gamma_sl = gr.Slider(0.5, 3.0, value=1.35, step=0.05, label="Focal Loss Gamma")
+                    drop_sl = gr.Slider(0.10, 0.60, value=0.40, step=0.05, label="Head Dropout")
                 save_txt = gr.Textbox(value="tuned_ai_ref.pt", label="Output Checkpoint Filename (in weights/)")
                 tune_btn = gr.Button("🚀 Start Model Fine-Tuning", variant="primary")
                 tune_json = gr.JSON(label="Best Validation Metrics & Confusion Matrix")
@@ -1032,11 +1041,11 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
               Sliders recalibrate the ruling &amp; 3-class probabilities <b>instantly in real time</b>.
             </div>
 
-            <label>Whistle Sensitivity <span class="val-pill" id="sVal">0.50</span></label>
-            <input type="range" id="sensitivity" min="0.20" max="0.80" step="0.02" value="0.50" oninput="onLiveCalibrationInput()" />
+            <label>Whistle Sensitivity <span class="val-pill" id="sVal">0.65</span></label>
+            <input type="range" id="sensitivity" min="0.25" max="0.95" step="0.01" value="0.65" oninput="onLiveCalibrationInput()" />
 
             <label>Charge &harr; Block Balance (-Def / +Off) <span class="val-pill" id="bVal">0.00</span></label>
-            <input type="range" id="cbBias" min="-0.30" max="0.30" step="0.02" value="0.00" oninput="onLiveCalibrationInput()" />
+            <input type="range" id="cbBias" min="-0.35" max="0.35" step="0.01" value="0.00" oninput="onLiveCalibrationInput()" />
 
             <label>Temperature Override (0 = Calibrated) <span class="val-pill" id="tVal">0.00</span></label>
             <input type="range" id="tempOvr" min="0.00" max="2.50" step="0.05" value="0.00" oninput="onLiveCalibrationInput()" />
@@ -1378,12 +1387,12 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
           </div>
 
           <div class="row2">
-            <div><label>Epochs</label><input type="number" id="tuneEpochs" value="10" min="1" max="50" /></div>
-            <div><label>Learning Rate</label><input type="number" id="tuneLr" value="0.0003" step="0.00005" /></div>
+            <div><label>Epochs</label><input type="number" id="tuneEpochs" value="14" min="1" max="50" /></div>
+            <div><label>Learning Rate</label><input type="number" id="tuneLr" value="0.00028" step="0.00002" /></div>
           </div>
           <div class="row2">
-            <div><label>Focal Loss Gamma</label><input type="number" id="tuneGamma" value="1.5" min="0.5" max="3.5" step="0.25" /></div>
-            <div><label>Head Dropout</label><input type="number" id="tuneDropout" value="0.35" min="0.05" max="0.65" step="0.05" /></div>
+            <div><label>Focal Loss Gamma</label><input type="number" id="tuneGamma" value="1.35" min="0.5" max="3.5" step="0.05" /></div>
+            <div><label>Head Dropout</label><input type="number" id="tuneDropout" value="0.40" min="0.05" max="0.65" step="0.05" /></div>
           </div>
           <label>Output Checkpoint Filename (in weights/)</label>
           <input type="text" id="tuneSaveName" value="tuned_ai_ref.pt" />
@@ -1843,7 +1852,7 @@ function computeRecalibratedDecision(ruling, sens, bias, tempOvr) {
   let probs;
   const rawViews = ruling.raw_view_logits || [];
   if (rawViews.length > 0 && ruling.checkpoint_loaded) {
-    if (rawViews.length === 2 && ruling.profile_used === 'colab-t4') {
+    if (rawViews.length === 2) {
       const p0 = softmax3(rawViews[0], effTemp);
       const p1 = softmax3(rawViews[1], effTemp);
       probs = [0.54 * p0[0] + 0.46 * p1[0], 0.54 * p0[1] + 0.46 * p1[1], 0.54 * p0[2] + 0.46 * p1[2]];
@@ -1867,25 +1876,41 @@ function computeRecalibratedDecision(ruling, sens, bias, tempOvr) {
     probs = [rawP[0] / s, rawP[1] / s, rawP[2] / s];
   }
 
+  probs = probs.map(p => Math.max(1e-5, p));
+  let pSum = probs[0] + probs[1] + probs[2];
+  probs = [probs[0] / pSum, probs[1] / pSum, probs[2] / pSum];
+
   if (Math.abs(bias) > 1e-4) {
-    const shift = Math.max(-0.40, Math.min(0.40, bias)) * (probs[1] + probs[2]) * 0.5;
+    const shift = Math.max(-0.45, Math.min(0.45, bias)) * (probs[1] + probs[2]) * 0.5;
     probs[2] = Math.max(1e-4, probs[2] + shift);
     probs[1] = Math.max(1e-4, probs[1] - shift);
+    pSum = probs[0] + probs[1] + probs[2];
+    probs = [probs[0] / pSum, probs[1] / pSum, probs[2] / pSum];
   }
+
+  const sClamped = Math.max(0.20, Math.min(0.95, sens));
+  const anchor = 0.65;
+  const rawU = (sClamped <= anchor)
+    ? ((sClamped - anchor) / 0.40)
+    : ((sClamped - anchor) / 0.30);
+  const u = Math.max(-1.15, Math.min(1.0, rawU));
+
+  const foulGain = Math.exp(1.35 * u + 0.08);
+  probs[1] *= foulGain;
+  probs[2] *= foulGain;
   probs = probs.map(p => Math.max(1e-5, p));
-  const pSum = probs[0] + probs[1] + probs[2];
+  pSum = probs[0] + probs[1] + probs[2];
   probs = [probs[0] / pSum, probs[1] / pSum, probs[2] / pSum];
 
   const foulTotal = probs[1] + probs[2];
-  const foulThresh = Math.max(0.18, Math.min(0.82, 1.0 - sens));
+  const topFoulProb = Math.max(probs[1], probs[2]);
+  const foulThresh = Math.max(0.30, Math.min(0.74, 0.52 - 0.16 * u));
+  const maxNoFoulLead = Math.max(-0.02, Math.min(0.16, 0.06 + 0.08 * u));
   let predId;
-  if (Math.abs(sens - 0.50) < 1e-4 && ruling.checkpoint_loaded) {
-    predId = probs.indexOf(Math.max(...probs));
-  } else if (foulTotal >= foulThresh && Math.max(probs[1], probs[2]) >= 0.22) {
+  if (foulTotal >= foulThresh && (topFoulProb + maxNoFoulLead) >= probs[0]) {
     predId = probs[1] >= probs[2] ? 1 : 2;
   } else {
-    predId = probs.indexOf(Math.max(...probs));
-    if ((predId === 1 || predId === 2) && foulTotal < foulThresh) predId = 0;
+    predId = 0;
   }
   return { predId, probs, confidence: probs[predId] };
 }
@@ -1915,7 +1940,7 @@ function onLiveCalibrationInput() {
 }
 
 function resetCalibration() {
-  document.getElementById('sensitivity').value = '0.50';
+  document.getElementById('sensitivity').value = '0.65';
   document.getElementById('cbBias').value = '0.00';
   document.getElementById('tempOvr').value = '0.00';
   onLiveCalibrationInput();
@@ -2768,7 +2793,10 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
             detector_choice = self.get_body_argument("detector", "basketball_yolo11s")
             start_sec = float(self.get_body_argument("start_sec", "0") or 0.0)
             end_sec = float(self.get_body_argument("end_sec", "0") or 0.0)
-            sensitivity = float(self.get_body_argument("sensitivity", "0.50") or 0.50)
+            sensitivity = float(
+                self.get_body_argument("sensitivity", str(DEFAULT_WHISTLE_SENSITIVITY))
+                or DEFAULT_WHISTLE_SENSITIVITY
+            )
             cb_bias = float(self.get_body_argument("charge_block_bias", "0.0") or 0.0)
             temp_val = float(self.get_body_argument("temperature", "0.0") or 0.0)
             ball_box_scale = float(self.get_body_argument("ball_box_scale", "1.0") or 1.0)
@@ -2968,10 +2996,10 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
                 try:
                     arch = str(params.get("backbone_arch") or "swin3d_s")
                     bmode = str(params.get("backbone_mode") or "frozen_cached")
-                    epochs = int(params.get("epochs") or 8)
-                    lr = float(params.get("lr") or 3e-4)
-                    gamma = float(params.get("focal_gamma") or 1.5)
-                    drop = float(params.get("dropout") or 0.35)
+                    epochs = int(params.get("epochs") or 14)
+                    lr = float(params.get("lr") or 2.8e-4)
+                    gamma = float(params.get("focal_gamma") or 1.35)
+                    drop = float(params.get("dropout") or 0.40)
                     max_samples = int(params.get("max_samples") or 0)
                     raw_name = Path(str(params.get("save_name") or "tuned_ai_ref.pt").strip()).name
                     if not raw_name.endswith(".pt"):

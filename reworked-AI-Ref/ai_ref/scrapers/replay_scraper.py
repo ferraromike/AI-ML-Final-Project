@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import html
 import logging
 import re
@@ -18,6 +19,7 @@ from ai_ref.scrapers.http_utils import (
     normalize_game_id,
     write_rows_to_csv,
 )
+from ai_ref.scrapers.l2m_scraper import chronological_nba_game_key
 from ai_ref.scrapers.onball_filter import classify_replay_onball_play
 
 try:
@@ -223,6 +225,31 @@ def _query_season_foul_challenges(session: Any, season: str, max_items: int = 0)
     return entries
 
 
+def _load_existing_replay_cache(
+    csv_path: Optional[Path],
+) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Dict[str, Any]]]:
+    by_permalink: Dict[str, Tuple[str, str]] = {}
+    by_pid: Dict[str, Dict[str, Any]] = {}
+    if csv_path is None or not csv_path.exists():
+        return by_permalink, by_pid
+    try:
+        with open(csv_path, "r", encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                pid = str(row.get("play_id") or "").strip()
+                if not pid:
+                    continue
+                row["class_id"] = int(row.get("class_id", 0) or 0)
+                by_pid[pid] = row
+                src_u = str(row.get("source_url") or "").strip().rstrip("/")
+                desc = str(row.get("description") or "").strip()
+                mp4 = str(row.get("mp4_url") or "").strip()
+                if src_u and desc:
+                    by_permalink[src_u] = (desc, mp4)
+    except Exception:
+        pass
+    return by_permalink, by_pid
+
+
 def scrape_replay_onball_metadata(
     seasons: Sequence[str] = DEFAULT_REPLAY_SEASONS,
     max_inspect: int = 0,
@@ -230,11 +257,13 @@ def scrape_replay_onball_metadata(
     rss_pages: int = 90,
     workers: int = 12,
     output_csv: Optional[Path] = REPLAY_METADATA_CSV,
+    reuse_existing_cache: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Scrape NBA Official Replay Archive across all seasons (`2019-20`..`2026-27`),
     keep strictly ON-BALL foul challenges, and map them into the 3-class AI Referee schema.
     """
+    cached_permalinks, cached_rows = _load_existing_replay_cache(output_csv if reuse_existing_cache else None)
     session = build_http_session(retries=1, backoff_factor=0.3, pool_maxsize=max(16, workers * 2))
     eff_rss_pages = min(rss_pages, max(12, 14 * len(seasons))) if rss_pages > 0 else 0
     rss_cache = _harvest_rss_foul_rulings(session, max_pages=eff_rss_pages, workers=min(12, max(1, workers)))
@@ -264,8 +293,17 @@ def scrape_replay_onball_metadata(
             return None
         norm_link = permalink.rstrip("/")
         aid = str(entry.get("id") or "").strip()
-        ruling_text = rss_cache.get(norm_link) or (rss_cache.get(f"id:{aid}") if aid else "") or ""
+        cached_hit = cached_permalinks.get(norm_link)
+        ruling_text = (
+            (cached_hit[0] if cached_hit else "")
+            or rss_cache.get(norm_link)
+            or (rss_cache.get(f"id:{aid}") if aid else "")
+            or ""
+        )
         mp4_url = _derive_replay_mp4_from_thumb(str(entry.get("thumbnail_url") or ""), quality=quality)
+        if not mp4_url and cached_hit and cached_hit[1]:
+            res_tok = "1280x720" if quality == "hd" else "320x180"
+            mp4_url = re.sub(r"_(?:1280x720|320x180)\.mp4$", f"_{res_tok}.mp4", cached_hit[1], flags=re.I)
 
         if not ruling_text or not mp4_url:
             try:
@@ -343,7 +381,25 @@ def scrape_replay_onball_metadata(
                 seen_ids.add(row["play_id"])
                 collected.append(row)
 
-    collected.sort(key=lambda r: (str(r.get("season", "")), str(r.get("play_id", ""))), reverse=True)
+    # Preserve verified historical rows when running a single-season delta scrape (e.g. seasons=('2026-27',))
+    if cached_rows:
+        res_tok = "1280x720" if quality == "hd" else "320x180"
+        for pid_old, row_old in cached_rows.items():
+            if pid_old not in seen_ids:
+                rc = dict(row_old)
+                if rc.get("mp4_url"):
+                    rc["mp4_url"] = re.sub(r"_(?:1280x720|320x180)\.mp4$", f"_{res_tok}.mp4", str(rc["mp4_url"]), flags=re.I)
+                collected.append(rc)
+                seen_ids.add(pid_old)
+
+    collected.sort(
+        key=lambda r: chronological_nba_game_key(
+            str(r.get("game_id") or ""),
+            str(r.get("season") or ""),
+            str(r.get("play_id") or ""),
+        ),
+        reverse=True,
+    )
 
     if output_csv is not None:
         write_rows_to_csv(output_csv, UNIFIED_METADATA_COLUMNS, collected)
