@@ -486,12 +486,22 @@ def stratified_train_val_split(
     """
     Leakage-proof group-stratified split: groups multi-angle tubes by `base_play_id`
     so multiple replay angles of the same NBA play never straddle train and validation!
+    When human-reviewed `user_*` active-learning tubes are added to an existing base corpus,
+    keeps the base validation split fixed (preventing warm-start train->val leakage) while
+    routing 100% of `user_*` plays into `train_files`.
     """
-    rng = np.random.default_rng(seed)
     idx_map = _read_tube_index(pt_files)
+    user_files = [
+        p for p in pt_files if str(idx_map[p][1]).startswith("user_") or str(idx_map[p][2]).startswith("user_")
+    ]
+    base_files = [
+        p for p in pt_files if not (str(idx_map[p][1]).startswith("user_") or str(idx_map[p][2]).startswith("user_"))
+    ]
+    active_pool = base_files if (user_files and len(base_files) >= 9) else list(pt_files)
 
+    rng = np.random.default_rng(seed)
     groups_by_class: Dict[int, Dict[str, List[Path]]] = {c: {} for c in range(NUM_CLASSES)}
-    for p in pt_files:
+    for p in active_pool:
         cid, _, bpid = idx_map[p]
         groups_by_class.setdefault(cid, {}).setdefault(bpid, []).append(p)
 
@@ -513,6 +523,9 @@ def stratified_train_val_split(
             val_files.extend(grp_dict[k])
         for k in shuffled_keys[n_val:]:
             train_files.extend(grp_dict[k])
+
+    if user_files and active_pool is base_files:
+        train_files.extend(user_files)
 
     if not val_files and len(train_files) >= 2:
         val_files.append(train_files.pop(-1))
@@ -542,8 +555,8 @@ def compute_class_weights(
     weights = []
     for c in range(NUM_CLASSES):
         cnt = eff_counts.get(c, 0.0)
-        raw_w = ((total / (NUM_CLASSES * cnt)) ** 0.65) if cnt > 0.0 else 1.0
-        weights.append(float(np.clip(raw_w, 0.55, 2.20)))
+        raw_w = ((total / (NUM_CLASSES * cnt)) ** 1.0) if cnt > 0.0 else 1.0
+        weights.append(float(np.clip(raw_w, 0.50, 2.60)))
     w_tensor = torch.tensor(weights, dtype=torch.float32)
     return w_tensor / w_tensor.mean()
 
@@ -570,7 +583,7 @@ def build_dataloaders(
             target_size=target_size,
             backbone_arch=backbone_arch,
             max_views=max_views,
-            augment=(cached_embeddings is None),
+            augment=True,
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
             return_uint8_for_gpu=use_u8,
@@ -594,7 +607,7 @@ def build_dataloaders(
             train_files,
             target_size=target_size,
             backbone_arch=backbone_arch,
-            augment=(cached_embeddings is None),
+            augment=True,
             cached_embeddings=cached_embeddings,
             cache_in_ram=cache_in_ram,
             return_uint8_for_gpu=use_u8,

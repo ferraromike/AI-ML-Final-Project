@@ -961,8 +961,8 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="brand-logo">VAR</div>
       <div>
-        <h1 class="brand-title">AI Referee Studio <span class="var-tag">Single Ball-Box v2</span></h1>
-        <div class="brand-sub">Basketball-YOLO11s &bull; Swin3D-S (49.8M) &bull; YOLOv11-Pose &bull; VARS Multi-View</div>
+        <h1 class="brand-title">AI Referee Studio <span class="var-tag">VAR Co-Pilot v2</span></h1>
+        <div class="brand-sub">Human-in-the-Loop VAR Assist &bull; Basketball-YOLO11s &bull; Swin3D-S &bull; YOLOv11-Pose &bull; VARS Multi-View</div>
       </div>
     </div>
     <div class="top-right">
@@ -1760,34 +1760,68 @@ function setViewMode(mode) {
     document.getElementById('vmDual').classList.add('active');
     grid.classList.add('dual');
     hudBox.style.display = 'flex'; srcBox.style.display = 'flex';
+    syncCompanionTime(0.03);
   } else {
     document.getElementById('vmSrc').classList.add('active');
     hudBox.style.display = 'none'; srcBox.style.display = 'flex';
+    syncSourceFromHud();
   }
   syncFrameSliderBounds();
 }
 
-/* Synchronize play/pause/seek in Side-by-Side mode */
+/* Synchronize play/pause/seek in Side-by-Side & View-Switch modes */
 const outVidEl = document.getElementById('outVideo');
 const srcVidEl = document.getElementById('srcVideo');
 
-function syncCompanionTime() {
-  if (currentViewMode !== 'dual' || syncingVideos || !currentRuling) return;
+function getRenderedTrimOffsetSec() {
+  if (currentRuling && currentRuling.timeline && typeof currentRuling.timeline.start_source_frame === 'number') {
+    const fps = Math.max(1.0, Number(currentRuling.fps || 30.0));
+    return currentRuling.timeline.start_source_frame / fps;
+  }
+  return Number(document.getElementById('startSec').value || 0);
+}
+
+function syncSourceFromHud() {
+  if (syncingVideos || !currentRuling || !isFinite(outVidEl.currentTime)) return;
   syncingVideos = true;
-  const startOff = Number(document.getElementById('startSec').value || 0);
+  const startOff = getRenderedTrimOffsetSec();
   const spd = (currentRuling.timeline && currentRuling.timeline.playback_speed) || 1.0;
-  const targetSrcT = startOff + outVidEl.currentTime * spd;
-  if (Math.abs(srcVidEl.currentTime - targetSrcT) > 0.08) {
+  const targetSrcT = Math.max(0, startOff + outVidEl.currentTime * spd);
+  if (Math.abs((srcVidEl.currentTime || 0) - targetSrcT) > 0.04) {
     try { srcVidEl.currentTime = targetSrcT; } catch (e) {}
   }
   syncingVideos = false;
 }
-outVidEl.addEventListener('play', () => { if (currentViewMode === 'dual') { syncCompanionTime(); srcVidEl.play().catch(()=>{}); } });
+
+function syncCompanionTime(tolSec) {
+  if (currentViewMode !== 'dual' || syncingVideos || !currentRuling) return;
+  const tol = (typeof tolSec === 'number') ? tolSec : 0.06;
+  syncingVideos = true;
+  const startOff = getRenderedTrimOffsetSec();
+  const spd = (currentRuling.timeline && currentRuling.timeline.playback_speed) || 1.0;
+  const targetSrcT = Math.max(0, startOff + outVidEl.currentTime * spd);
+  if (Math.abs((srcVidEl.currentTime || 0) - targetSrcT) > tol) {
+    try { srcVidEl.currentTime = targetSrcT; } catch (e) {}
+  }
+  syncingVideos = false;
+}
+outVidEl.addEventListener('play', () => { if (currentViewMode === 'dual') { syncCompanionTime(0.04); srcVidEl.play().catch(()=>{}); } });
 outVidEl.addEventListener('pause', () => { if (currentViewMode === 'dual') srcVidEl.pause(); });
-outVidEl.addEventListener('seeking', syncCompanionTime);
+outVidEl.addEventListener('seeking', () => syncCompanionTime(0.03));
 outVidEl.addEventListener('timeupdate', () => {
+  if (currentViewMode === 'dual' && !outVidEl.paused) syncCompanionTime(0.14);
   updateTransportReadout();
   drawTimeline();
+});
+srcVidEl.addEventListener('seeking', () => {
+  if (currentViewMode === 'src' && !syncingVideos && currentRuling && isFinite(srcVidEl.currentTime)) {
+    syncingVideos = true;
+    const startOff = getRenderedTrimOffsetSec();
+    const spd = Math.max(0.1, (currentRuling.timeline && currentRuling.timeline.playback_speed) || 1.0);
+    const targetHudT = Math.max(0, (srcVidEl.currentTime - startOff) / spd);
+    try { outVidEl.currentTime = Math.min(isFinite(outVidEl.duration) ? outVidEl.duration : 9999, targetHudT); } catch (e) {}
+    syncingVideos = false;
+  }
 });
 srcVidEl.addEventListener('timeupdate', () => {
   if (getActivePlayer() === srcVidEl) {
@@ -1895,7 +1929,7 @@ function computeRecalibratedDecision(ruling, sens, bias, tempOvr) {
     : ((sClamped - anchor) / 0.30);
   const u = Math.max(-1.15, Math.min(1.0, rawU));
 
-  const foulGain = Math.exp(1.35 * u + 0.08);
+  const foulGain = Math.exp(1.35 * u + 0.02);
   probs[1] *= foulGain;
   probs[2] *= foulGain;
   probs = probs.map(p => Math.max(1e-5, p));
@@ -1904,8 +1938,8 @@ function computeRecalibratedDecision(ruling, sens, bias, tempOvr) {
 
   const foulTotal = probs[1] + probs[2];
   const topFoulProb = Math.max(probs[1], probs[2]);
-  const foulThresh = Math.max(0.30, Math.min(0.74, 0.52 - 0.16 * u));
-  const maxNoFoulLead = Math.max(-0.02, Math.min(0.16, 0.06 + 0.08 * u));
+  const foulThresh = Math.max(0.30, Math.min(0.74, 0.545 - 0.16 * u));
+  const maxNoFoulLead = Math.max(-0.02, Math.min(0.16, 0.075 + 0.08 * u));
   let predId;
   if (foulTotal >= foulThresh && (topFoulProb + maxNoFoulLead) >= probs[0]) {
     predId = probs[1] >= probs[2] ? 1 : 2;
@@ -2358,7 +2392,10 @@ function applyEvaluationResult(data, clipLabel, skipHistory) {
   document.getElementById('kpiLock').innerText = `${Math.round(r.ball_detection_rate * 100)}%`;
   document.getElementById('kpiBoxSide').innerText = `Single ${r.ball_box_side}px square lock`;
   document.getElementById('kpiLatency').innerText = `${r.latency_sec.toFixed(2)}s`;
-  document.getElementById('kpiWindows').innerText = `${r.inference_windows_evaluated} VARS views evaluated`;
+  const decLat = (typeof r.decision_latency_sec === 'number' && r.decision_latency_sec > 0)
+    ? `Call in ${r.decision_latency_sec.toFixed(1)}s • `
+    : '';
+  document.getElementById('kpiWindows').innerText = `${decLat}${r.inference_windows_evaluated} VARS views`;
 
   // Timeline & JSON drawer
   if (r.timeline && (r.timeline.contact || []).length) {

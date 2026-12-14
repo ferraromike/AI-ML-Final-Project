@@ -918,6 +918,17 @@ class BallCentricTracker:
                     if float(c_val) < 0.54:
                         cut_positions.append(i)
                 del t_bgr, bins, flat_bins, hists, centered, normed
+
+        # Coalesce 4-10 frame broadcast wipe/stinger flashes (< ~0.32s apart) into a single clean angle cut
+        if len(cut_positions) > 2:
+            min_cut_gap = max(2, int(round(0.32 * (fps / max(1, scan_stride)))))
+            merged_cuts: List[int] = [0]
+            for cp in cut_positions[1:]:
+                if len(merged_cuts) > 1 and (cp - merged_cuts[-1]) <= min_cut_gap:
+                    merged_cuts[-1] = cp
+                elif cp > merged_cuts[-1]:
+                    merged_cuts.append(cp)
+            cut_positions = merged_cuts
         cut_positions.append(len(sampled_indices))
 
         shot_boundaries: List[Tuple[int, int]] = []
@@ -1360,9 +1371,18 @@ class BallCentricTracker:
                 tightness = float(np.clip(1.12 - 0.88 * sep_norm, 0.0, 1.0))
                 ball_prox = float(np.clip(1.12 - 0.72 * (d_off_norm + d_def_norm), 0.0, 1.0))
                 closing_boost = float(np.clip(0.18 * max(0.0, closing_v), 0.0, 0.20))
+                # Athletic activity gate suppresses stationary post-whistle dead-ball huddles while keeping set-defender charges (sp_off > 0) at 1.0
+                activity_gate = float(
+                    np.clip(
+                        0.38 + 1.15 * max(sp_off, sp_def) + 0.85 * motion_energy + 0.65 * max(t_off.avg_off_cue, t_def.avg_def_cue),
+                        0.40,
+                        1.0,
+                    )
+                )
                 samp_contact[s_idx] = float(
                     np.clip(
                         (0.36 * tightness + 0.28 * ball_prox + 0.36 * eff_iou + 0.14 * motion_energy + closing_boost)
+                        * activity_gate
                         * shot_has_ball[s_idx],
                         0.0,
                         1.0,
@@ -1451,9 +1471,22 @@ class BallCentricTracker:
 
         active_lo = max(decoded.start_frame, int(0.03 * n_full))
         active_hi = max(active_lo + 1, min(n_full, int(0.97 * n_full)))
-        search_slice = full_contact[active_lo:active_hi]
+        clip_dur_sec = float(n_full) / max(1.0, fps)
+        is_single_long_bcast = (len(shot_boundaries) <= 1) and (clip_dur_sec >= 13.5)
+        if is_single_long_bcast and n_full > 1:
+            frac_grid = np.linspace(0.0, 1.0, num=n_full, dtype=np.float64)
+            temporal_env = np.ones(n_full, dtype=np.float64)
+            early_m = frac_grid < 0.36
+            late_m = frac_grid > 0.82
+            temporal_env[early_m] = 0.32 + 0.68 * (frac_grid[early_m] / 0.36)
+            temporal_env[late_m] = 1.00 - 0.52 * ((frac_grid[late_m] - 0.82) / 0.18)
+            weighted_contact = full_contact * temporal_env
+        else:
+            weighted_contact = full_contact
+
+        search_slice = weighted_contact[active_lo:active_hi]
         peak_frame_idx = (active_lo + int(np.argmax(search_slice))) if len(search_slice) > 0 else 0
-        if shot_peaks and shot_peaks[0][1] > float(full_contact[peak_frame_idx]):
+        if not is_single_long_bcast and shot_peaks and shot_peaks[0][1] > float(full_contact[peak_frame_idx]):
             peak_frame_idx = shot_peaks[0][0]
 
         eff_ball_hits = direct_ball_hits + 0.5 * possession_bridge_hits
@@ -1541,12 +1574,21 @@ class BallCentricTracker:
         # Intra-shot distinct local contact maxima (catches fouls occurring away from the global max overlap!)
         if manual_center_frame is None and len(centers) < k:
             contacts = np.array([ft.contact_score for ft in track_result.frame_tracks], dtype=np.float64)
+            clip_dur_s = float(n_frames) / max(1.0, float(track_result.fps))
+            single_long = (len(track_result.shot_boundaries) <= 1) and (clip_dur_s >= 13.5)
             margin = max(2, int(0.03 * n_frames))
             local_peaks: List[Tuple[int, float]] = []
             for fi in range(margin, max(margin + 1, n_frames - margin)):
                 c_val = float(contacts[fi])
                 if c_val >= 0.14 and c_val >= float(contacts[fi - 1]) and c_val >= float(contacts[min(n_frames - 1, fi + 1)]):
-                    local_peaks.append((fi, c_val))
+                    eff_sc = c_val
+                    if single_long:
+                        fr = float(fi) / float(max(1, n_frames - 1))
+                        if fr < 0.36:
+                            eff_sc *= 0.32 + 0.68 * (fr / 0.36)
+                        elif fr > 0.82:
+                            eff_sc *= 1.00 - 0.52 * ((fr - 0.82) / 0.18)
+                    local_peaks.append((fi, eff_sc))
             local_peaks.sort(key=lambda item: item[1], reverse=True)
             for pk_f, _ in local_peaks:
                 if len(centers) >= k:
@@ -1783,11 +1825,21 @@ class BallCentricTracker:
             for cf in center_frames
         ]
         needed_set = {int(x) for arr in per_window_indices for x in arr}
+        min_f = min(needed_set)
         max_f = max(needed_set)
         decoded_patches_rgb: Dict[int, np.ndarray] = {}
 
         cap = cv2.VideoCapture(str(video_path))
         cur_f = 0
+        if min_f > 60:
+            seek_target = max(0, min_f - 16)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(seek_target))
+            pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
+            if 0 <= pos_now <= min_f:
+                cur_f = pos_now
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                cur_f = 0
         hard_cap = min(max_f, 10800)
         last_valid_patch: Optional[np.ndarray] = None
         while cur_f <= hard_cap:

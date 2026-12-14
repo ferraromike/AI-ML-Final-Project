@@ -156,6 +156,8 @@ class RefereeRuling:
     raw_view_logits: List[List[float]] = field(default_factory=list)
     shot_cut_timestamps: List[float] = field(default_factory=list)
     timeline: Dict[str, List[float]] = field(default_factory=dict)
+    decision_latency_sec: float = 0.0
+    stage_timings_sec: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -285,7 +287,7 @@ def apply_whistle_calibration(
         u = (s - anchor) / max(1e-4, MAX_WHISTLE_SENSITIVITY - anchor)
     u = float(np.clip(u, -1.15, 1.0))
 
-    foul_gain = float(np.exp(1.35 * u + 0.08))
+    foul_gain = float(np.exp(1.35 * u + 0.02))
     probs[1] *= foul_gain
     probs[2] *= foul_gain
     probs = np.clip(probs, 1e-5, None)
@@ -293,8 +295,8 @@ def apply_whistle_calibration(
 
     foul_prob_total = float(probs[1] + probs[2])
     top_foul_prob = float(max(probs[1], probs[2]))
-    foul_threshold = float(np.clip(0.52 - 0.16 * u, 0.30, 0.74))
-    max_nofoul_lead = float(np.clip(0.06 + 0.08 * u, -0.02, 0.16))
+    foul_threshold = float(np.clip(0.545 - 0.16 * u, 0.30, 0.74))
+    max_nofoul_lead = float(np.clip(0.075 + 0.08 * u, -0.02, 0.16))
 
     if foul_prob_total >= foul_threshold and (top_foul_prob + max_nofoul_lead) >= float(probs[0]):
         pred_id = 1 if probs[1] >= probs[2] else 2
@@ -448,8 +450,17 @@ class AIRefereeEngine:
         use_amp = bool(self.profile.amp_fp16 and self._exec_device.startswith("cuda"))
         amp_dtype = torch.bfloat16 if self.profile.amp_dtype_name == "bfloat16" else torch.float16
 
+        stage_timings: Dict[str, float] = {
+            "tracking_sec": 0.0,
+            "pose_crop_sec": 0.0,
+            "neural_vars_sec": 0.0,
+            "decision_total_sec": 0.0,
+            "hud_render_sec": 0.0,
+            "cache_hit": 0.0,
+        }
         if cache_key in self._clip_cache:
             _report(0.55, "Reusing cached Ball-Box trajectory & Swin3D-S multi-view logits...")
+            stage_timings["cache_hit"] = 1.0
             cached = self._clip_cache[cache_key]
             self._clip_cache.move_to_end(cache_key)
             track_res = cached["track_res"]
@@ -470,6 +481,7 @@ class AIRefereeEngine:
                 w_arr = cached["legacy_win_weights"]
                 avg_probs = (probs_batch * w_arr[:, None]).sum(axis=0)
         else:
+            t_s1 = time.perf_counter()
             _report(0.12, "Scanning court & locking single Ball Box (Basketball-YOLO11s + RTS Kalman)...")
             track_res = self.tracker.analyze_video(
                 vpath,
@@ -478,6 +490,8 @@ class AIRefereeEngine:
                 ball_box_scale=ball_box_scale,
             )
             centers = self.tracker.select_window_centers(track_res, num_windows=self.profile.inference_windows)
+            t_s2 = time.perf_counter()
+            stage_timings["tracking_sec"] = round(t_s2 - t_s1, 3)
 
             _report(0.42, "Extracting 1:1 Ball-Box crops & confidence-gated 16-D Pose contact mechanics...")
             extracted_windows = self.tracker.extract_multi_window_tubes_and_poses(
@@ -488,6 +502,8 @@ class AIRefereeEngine:
                 tube_size=eval_tube_size,
                 run_pose=True,
             )
+            t_s3 = time.perf_counter()
+            stage_timings["pose_crop_sec"] = round(t_s3 - t_s2, 3)
 
             _report(0.64, f"Evaluating {self.backbone_arch.upper()} + VARS Multi-View Referee Head...")
             norm_views: List[torch.Tensor] = []
@@ -508,13 +524,34 @@ class AIRefereeEngine:
             if use_vars and len(norm_views) >= 1:
                 bag_orig = torch.stack(norm_views, dim=0)
                 rk_orig = torch.stack(role_views, dim=0)
+                fps_v_pre = max(1.0, float(track_res.fps))
+                n_tr_pre = max(1, len(track_res.frame_tracks))
+                single_long_pre = (len(track_res.shot_boundaries) <= 1) and ((float(n_tr_pre) / fps_v_pre) >= 13.5)
+                eff_priors_list: List[float] = []
+                for c_f_i, cp_v in zip(centers, contact_priors):
+                    if not single_long_pre or n_tr_pre <= 1:
+                        tp_v = 1.0
+                    else:
+                        fr_v = float(c_f_i) / float(max(1, n_tr_pre - 1))
+                        if fr_v < 0.36:
+                            tp_v = 0.32 + 0.68 * (fr_v / 0.36)
+                        elif fr_v > 0.82:
+                            tp_v = 1.00 - 0.52 * ((fr_v - 0.82) / 0.18)
+                        else:
+                            tp_v = 1.0
+                    eff_priors_list.append(float(cp_v) * tp_v)
+                k_active = 1 if len(track_res.shot_boundaries) <= 1 else min(2, len(norm_views))
+                top_view_set = set(np.argsort(-np.asarray(eff_priors_list))[:k_active].tolist())
+                vm_1d = torch.tensor([ idx_v in top_view_set for idx_v in range(len(norm_views)) ], dtype=torch.bool)
                 if use_tta:
                     bag_flip = torch.flip(bag_orig, dims=[-1])
                     batch_bags = torch.stack([bag_orig, bag_flip], dim=0).to(self._exec_device)
                     batch_rks = torch.stack([rk_orig, rk_orig], dim=0).to(self._exec_device)
+                    batch_vms = torch.stack([vm_1d, vm_1d], dim=0).to(self._exec_device)
                 else:
                     batch_bags = bag_orig.unsqueeze(0).to(self._exec_device)
                     batch_rks = rk_orig.unsqueeze(0).to(self._exec_device)
+                    batch_vms = vm_1d.unsqueeze(0).to(self._exec_device)
 
                 with torch.amp.autocast(
                     device_type="cuda" if use_amp else "cpu",
@@ -525,6 +562,7 @@ class AIRefereeEngine:
                         self.model.forward_with_attention_and_frames(
                             batch_bags,
                             role_kinematics=batch_rks,
+                            view_mask=batch_vms,
                         )
                     )
 
@@ -533,8 +571,8 @@ class AIRefereeEngine:
                 pv_cpu = pv_logits_out.float().cpu()
                 fprobs_all = torch.softmax(frame_logits_out.float(), dim=-1).cpu().numpy()
 
-                # Contact-prior-gated view logit fusion so decisive high-contact windows dominate off-peak views
-                cp_t = torch.tensor(contact_priors, dtype=torch.float32)
+                # Contact-prior-gated view logit fusion over active action-core views
+                cp_t = torch.tensor(eff_priors_list, dtype=torch.float32)
                 cp_rel = cp_t / torch.clamp(cp_t.max(), min=1e-5)
                 gated_vw = attn_cpu * (0.35 + 0.65 * cp_rel.unsqueeze(0))
                 gated_vw = gated_vw / torch.clamp(gated_vw.sum(dim=-1, keepdim=True), min=1e-6)
@@ -619,6 +657,7 @@ class AIRefereeEngine:
             self._clip_cache[cache_key] = cache_entry
             while len(self._clip_cache) > 6:
                 self._clip_cache.popitem(last=False)
+            stage_timings["neural_vars_sec"] = round(time.perf_counter() - t_s3, 3)
 
         # Apply biomechanical heuristic prior ONLY when no trained foul checkpoint is loaded (untrained baseline)
         is_ckpt_loaded = bool(self.model_meta.get("checkpoint_loaded", False))
@@ -645,24 +684,52 @@ class AIRefereeEngine:
         )
 
         # Select decisive whistle window + exact temporal whistle frame using neural foul & frame attention
+        fps_val = max(1.0, float(track_res.fps))
+        n_total_tr = max(1, len(track_res.frame_tracks))
+        clip_dur_total = float(n_total_tr) / fps_val
+        single_long_bcast = (len(track_res.shot_boundaries) <= 1) and (clip_dur_total >= 13.5)
+
+        def _broadcast_action_prior(frame_i: int) -> float:
+            if not single_long_bcast or n_total_tr <= 1:
+                return 1.0
+            fr = float(frame_i) / float(max(1, n_total_tr - 1))
+            if fr < 0.36:
+                return 0.32 + 0.68 * (fr / 0.36)
+            if fr > 0.82:
+                return 1.00 - 0.52 * ((fr - 0.82) / 0.18)
+            return 1.0
+
         per_view_probs = self._logits_to_probs(per_view_logits, temperature_override)
         cp_arr_f = np.array(contact_priors, dtype=np.float64)
         cp_norm = cp_arr_f / max(1e-6, float(np.max(cp_arr_f)))
         vw_arr_f = np.asarray(view_weights_arr, dtype=np.float64).reshape(-1)
         vw_norm = vw_arr_f / max(1e-6, float(np.max(vw_arr_f)))
+        temporal_priors = np.array([_broadcast_action_prior(int(c)) for c in centers], dtype=np.float64)
+
+        if frame_whistle_probs.ndim == 2 and frame_whistle_probs.shape[0] == len(centers):
+            fw_peaks = np.max(frame_whistle_probs, axis=1).astype(np.float64)
+            fw_peak_norm = fw_peaks / max(1e-6, float(np.max(fw_peaks)))
+        else:
+            fw_peak_norm = np.ones(len(centers), dtype=np.float64)
 
         if pred_id in (1, 2) and per_view_probs.shape[0] == len(centers):
             win_foul_likelihood = 0.72 * per_view_probs[:, pred_id] + 0.28 * (
                 per_view_probs[:, 1] + per_view_probs[:, 2]
             )
-            win_scores = win_foul_likelihood * (0.50 + 0.50 * vw_norm) * (0.35 + 0.65 * cp_norm)
+            win_scores = (
+                win_foul_likelihood
+                * (0.45 + 0.55 * vw_norm)
+                * (0.38 + 0.62 * cp_norm)
+                * (0.72 + 0.28 * fw_peak_norm)
+                * temporal_priors
+            )
         else:
             win_foul_likelihood = (
                 (per_view_probs[:, 1] + per_view_probs[:, 2])
                 if per_view_probs.shape[0] == len(centers)
                 else np.ones(len(centers), dtype=np.float64)
             )
-            win_scores = vw_norm * cp_norm
+            win_scores = vw_norm * cp_norm * temporal_priors
 
         decisive_view_idx = int(np.argmax(win_scores)) if len(win_scores) > 0 else 0
         decisive_center = int(centers[decisive_view_idx])
@@ -693,11 +760,11 @@ class AIRefereeEngine:
         probs_dict = {CLASS_NAMES[i]: round(float(avg_probs[i]), 4) for i in range(len(CLASS_NAMES))}
 
         # Project continuous neural whistle likelihood curve onto full video frame timeline
-        n_total_tr = max(1, len(track_res.frame_tracks))
         full_whistle_signal = np.zeros(n_total_tr, dtype=np.float64)
         for v_i, c_val in enumerate(centers):
             v_indices = self.tracker._compute_window_indices(track_res, center_frame=int(c_val))
             v_foul_prob = float(win_foul_likelihood[v_i]) if v_i < len(win_foul_likelihood) else 0.5
+            v_tprior = float(temporal_priors[v_i]) if v_i < len(temporal_priors) else 1.0
             if (
                 frame_whistle_probs.ndim == 2
                 and v_i < frame_whistle_probs.shape[0]
@@ -707,11 +774,18 @@ class AIRefereeEngine:
                 v_fp_norm = v_fp / max(1e-6, float(np.max(v_fp)))
                 for t_k, fi_raw in enumerate(v_indices):
                     fi_clamped = min(max(0, int(fi_raw)), n_total_tr - 1)
-                    sig_val = min(1.0, v_foul_prob * (0.65 * float(v_fp_norm[t_k]) + 0.35 * float(track_res.frame_tracks[fi_clamped].contact_score)))
+                    sig_val = min(
+                        1.0,
+                        v_tprior
+                        * v_foul_prob
+                        * (0.65 * float(v_fp_norm[t_k]) + 0.35 * float(track_res.frame_tracks[fi_clamped].contact_score)),
+                    )
                     if sig_val > full_whistle_signal[fi_clamped]:
                         full_whistle_signal[fi_clamped] = sig_val
 
-        fps_val = max(1.0, float(track_res.fps))
+        decision_elapsed = round(time.perf_counter() - t0, 3)
+        stage_timings["decision_total_sec"] = decision_elapsed
+
         start_f_tl = max(0, int(round(start_sec * fps_val))) if start_sec > 0.0 else 0
         end_f_tl = (
             min(track_res.total_frames, int(round(end_sec * fps_val)))
@@ -723,11 +797,15 @@ class AIRefereeEngine:
         step_tl = max(1, int(np.ceil(n_span / 160.0)))
         tl_indices = list(range(start_f_tl, end_f_tl, step_tl))
         eff_speed = float(np.clip(playback_speed, 0.25, 2.0))
-        rendered_whistle_sec = round(max(0.0, float(whistle_frame - start_f_tl) / (fps_val * eff_speed)), 3)
-        rendered_duration_sec = round(max(0.05, float(end_f_tl - start_f_tl) / (fps_val * eff_speed)), 3)
+        render_stride_tl = 2 if fps_val > 45.0 else 1
+        out_fps_tl = max(8.0, (fps_val / float(render_stride_tl)) * eff_speed)
+        n_rendered_tl = max(1, (end_f_tl - start_f_tl + render_stride_tl - 1) // render_stride_tl)
+        eff_src_rate = out_fps_tl * float(render_stride_tl)
+        rendered_whistle_sec = round(max(0.0, float(whistle_frame - start_f_tl) / eff_src_rate), 3)
+        rendered_duration_sec = round(max(0.05, float(n_rendered_tl) / out_fps_tl), 3)
 
         shot_cuts_sec = [
-            round(max(0.0, float(s_f - start_f_tl) / (fps_val * eff_speed)), 3)
+            round(max(0.0, float(s_f - start_f_tl) / eff_src_rate), 3)
             for s_f, _ in track_res.shot_boundaries[1:]
             if start_f_tl < s_f < end_f_tl
         ]
@@ -738,8 +816,10 @@ class AIRefereeEngine:
             "start_source_frame": int(start_f_tl),
             "end_source_frame": int(end_f_tl),
             "source_fps": round(fps_val, 4),
-            "playback_speed": eff_speed,
-            "rendered_times": [round(float(i - start_f_tl) / (fps_val * eff_speed), 3) for i in tl_indices],
+            "render_stride": int(render_stride_tl),
+            "rendered_fps": round(out_fps_tl, 4),
+            "playback_speed": round(eff_src_rate / fps_val, 4),
+            "rendered_times": [round(float(i - start_f_tl) / eff_src_rate, 3) for i in tl_indices],
             "source_times": [round(float(track_res.frame_tracks[i].timestamp_sec), 3) for i in tl_indices],
             "frames": [int(i) for i in tl_indices],
             "contact": [round(float(track_res.frame_tracks[i].contact_score), 3) for i in tl_indices],
@@ -768,6 +848,7 @@ class AIRefereeEngine:
 
         annotated_str: Optional[str] = None
         if render_annotated:
+            t_rend0 = time.perf_counter()
             _report(0.76, "Rendering single Ball-Box Broadcast VAR HUD MP4...")
             dest_mp4 = (
                 resolve_path(output_video_path)
@@ -790,6 +871,7 @@ class AIRefereeEngine:
                 progress_callback=progress_callback,
             )
             annotated_str = str(dest_mp4)
+            stage_timings["hud_render_sec"] = round(time.perf_counter() - t_rend0, 3)
 
         _report(1.0, "Complete")
         elapsed = round(time.perf_counter() - t0, 3)
@@ -826,6 +908,8 @@ class AIRefereeEngine:
             raw_view_logits=raw_logits_list,
             shot_cut_timestamps=shot_cuts_sec,
             timeline=timeline_dict,
+            decision_latency_sec=decision_elapsed,
+            stage_timings_sec=stage_timings,
         )
 
     def render_annotated_video(
@@ -855,11 +939,22 @@ class AIRefereeEngine:
             raise RuntimeError(f"Cannot open source video for rendering: {source_video}")
 
         fps = track_result.fps
-        render_stride = 2 if (fps > 45.0 and playback_speed >= 0.9) else 1
+        render_stride = 2 if fps > 45.0 else 1
         eff_in_fps = fps / float(render_stride)
         out_fps = max(8.0, eff_in_fps * float(np.clip(playback_speed, 0.25, 2.0)))
-        even_w = track_result.width if track_result.width % 2 == 0 else track_result.width - 1
-        even_h = track_result.height if track_result.height % 2 == 0 else track_result.height - 1
+
+        src_w = max(2, int(track_result.width))
+        src_h = max(2, int(track_result.height))
+        max_render_w = 960
+        render_scale = min(1.0, float(max_render_w) / float(src_w)) if src_w > max_render_w else 1.0
+        raw_out_w = int(round(src_w * render_scale))
+        raw_out_h = int(round(src_h * render_scale))
+        even_w = raw_out_w if raw_out_w % 2 == 0 else raw_out_w - 1
+        even_h = raw_out_h if raw_out_h % 2 == 0 else raw_out_h - 1
+        rx_scale = float(even_w) / float(src_w)
+        ry_scale = float(even_h) / float(src_h)
+        r_iso = 0.5 * (rx_scale + ry_scale)
+
         writer, is_native_h264 = _open_browser_compatible_writer(dest_video, out_fps, even_w, even_h)
 
         start_f = max(0, int(round(start_sec * fps))) if start_sec > 0.0 else 0
@@ -872,7 +967,7 @@ class AIRefereeEngine:
         tracks = track_result.frame_tracks
         n_tracked = len(tracks)
 
-        spot_r = max(4, int(round(0.74 * track_result.ball_box_side)))
+        spot_r = max(4, int(round(0.74 * track_result.ball_box_side * r_iso)))
         circle_mask_u8 = np.zeros((2 * spot_r + 1, 2 * spot_r + 1), dtype=np.uint8)
         cv2.circle(circle_mask_u8, (spot_r, spot_r), spot_r, 255, -1)
         circle_mask_bool = circle_mask_u8 > 0
@@ -886,6 +981,15 @@ class AIRefereeEngine:
         hud_bg[:hud_hdr_h, :] = (22, 27, 42)
 
         f_idx = 0
+        if start_f > 40:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(max(0, start_f - 12)))
+            pos_now = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
+            if 0 <= pos_now <= start_f:
+                f_idx = pos_now
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                f_idx = 0
+
         while True:
             if f_idx >= end_f:
                 break
@@ -898,7 +1002,9 @@ class AIRefereeEngine:
             if not ok or frame is None:
                 f_idx += 1
                 continue
-            if frame.shape[1] != even_w or frame.shape[0] != even_h:
+            if render_scale < 0.999:
+                frame = cv2.resize(frame, (even_w, even_h), interpolation=cv2.INTER_AREA)
+            elif frame.shape[1] != even_w or frame.shape[0] != even_h:
                 frame = frame[:even_h, :even_w].copy()
 
             if progress_callback is not None and (f_idx - start_f) % 45 == 0:
@@ -909,16 +1015,17 @@ class AIRefereeEngine:
                     pass
 
             ft = tracks[min(f_idx, n_tracked - 1)]
-            is_foul_active = (predicted_class_id != 0) and (f_idx >= max(0, whistle_frame_idx - 2))
+            is_foul_active = (predicted_class_id != 0) and (f_idx >= max(0, whistle_frame_idx - max(2, render_stride)))
             whistle_delta = f_idx - whistle_frame_idx
             active_cls = predicted_class_id if is_foul_active else 0
             box_color = CLASS_BGR_COLORS[active_cls]
-            bx_i, by_i = int(round(ft.ball_xy[0])), int(round(ft.ball_xy[1]))
-            ix1, iy1, ix2, iy2 = ft.ball_box
-            ix1 = int(np.clip(ix1, 0, even_w - 2))
-            iy1 = int(np.clip(iy1, 0, even_h - 2))
-            ix2 = int(np.clip(ix2, ix1 + 2, even_w))
-            iy2 = int(np.clip(iy2, iy1 + 2, even_h))
+            bx_i = int(round(ft.ball_xy[0] * rx_scale))
+            by_i = int(round(ft.ball_xy[1] * ry_scale))
+            raw_ix1, raw_iy1, raw_ix2, raw_iy2 = ft.ball_box
+            ix1 = int(np.clip(round(raw_ix1 * rx_scale), 0, even_w - 2))
+            iy1 = int(np.clip(round(raw_iy1 * ry_scale), 0, even_h - 2))
+            ix2 = int(np.clip(round(raw_ix2 * rx_scale), ix1 + 2, even_w))
+            iy2 = int(np.clip(round(raw_iy2 * ry_scale), iy1 + 2, even_h))
 
             # 1. Ball-Zone Spotlight (in-place SIMD LUT + small ROI restore) & Smooth Trajectory Trail
             if show_ball_spotlight:
@@ -946,26 +1053,28 @@ class AIRefereeEngine:
                 for k in range(t_start + 1, min(f_idx + 1, n_tracked)):
                     p_prev = tracks[k - 1].ball_xy
                     p_curr = tracks[k].ball_xy
-                    if np.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]) < 0.14 * even_w:
+                    ppx, ppy = p_prev[0] * rx_scale, p_prev[1] * ry_scale
+                    pcx, pcy = p_curr[0] * rx_scale, p_curr[1] * ry_scale
+                    if np.hypot(pcx - ppx, pcy - ppy) < 0.14 * even_w:
                         alpha_k = (k - t_start) / float(max(1, trail_len))
                         thickness = max(1, int(round(4 * alpha_k * scale)))
                         cv2.line(
                             frame,
-                            (int(round(p_prev[0])), int(round(p_prev[1]))),
-                            (int(round(p_curr[0])), int(round(p_curr[1]))),
+                            (int(round(ppx)), int(round(ppy))),
+                            (int(round(pcx)), int(round(pcy))),
                             (25, 185, 255),
                             thickness,
                             cv2.LINE_AA,
                         )
 
-                b_rad = max(9, int(round(ft.ball_radius * 1.25)))
+                b_rad = max(7, int(round(ft.ball_radius * 1.25 * r_iso)))
                 cv2.circle(frame, (bx_i, by_i), b_rad, (0, 225, 255), max(2, int(round(2.2 * scale))), cv2.LINE_AA)
                 cv2.circle(frame, (bx_i, by_i), 3, (255, 255, 255), -1, cv2.LINE_AA)
 
             # 2. Single Smooth Bounding Box Around the Ball (`ft.ball_box`) — NO Player Boxes!
             if show_ball_box:
                 # Expanding whistle pulse bracket right at `whistle_frame_idx` for unmistakable visual impact
-                if predicted_class_id != 0 and -1 <= whistle_delta <= 14:
+                if predicted_class_id != 0 and -render_stride <= whistle_delta <= 14:
                     pad_p = int(round((4 + whistle_delta * 1.6) * scale))
                     px1, py1 = max(0, ix1 - pad_p), max(0, iy1 - pad_p)
                     px2, py2 = min(even_w - 1, ix2 + pad_p), min(even_h - 1, iy2 + pad_p)
@@ -1137,20 +1246,20 @@ def evaluate_test_directory(
     foul_sensitivity: float = DEFAULT_WHISTLE_SENSITIVITY,
     ball_box_scale: float = 1.0,
     render_annotated: bool = True,
+    include_manifest_clips: bool = False,
 ) -> List[Dict[str, Any]]:
     import csv
 
     resolved_dir = resolve_path(test_dir)
-    if not resolved_dir.exists():
-        return []
-
     clips: List[Path] = []
-    for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
-        clips.extend(sorted(resolved_dir.glob(ext)))
-
-    if not clips:
-        logger.warning("No video clips found in %s", resolved_dir)
-        return []
+    seen_paths: set[Path] = set()
+    if resolved_dir.exists():
+        for ext in ("*.mp4", "*.mov", "*.avi", "*.mkv", "*.webm"):
+            for cp in sorted(resolved_dir.glob(ext)):
+                rp = cp.resolve()
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    clips.append(cp)
 
     gt_by_stem: Dict[str, Dict[str, Any]] = {}
     if TEST_METADATA_CSV.exists():
@@ -1158,13 +1267,23 @@ def evaluate_test_directory(
             with open(TEST_METADATA_CSV, "r", encoding="utf-8-sig") as handle:
                 for row in csv.DictReader(handle):
                     pid = str(row.get("play_id") or "").strip()
-                    vstem = Path(str(row.get("video_path") or "")).stem
+                    vp_str = str(row.get("video_path") or "").strip()
+                    vstem = Path(vp_str).stem
                     if pid:
                         gt_by_stem[pid] = row
                     if vstem:
                         gt_by_stem[vstem] = row
+                    if include_manifest_clips and vp_str:
+                        cand_p = resolve_path(vp_str)
+                        if cand_p.exists() and cand_p.resolve() not in seen_paths:
+                            seen_paths.add(cand_p.resolve())
+                            clips.append(cand_p)
         except Exception:
             pass
+
+    if not clips:
+        logger.warning("No video clips found in %s", resolved_dir)
+        return []
 
     engine = AIRefereeEngine(profile=profile, checkpoint_path=checkpoint_path)
     results: List[Dict[str, Any]] = []

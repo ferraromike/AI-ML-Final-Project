@@ -1,8 +1,10 @@
-# AI Referee Studio (`reworked-AI-Ref`)
+# AI Referee VAR Co-Pilot Studio (`reworked-AI-Ref`)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ferraromike/AI-ML-Final-Project/blob/main/reworked-AI-Ref/AI_Referee_Colab_T4.ipynb)
 
-A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant Referee (VAR) System** engineered to officiate **strictly on-ball NBA fouls** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) seamlessly on **Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **any local laptop (`local-lite`)**:
+A **Human-in-the-Loop Video Assistant Referee (VAR) Co-Pilot & Single Ball-Box Multi-View Decision-Support System** built to assist **human replay officials and NBA Coach's Challenge reviews** (never to replace human referees) on **strictly on-ball NBA Rule 12 contests** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) across **Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **any local laptop (`local-lite`)**:
+
+> **Core VAR Co-Pilot Thesis:** Manual multi-angle NBA Replay Center and Coach's Challenge reviews average **`~90–180s` (`~135s`)** of game stoppage. Paired with a human replay official or officiating analyst who reviews borderline calls and pins exact foul/non-foul frames in the VAR Studio (`Tab 1` → `Tab 2` cached warm-start fine-tuning in **`5.35–6.08s`** locally), the co-pilot continuously adapts to officiating standards—raising game-disjoint 3-class accuracy from **`33.33%` → `43.33%` (`Macro-F1: 0.2923 → 0.4215`)**, binary foul accuracy from **`66.67%` → `76.67%` (`ROC-AUC: 0.5938 → 0.8063`)**, and whistle-frame precision by **`7.3×` (`3.211s` → `0.440s` MAE; `0.059s` median error)**—while cueing an instant ball-locked multi-angle whistle timestamp in **`7.15s` (`18.9×` faster than manual VAR; `14.53s` with full 540p H.264 HUD video, `9.3×` faster)**. See **[`docs/SLIDESHOW_AND_PAPER_DATA.md`](docs/SLIDESHOW_AND_PAPER_DATA.md)** for full tables, LaTeX equations, and 300-DPI figures.
 
 1. **Single Clean Ball-Box Visual Output (`boris-gans/basketball-yolo11s-detect`, `19.2 MB`)**:
    - Renders **ONLY ONE smooth bounding box around the basketball (`ball_box`)** on output videos — zero cluttered full-court player boxes.
@@ -12,10 +14,10 @@ A **Single Ball-Box Spatiotemporal Computer Vision & Multi-View Video Assistant 
 3. **Pretrained `Swin3D-S` (`49.8M`) + VARS Multi-View Gated Attention Pooling**:
    - Inspired by **VARS (`SoccerNet-MVFoul`, Held et al., CVPRW)**, aggregates multiple replay camera angles or temporal windows per play via **Gated Multi-View Attention** while executing the 3D backbone only on unmasked views (`x[view_mask]`) to save T4 VRAM.
    - Trained with `shuffle=True` play-level bags + damped Class-Balanced Focal Loss (eliminating squared oversampling collapse) and calibrated temperature scaling.
-4. **2-Tab AI Referee Studio Web App (`app.py` — Async Python Tornado + Zero-Build HTML5/CSS3/ES6 JS & `<canvas>`, optional Gradio fallback)**:
+4. **2-Tab Human-in-the-Loop VAR Co-Pilot Web App (`app.py` — Async Python Tornado + Zero-Build HTML5/CSS3/ES6 JS & `<canvas>`, optional Gradio fallback)**:
    - **Web Framework**: Non-blocking **Python Tornado** HTTP/REST server (`512 MB` upload buffer, byte-range MP4 `<video>` streaming, BLAKE2b upload/tracking caches, background thread-pool GPU execution, Colab iframe proxy) serving a self-contained **Vanilla HTML5 + CSS3 + ES6 JavaScript + HTML5 `<canvas>` Single-Page App** with zero Node/Webpack build steps (plus an optional `gradio.Blocks` public-tunnel mode via `--gradio` / `--share`).
-   - **Tab 1 (`Live Play Review & VAR Desk`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity (default `0.65` with `< 0.5 ms` client-side odds & threshold scaling across `[0.25, 0.95]`), Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, **use the Frame-by-Frame Slider to pin exact Foul / Whistle and No-Foul frames**, and save labeled plays to your tuning set in `< 1 s`.
-   - **Tab 2 (`Model Studio & Fine-Tuner`)**: Expand a balanced multi-hundred-play **Real NBA Base Dataset** from `onball_plays.csv` (`6,195` Replay + `2,517` L2M -> `8,710` deduplicated plays) + `data/raw/`, warm-start fine-tune with `L2-SP` + Whistle Frame Gaussian KL loss (`frozen_cached` finishes in `~3–6 s` locally!), and hot-reload checkpoints into Tab 1.
+   - **Tab 1 (`Live VAR Co-Pilot Desk & Replay Review`)**: Upload/drop clips, trim start/end, switch `.pt` checkpoints, adjust Whistle Sensitivity (default `0.65` with `< 0.5 ms` client-side odds & threshold scaling across `[0.25, 0.95]`), Charge/Block Balance, Temperature, Ball Box Size Multiplier, Slow-Mo (`0.5x`), and Ball Box / Spotlight / HUD toggles, **use the Frame-by-Frame Slider to confirm or override calls by pinning exact Foul / Whistle and No-Foul frames**, and save human-verified plays to your active-learning tuning set in `< 1 s`.
+   - **Tab 2 (`Active-Learning Model Studio & Fast Fine-Tuner`)**: Expand a balanced multi-hundred-play **Real NBA Base Dataset** from `onball_plays.csv` (`6,195` Replay + `2,517` L2M -> `8,710` deduplicated plays; `511` clean tubes across `431` plays pre-installed in `data/tubes/`), warm-start fine-tune on human official feedback with `L2-SP` + Whistle Frame Gaussian KL loss (`frozen_cached` finishes in **`5.35–6.08s`** locally!), and hot-reload updated checkpoints into Tab 1.
 
 > **Full Technical Architecture, Model Implementation Details, Web Framework Specs & Bibliography**: See the root **[`../README.md`](../README.md)**.
 
@@ -90,15 +92,18 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
    - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,710` verified on-ball plays** across all 8 Replay Archive seasons + multi-season L2M reports through Dec 2026, including `629` Offensive Fouls and `1,468` `2026-27` plays) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced & Replay/L2M-interleaved clips (`3,200` on High-RAM).
-   - Archives extracted tubes to Google Drive (`onball_tubes_v3_fullscale.tar`) and downloads full-precision `best_ai_ref.pt` (plus compact `best_ai_ref_local_lite.pt`).
+   - Archives extracted tubes to Google Drive (`onball_tubes_v4_copilot.tar`) and downloads full-precision `best_ai_ref.pt` (plus compact `best_ai_ref_local_lite.pt`).
 
 ### B. Run Locally via Web Studio or CLI
 ```bash
 # Launch the 2-Tab AI Referee Studio Web App (http://127.0.0.1:7860)
 ./venv/bin/python reworked-AI-Ref/app.py
 
-# Evaluate all held-out clips in data/test/
+# Quick-evaluate the 10 demo clips in data/test/ (with H.264 HUD rendering)
 ./venv/bin/python -m ai_ref predict --test-dir
+
+# Evaluate the full 60-play game-disjoint held-out benchmark in data/metadata/test_onball.csv
+./venv/bin/python -m ai_ref predict --full-test --no-render
 
 # Or run the full CLI workflow from reworked-AI-Ref/:
 cd reworked-AI-Ref
@@ -111,7 +116,32 @@ cd reworked-AI-Ref
 
 ---
 
-## 5. Documentation
+## 5. Verified Game-Disjoint Benchmark & VAR Speedup Summary (`N = 60` Held-Out Plays)
+
+Evaluated on **`data/metadata/test_onball.csv`** (`N = 60` strictly `1:1:1` balanced plays across **`29` isolated NBA games** with **`0%` `game_id` overlap** against the `356`-play / `144`-game Base Corpus and `75`-play / `34`-game Human Active-Learning Pool; Apple Silicon `MPS`):
+
+| Model / Progression Stage | Tab 2 Tune Time | 3-Class Acc | Macro-F1 | OvR Macro AUC | Binary Foul Acc | Binary ROC-AUC | Whistle MAE / Median | Decision Latency (`MPS`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Legacy Pre-Fix Baseline** | — | `33.33%` | `0.2923` | `0.5621` | `66.67%` | `0.5938` | `3.211s` / `2.068s` | `10.812s` (`25.40s` w/ HUD) |
+| **16-D Pose Kinematics Only** *(Ablation)* | — | `35.00%` | `0.2032` | `0.5400` | `66.67%` | `0.5700` | `0.388s` / `0.133s` | `6.785s` |
+| **`Swin3D-S` Visual Single-View** *(Ablation)* | — | `25.00%` | `0.1821` | `0.5212` | `65.00%` | `0.7275` | `0.040s` / `0.034s` | `7.047s` |
+| **Dual-Stream Single-View, No VARS** *(Ablation)* | — | `36.67%` | `0.3530` | `0.5442` | `71.67%` | `0.7350` | `0.122s` / `0.050s` | `7.059s` |
+| **Clean Automated Base (`+0` Human, VARS)** | `0.00s` | `35.00%` | `0.3360` | `0.5704` | `71.67%` | `0.7612` | `0.509s` / `0.117s` | **`7.154s`** |
+| **VAR Co-Pilot (`+25` Human Plays)** | **`5.35s`** | `40.00%` | `0.3924` | `0.5767` | **`76.67%`** | `0.7775` | `0.497s` / `0.092s` | **`7.154s`** |
+| **VAR Co-Pilot (`+50` Human Plays)** | **`5.89s`** | `38.33%` | `0.3857` | `0.6117` | `75.00%` | `0.7988` | **`0.439s`** / `0.092s` | **`7.154s`** |
+| **Production VAR Co-Pilot (`+75` Human)** | **`6.08s`** | **`43.33%`** | **`0.4215`** | **`0.6358`** | **`76.67%`** | **`0.8063`** | `0.440s` / **`0.059s`** | **`7.154s` (`18.9×` vs `135s` VAR)** |
+
+- **300-DPI Publication Figures (`docs/figures/`):**
+  - [`docs/figures/fig1_confusion_matrix_comparison.png`](docs/figures/fig1_confusion_matrix_comparison.png) — Before (`5%` Legal recall) vs. After (`70%` Legal recall, `43.3%` 3-class acc) `3×3` confusion matrices
+  - [`docs/figures/fig2_human_in_the_loop_progression.png`](docs/figures/fig2_human_in_the_loop_progression.png) — Human-in-the-loop `+0 → +25 → +50 → +75` progression (`5.35–6.08s` cached fine-tuning)
+  - [`docs/figures/fig3_ablation_study.png`](docs/figures/fig3_ablation_study.png) — 5-way modality & VARS multi-view ablation study
+  - [`docs/figures/fig4_roc_and_calibration.png`](docs/figures/fig4_roc_and_calibration.png) — One-vs-Rest & Binary Foul ROC curves (`AUC = 0.8063`) + `7.3×` whistle timing improvement (`86.67%` within `±0.5s`)
+  - [`docs/figures/fig5_var_latency_speedup.png`](docs/figures/fig5_var_latency_speedup.png) — `7.15s` decision (`18.9×` faster) & `14.53s` full 540p H.264 HUD video (`9.3×` faster) vs. `~135s` manual NBA VAR reviews
+
+---
+
+## 6. Documentation
+- **[Slideshow Deck Blueprint, Paper Tables, LaTeX Equations & 300-DPI Figures](docs/SLIDESHOW_AND_PAPER_DATA.md)**
 - **[Architecture, Kalman + Role Tracking & VARS Multi-View Math](docs/ARCHITECTURE.md)**
 - **[Normal-RAM Colab T4 -> Local Studio Workflow Guide](docs/COLAB_AND_LOCAL_GUIDE.md)**
 - **[Pre-Seeded + Live Multi-Source Data Pipeline](docs/DATA_PIPELINE.md)**

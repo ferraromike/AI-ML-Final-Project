@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--lr", type=float, default=None)
     p_train.add_argument(
         "--backbone-mode",
-        choices=["full_finetune", "partial_finetune", "frozen_cached"],
+        choices=["full_finetune", "partial_finetune", "stage4_finetune", "frozen_cached"],
         default=None,
     )
     p_train.add_argument("--init-checkpoint", default=None, help="Optional checkpoint to warm-start fine-tuning.")
@@ -107,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred = sub.add_parser("predict", help="Evaluate video clip(s) and render ball-focused Referee HUD MP4.")
     p_pred.add_argument("--video", default=None, help="Path to a single basketball video clip.")
     p_pred.add_argument("--test-dir", action="store_true", help="Batch-evaluate all clips inside data/test/.")
+    p_pred.add_argument(
+        "--full-test",
+        action="store_true",
+        help="Batch-evaluate the full expanded game-disjoint test_onball.csv held-out benchmark.",
+    )
     p_pred.add_argument("--profile", default="auto", choices=["auto", "colab-t4", "local-lite"])
     p_pred.add_argument("--device", default="auto")
     p_pred.add_argument("--detector", default="basketball_yolo11s", choices=["basketball_yolo11s", "yolo11n"])
@@ -245,12 +250,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prof = get_hardware_profile(args.profile, device_override=args.device, detector_mode=args.detector)
         configure_runtime_environment(prof)
         ckpt = Path(args.checkpoint) if args.checkpoint else None
-        if args.test_dir:
+        if args.test_dir or args.full_test:
             batch_out = evaluate_test_directory(
                 profile=prof,
                 test_dir=TEST_DIR,
                 checkpoint_path=ckpt,
                 foul_sensitivity=args.sensitivity,
+                ball_box_scale=args.ball_box_scale,
+                render_annotated=not args.no_render,
+                include_manifest_clips=bool(args.full_test),
             )
             print(json.dumps(batch_out, indent=2))
             return 0

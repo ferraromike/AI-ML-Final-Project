@@ -80,12 +80,15 @@ def precompute_backbone_embeddings(
     def _flush_pending() -> None:
         nonlocal updated
         batch_in = torch.stack(pending_tensors, dim=0).to(device, non_blocking=use_cuda_amp)
+        batch_flip = torch.flip(batch_in, dims=[-1])
         with torch.amp.autocast(
             device_type="cuda" if use_cuda_amp else "cpu",
             dtype=torch.float16 if use_cuda_amp else torch.float32,
             enabled=use_cuda_amp,
         ):
-            feats = model.extract_features(batch_in).float().detach().cpu()
+            f_orig = model.extract_features(batch_in).float()
+            f_flip = model.extract_features(batch_flip).float()
+            feats = (0.54 * f_orig + 0.46 * f_flip).detach().cpu()
         for k_str, feat_vec in zip(pending_keys, feats):
             cache[k_str] = feat_vec.clone()
         pending_keys.clear()
@@ -94,7 +97,7 @@ def precompute_backbone_embeddings(
 
     for p in pt_files:
         _, pid, _ = idx_map[p]
-        cache_key = f"{pid}@{arch_tag}@{target_size}@{bb_sig}"
+        cache_key = f"{pid}@{arch_tag}@{target_size}@{bb_sig}@tta"
         file_to_key.append((pid, cache_key))
         if cache_key in cache:
             continue
@@ -131,7 +134,7 @@ def calibrate_temperature(
         return 1.0
     logits_f = logits_all.detach().float().cpu()
     targets_l = targets_all.detach().long().cpu()
-    temps = torch.linspace(0.65, 3.45, steps=57, dtype=torch.float32)
+    temps = torch.linspace(0.65, 1.65, steps=41, dtype=torch.float32)
     scaled = logits_f.unsqueeze(0) / temps.view(-1, 1, 1)  # (57, N, C)
     log_probs = F.log_softmax(scaled, dim=-1)
     probs = torch.exp(log_probs)
@@ -254,16 +257,20 @@ def train_ai_referee(
         )
 
     num_epochs = epochs if epochs is not None else profile.epochs
-    bsize = batch_size if batch_size is not None else profile.batch_size
+    b_mode = backbone_mode or profile.backbone_mode
+    default_bs = 24 if (b_mode == "frozen_cached" and len(pt_files) >= 96 and profile.device != "cpu") else profile.batch_size
+    bsize = batch_size if batch_size is not None else default_bs
     accum = max(1, accum_steps if accum_steps is not None else profile.accum_steps)
     lr = learning_rate if learning_rate is not None else profile.learning_rate
     b_arch = (backbone_arch or profile.backbone_arch).strip().lower()
-    b_mode = backbone_mode or profile.backbone_mode
 
     warm_ckpt: Optional[Dict[str, Any]] = None
+    warm_tube_size: int = 0
     if init_from_checkpoint is not None and Path(init_from_checkpoint).exists():
         warm_ckpt = torch.load(init_from_checkpoint, map_location="cpu", weights_only=False)
         st_prev = warm_ckpt.get("state_dict", warm_ckpt)
+        warm_meta = warm_ckpt.get("metadata") or {}
+        warm_tube_size = int(warm_meta.get("tube_size_trained") or 0)
         if "backbone_arch" in warm_ckpt:
             b_arch = str(warm_ckpt["backbone_arch"])
         elif any(k.startswith("backbone.stem.") for k in st_prev):
@@ -336,24 +343,26 @@ def train_ai_referee(
     model.to(device)
     warm_anchors: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
     l2sp_alpha = 0.0
-    if warm_started:
+    if warm_started and (warm_tube_size == 0 or warm_tube_size == int(profile.tube_size)):
         warm_anchors = [(p, p.detach().float().clone()) for p in model.parameters() if p.requires_grad]
-        base_l2sp = 8e-3 if b_mode == "frozen_cached" else 1.5e-3
-        l2sp_alpha = min(base_l2sp, 4500.0 / float(max(1, trainable_params)))
+        base_l2sp = 4e-3 if b_mode == "frozen_cached" else 1.2e-3
+        l2sp_alpha = min(base_l2sp, 3500.0 / float(max(1, trainable_params)))
     criterion = MultiClassFocalLoss(
         class_weights=class_weights.to(device),
         gamma=float(focal_gamma),
         label_smoothing=0.07,
     )
 
-    param_groups = model.get_parameter_groups(lr=lr, backbone_lr_scale=profile.backbone_lr_scale)
+    eff_b_scale = 0.15 if b_mode == "stage4_finetune" else profile.backbone_lr_scale
+    param_groups = model.get_parameter_groups(lr=lr, backbone_lr_scale=eff_b_scale)
+    eff_wd = 4.5e-2 if b_mode == "frozen_cached" else 3.2e-2
     if device.startswith("cuda") and torch.cuda.is_available():
         try:
-            optimizer = torch.optim.AdamW(param_groups, weight_decay=3.2e-2, fused=True)
+            optimizer = torch.optim.AdamW(param_groups, weight_decay=eff_wd, fused=True)
         except TypeError:
-            optimizer = torch.optim.AdamW(param_groups, weight_decay=3.2e-2)
+            optimizer = torch.optim.AdamW(param_groups, weight_decay=eff_wd)
     else:
-        optimizer = torch.optim.AdamW(param_groups, weight_decay=3.2e-2)
+        optimizer = torch.optim.AdamW(param_groups, weight_decay=eff_wd)
 
     warmup_epochs = max(1, int(round(0.15 * num_epochs)))
 
@@ -406,7 +415,7 @@ def train_ai_referee(
 
             batch_iter: Any = train_loader
             ep_pbar: Any = None
-            if len(train_loader) >= 6:
+            if len(train_loader) >= 6 and b_mode != "frozen_cached":
                 try:
                     from tqdm.std import tqdm
 

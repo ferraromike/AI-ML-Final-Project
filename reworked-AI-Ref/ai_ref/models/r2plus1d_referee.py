@@ -344,6 +344,21 @@ class BallCentricR2Plus1DReferee(nn.Module):
                 if layer4 is not None:
                     for param in layer4.parameters():
                         param.requires_grad = True
+        elif mode == "stage4_finetune":
+            if self.backbone_arch.startswith("swin3d"):
+                feats = getattr(self.backbone, "features", None)
+                if feats is not None and len(feats) >= 1:
+                    for param in feats[-1].parameters():
+                        param.requires_grad = True
+                norm_layer = getattr(self.backbone, "norm", None)
+                if norm_layer is not None:
+                    for param in norm_layer.parameters():
+                        param.requires_grad = True
+            else:
+                layer4 = getattr(self.backbone, "layer4", None)
+                if layer4 is not None:
+                    for param in layer4.parameters():
+                        param.requires_grad = True
         elif mode in ("frozen", "frozen_cached"):
             pass
         else:
