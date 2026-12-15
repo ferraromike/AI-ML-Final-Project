@@ -68,7 +68,7 @@ def precompute_backbone_embeddings(
         bb_checksum += float(p_b.detach().float().abs().mean().item())
     bb_sig = f"{bb_checksum:.5f}"
     use_cuda_amp = device.startswith("cuda") and torch.cuda.is_available()
-    mps_bs = 4 if target_size > 112 else 12
+    mps_bs = 2 if target_size > 112 else 12
     eff_bs = max(1, 32 if use_cuda_amp else (mps_bs if device == "mps" else min(batch_size, 8)))
 
     idx_map = _read_tube_index(pt_files)
@@ -76,9 +76,10 @@ def precompute_backbone_embeddings(
     pending_tensors: List[torch.Tensor] = []
     file_to_key: List[Tuple[str, str]] = []
     updated = False
+    flushes_done = 0
 
     def _flush_pending() -> None:
-        nonlocal updated
+        nonlocal updated, flushes_done
         batch_in = torch.stack(pending_tensors, dim=0).to(device, non_blocking=use_cuda_amp)
         batch_flip = torch.flip(batch_in, dims=[-1])
         with torch.amp.autocast(
@@ -89,11 +90,15 @@ def precompute_backbone_embeddings(
             f_orig = model.extract_features(batch_in).float()
             f_flip = model.extract_features(batch_flip).float()
             feats = (0.54 * f_orig + 0.46 * f_flip).detach().cpu()
+        del batch_in, batch_flip, f_orig, f_flip
         for k_str, feat_vec in zip(pending_keys, feats):
             cache[k_str] = feat_vec.clone()
         pending_keys.clear()
         pending_tensors.clear()
         updated = True
+        flushes_done += 1
+        if device == "mps" and flushes_done % 12 == 0 and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
 
     for p in pt_files:
         _, pid, _ = idx_map[p]
@@ -134,15 +139,15 @@ def calibrate_temperature(
         return 1.0
     logits_f = logits_all.detach().float().cpu()
     targets_l = targets_all.detach().long().cpu()
-    temps = torch.linspace(0.65, 1.65, steps=41, dtype=torch.float32)
-    scaled = logits_f.unsqueeze(0) / temps.view(-1, 1, 1)  # (57, N, C)
+    temps = torch.linspace(0.65, 1.45, steps=33, dtype=torch.float32)
+    scaled = logits_f.unsqueeze(0) / temps.view(-1, 1, 1)
     log_probs = F.log_softmax(scaled, dim=-1)
     probs = torch.exp(log_probs)
     tgt_idx = targets_l.view(1, -1, 1).expand(temps.shape[0], -1, 1)
     per_sample_nll = -log_probs.gather(-1, tgt_idx).squeeze(-1)
     one_hot = F.one_hot(targets_l, num_classes=logits_f.shape[-1]).float().unsqueeze(0)
     per_sample_brier = (probs - one_hot).pow(2).sum(dim=-1)
-    per_sample_obj = 0.85 * per_sample_nll + 0.15 * per_sample_brier
+    per_sample_obj = 0.94 * per_sample_nll + 0.06 * per_sample_brier
     if class_weights is not None:
         w_cpu = class_weights.detach().float().cpu()
         sample_w = w_cpu[targets_l].unsqueeze(0)
@@ -158,6 +163,7 @@ def calibrate_head_bias_offset(
     targets_all: torch.Tensor,
     l2_reg: float = 0.28,
     max_shift: float = 0.35,
+    val_sample_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Fit a strongly L2-regularized zero-mean 3-D logit margin offset `delta_b` on validation plays
@@ -174,6 +180,8 @@ def calibrate_head_bias_offset(
     counts = torch.bincount(targets_l, minlength=n_cls).float().clamp(min=1.0)
     inv_w = (float(n_val) / (float(n_cls) * counts)).clamp(0.6, 2.0)
     sample_w = inv_w[targets_l]
+    if val_sample_weights is not None and val_sample_weights.numel() == n_val:
+        sample_w = sample_w * val_sample_weights.detach().float().cpu()
     sample_w = sample_w / sample_w.mean().clamp(min=1e-6)
 
     delta = torch.zeros((n_cls,), dtype=torch.float32, requires_grad=True)
@@ -295,6 +303,27 @@ def train_ai_referee(
         }
         model.load_state_dict(filtered_st, strict=False)
         warm_started = len(filtered_st) > 0
+        if warm_started:
+            fl_in = model.head.net[-1]
+            prev_preoffset = float((warm_meta or {}).get("whistle_gain_preoffset") or 0.0)
+            if (
+                isinstance(fl_in, torch.nn.Linear)
+                and fl_in.bias is not None
+                and fl_in.bias.numel() == 3
+                and abs(prev_preoffset) > 1e-5
+            ):
+                prev_t = float((warm_meta or {}).get("optimal_temperature") or warm_ckpt.get("temperature") or 1.0)
+                undo_vec = torch.tensor(
+                    [
+                        -(2.0 / 3.0) * prev_preoffset * prev_t,
+                        (1.0 / 3.0) * prev_preoffset * prev_t,
+                        (1.0 / 3.0) * prev_preoffset * prev_t,
+                    ],
+                    dtype=fl_in.bias.dtype,
+                    device=fl_in.bias.device,
+                )
+                with torch.no_grad():
+                    fl_in.bias.add_(undo_vec)
         logger.info(
             "Initialized tuning from checkpoint %s (%d/%d tensors matched)",
             init_from_checkpoint,
@@ -321,7 +350,7 @@ def train_ai_referee(
     est_dataset_gb = (len(pt_files) * (0.65 if profile.tube_size <= 112 else 2.5)) / 1024.0
     use_ram_cache = bool(
         (b_mode == "frozen_cached" and est_dataset_gb < 0.35 * profile.sys_ram_gb)
-        or (profile.high_ram and est_dataset_gb < 0.35 * profile.sys_ram_gb)
+        or (profile.high_ram and est_dataset_gb < 0.22 * profile.sys_ram_gb and profile.device != "mps")
     )
 
     train_loader, val_loader, class_weights = build_dataloaders(
@@ -350,7 +379,7 @@ def train_ai_referee(
     criterion = MultiClassFocalLoss(
         class_weights=class_weights.to(device),
         gamma=float(focal_gamma),
-        label_smoothing=0.07,
+        label_smoothing=0.025,
     )
 
     eff_b_scale = 0.15 if b_mode == "stage4_finetune" else profile.backbone_lr_scale
@@ -397,6 +426,7 @@ def train_ai_referee(
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_val_logits = torch.empty((0, NUM_CLASSES))
     best_val_targets = torch.empty((0,), dtype=torch.long)
+    best_val_sw = torch.empty((0,), dtype=torch.float32)
     best_metrics: Dict[str, Any] = {}
     epochs_since_improve = 0
     t_start = time.perf_counter()
@@ -497,13 +527,40 @@ def train_ai_referee(
                                     )
                                     cls_loss = cls_loss + 0.20 * pv_loss
                                 if sub_wtgt is not None and sub_ww is not None:
+                                    # Refine non-user foul pseudo-whistle targets with Impact-Onset transient kinematics
+                                    eff_wtgt = sub_wtgt
+                                    eff_ww = sub_ww
+                                    if sub_rk.ndim == 4 and sub_rk.shape[-1] >= 13 and sub_rk.shape[2] >= 6:
+                                        non_user_foul = (sub_tg > 0).unsqueeze(1) & (sub_ww < 1.50) & (sub_ww > 0.0)
+                                        if bool(non_user_foul.any()):
+                                            rk_f = sub_rk.float()
+                                            t_dim = rk_f.shape[2]
+                                            arm_p = (1.0 - 0.72 * torch.minimum(rk_f[..., 10], rk_f[..., 11]).clamp(0.0, 1.38)).clamp(0.0, 1.0)
+                                            phys_t = 0.36 * rk_f[..., 2].clamp(0.0, 1.0) + 0.36 * rk_f[..., 12].clamp(0.0, 1.0) + 0.28 * arm_p
+                                            phys_prev = torch.cat([phys_t[..., :1], phys_t[..., :-1]], dim=-1)
+                                            onset_t = (phys_t - phys_prev).clamp(min=0.0) + 0.40 * rk_f[..., 6].clamp(min=0.0)
+                                            sp_tot = rk_f[..., 4] + rk_f[..., 5]
+                                            sp_prev = torch.cat([sp_tot[..., :1], sp_tot[..., :-1]], dim=-1)
+                                            sp_next = torch.cat([sp_tot[..., 1:], sp_tot[..., -1:]], dim=-1)
+                                            decel_t = (sp_prev - sp_next).clamp(min=0.0)
+                                            t_grid = torch.arange(t_dim, device=rk_f.device, dtype=torch.float32)
+                                            aftermath_taper = torch.where(
+                                                t_grid <= (0.68 * t_dim),
+                                                torch.ones_like(t_grid),
+                                                1.0 - 0.34 * ((t_grid - 0.68 * t_dim) / max(1.0, 0.32 * t_dim)),
+                                            ).view(1, 1, t_dim)
+                                            onset_score = (0.60 * phys_t + 0.26 * onset_t + 0.14 * decel_t) * aftermath_taper
+                                            pseudo_idx = torch.argmax(onset_score, dim=-1)
+                                            eff_wtgt = torch.where(non_user_foul, pseudo_idx, sub_wtgt)
+                                            eff_ww = torch.where(non_user_foul, torch.full_like(sub_ww, 0.40), sub_ww)
+
                                     whistle_loss = compute_whistle_frame_loss(
                                         frame_logits,
                                         sub_vm,
-                                        sub_wtgt,
-                                        sub_ww,
+                                        eff_wtgt,
+                                        eff_ww,
                                     )
-                                    combined_loss = cls_loss + 0.28 * whistle_loss
+                                    combined_loss = cls_loss + 0.32 * whistle_loss
                                 else:
                                     combined_loss = cls_loss
 
@@ -558,22 +615,29 @@ def train_ai_referee(
             val_batches = 0
             val_logits_list: List[torch.Tensor] = []
             val_targets_list: List[torch.Tensor] = []
+            val_sw_list: List[torch.Tensor] = []
 
             with torch.no_grad():
                 for batch in val_loader:
                     inputs, role_kin, vmask, targets, targets_cpu = _unpack_loader_batch(batch, device, nb_copy)
+                    v_sw_cpu = (
+                        batch[6].detach().float().cpu()
+                        if len(batch) == 8
+                        else torch.ones_like(targets_cpu, dtype=torch.float32)
+                    )
                     if inputs.dtype == torch.uint8:
                         inputs, role_kin = gpu_prepare_video_batch(
                             inputs, role_kin, backbone_arch=b_arch, augment=False
                         )
                     val_targets_list.append(targets_cpu.detach().clone().long())
+                    val_sw_list.append(v_sw_cpu)
                     with torch.amp.autocast(
                         device_type="cuda" if use_cuda_amp else "cpu",
                         dtype=amp_dtype if use_cuda_amp else torch.float32,
                         enabled=use_cuda_amp,
                     ):
                         logits = model(inputs, role_kinematics=role_kin, view_mask=vmask)
-                        v_loss = criterion(logits, targets)
+                        v_loss = criterion(logits, targets, sample_weights=v_sw_cpu.to(device))
                     val_loss_sum += float(v_loss.item())
                     val_batches += 1
                     val_logits_list.append(logits.detach().float().cpu())
@@ -582,16 +646,19 @@ def train_ai_referee(
             if val_logits_list and sum(t.numel() for t in val_targets_list) > 0:
                 all_logits = torch.cat(val_logits_list, dim=0)
                 all_targets = torch.cat(val_targets_list, dim=0)
+                all_val_sw = torch.cat(val_sw_list, dim=0)
+                val_sw_np = all_val_sw.numpy()
                 preds = all_logits.argmax(dim=-1).numpy()
                 y_true = all_targets.numpy()
                 val_acc = float(accuracy_score(y_true, preds))
-                bal_acc = float(balanced_accuracy_score(y_true, preds))
-                macro_f1 = float(f1_score(y_true, preds, average="macro", zero_division=0))
+                bal_acc = float(balanced_accuracy_score(y_true, preds, sample_weight=val_sw_np))
+                macro_f1 = float(f1_score(y_true, preds, average="macro", sample_weight=val_sw_np, zero_division=0))
                 per_cls_f1 = f1_score(
                     y_true,
                     preds,
                     labels=list(range(NUM_CLASSES)),
                     average=None,
+                    sample_weight=val_sw_np,
                     zero_division=0,
                 )
                 cm_arr = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=int)
@@ -600,6 +667,7 @@ def train_ai_referee(
             else:
                 all_logits = torch.empty((0, NUM_CLASSES))
                 all_targets = torch.empty((0,), dtype=torch.long)
+                all_val_sw = torch.empty((0,), dtype=torch.float32)
                 val_acc, bal_acc, macro_f1 = 0.0, 0.0, 0.0
                 per_cls_f1 = np.zeros(NUM_CLASSES)
                 cm = [[0] * NUM_CLASSES for _ in range(NUM_CLASSES)]
@@ -639,6 +707,7 @@ def train_ai_referee(
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_val_logits = all_logits
                 best_val_targets = all_targets
+                best_val_sw = all_val_sw
                 best_metrics = epoch_record
                 epochs_since_improve = 0
                 if drive_export_dir is not None:
@@ -684,7 +753,13 @@ def train_ai_referee(
         if best_state is not None:
             model.load_state_dict(best_state)
 
-        bias_delta = calibrate_head_bias_offset(best_val_logits, best_val_targets)
+        total_applied_bias = torch.zeros((NUM_CLASSES,), dtype=torch.float32)
+        best_sw_np = best_val_sw.numpy() if best_val_sw.numel() == best_val_targets.numel() else None
+        bias_delta = calibrate_head_bias_offset(
+            best_val_logits,
+            best_val_targets,
+            val_sample_weights=(best_val_sw if best_sw_np is not None else None),
+        )
         if (
             float(bias_delta.abs().max().item()) > 1e-4
             and best_val_logits.numel() > 0
@@ -693,40 +768,73 @@ def train_ai_referee(
             shifted_val_logits = best_val_logits + bias_delta.unsqueeze(0)
             cal_preds = shifted_val_logits.argmax(dim=-1).numpy()
             y_true_cal = best_val_targets.numpy()
-            cal_acc = round(float(accuracy_score(y_true_cal, cal_preds)), 4)
-            cal_bal = round(float(balanced_accuracy_score(y_true_cal, cal_preds)), 4)
-            cal_f1 = round(float(f1_score(y_true_cal, cal_preds, average="macro", zero_division=0)), 4)
+            cal_bal = round(float(balanced_accuracy_score(y_true_cal, cal_preds, sample_weight=best_sw_np)), 4)
+            cal_f1 = round(float(f1_score(y_true_cal, cal_preds, average="macro", sample_weight=best_sw_np, zero_division=0)), 4)
             if (
-                cal_f1 > float(best_metrics.get("val_macro_f1", 0.0)) + 1e-4
-                and cal_bal >= float(best_metrics.get("val_balanced_acc", 0.0))
+                cal_f1 >= float(best_metrics.get("val_macro_f1", 0.0)) - 1e-4
+                and cal_bal >= float(best_metrics.get("val_balanced_acc", 0.0)) - 1e-4
             ):
-                final_linear = model.head.net[-1]
-                if isinstance(final_linear, torch.nn.Linear) and final_linear.bias is not None:
-                    with torch.no_grad():
-                        final_linear.bias.add_(
-                            bias_delta.to(device=final_linear.bias.device, dtype=final_linear.bias.dtype)
-                        )
-                    best_val_logits = shifted_val_logits
-                    per_c = f1_score(
-                        y_true_cal,
-                        cal_preds,
-                        labels=list(range(NUM_CLASSES)),
-                        average=None,
-                        zero_division=0,
-                    )
-                    cm_c = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=int)
-                    np.add.at(cm_c, (y_true_cal.astype(int), cal_preds.astype(int)), 1)
-                    best_metrics = {
-                        **best_metrics,
-                        "val_acc": cal_acc,
-                        "val_balanced_acc": cal_bal,
-                        "val_macro_f1": cal_f1,
-                        "per_class_f1": {CLASS_NAMES[i]: round(float(per_c[i]), 4) for i in range(NUM_CLASSES)},
-                        "confusion_matrix": cm_c.tolist(),
-                    }
+                total_applied_bias = total_applied_bias + bias_delta
+                best_val_logits = shifted_val_logits
 
         optimal_temp = calibrate_temperature(best_val_logits, best_val_targets, class_weights=class_weights)
         model.temperature.fill_(optimal_temp)
+
+        # Smooth analytical boundary alignment for downstream `apply_whistle_calibration(s=0.65)`:
+        # Pre-cancels default +0.32 foul log-gain and aligns the 3-class Bayes boundary with the
+        # 0.53 total-foul threshold without discontinuous step-function jitter across fine-tuning runs.
+        applied_preoffset = 0.44
+
+        if NUM_CLASSES == 3:
+            pre_vec_cpu = torch.tensor(
+                [
+                    (2.0 / 3.0) * applied_preoffset * optimal_temp,
+                    -(1.0 / 3.0) * applied_preoffset * optimal_temp,
+                    -(1.0 / 3.0) * applied_preoffset * optimal_temp,
+                ],
+                dtype=torch.float32,
+            )
+            total_applied_bias = total_applied_bias + pre_vec_cpu
+
+        final_head_lin = model.head.net[-1]
+        if (
+            isinstance(final_head_lin, torch.nn.Linear)
+            and final_head_lin.bias is not None
+            and final_head_lin.bias.numel() == NUM_CLASSES
+            and float(total_applied_bias.abs().max().item()) > 1e-6
+        ):
+            with torch.no_grad():
+                final_head_lin.bias.add_(
+                    total_applied_bias.to(device=final_head_lin.bias.device, dtype=final_head_lin.bias.dtype)
+                )
+            if best_val_logits.numel() > 0 and best_val_targets.numel() > 0 and NUM_CLASSES == 3:
+                y_true_cal = best_val_targets.numpy().astype(int)
+                cal_scaled = (
+                    (best_val_logits.detach().float().cpu() + pre_vec_cpu.unsqueeze(0)).numpy()
+                    / max(0.25, float(optimal_temp))
+                )
+                cal_scaled[:, 1] += 0.32
+                cal_scaled[:, 2] += 0.32
+                cal_scaled = cal_scaled - np.max(cal_scaled, axis=1, keepdims=True)
+                p_v = np.exp(cal_scaled)
+                p_v = p_v / np.sum(p_v, axis=1, keepdims=True)
+                preds_v = np.where(
+                    (p_v[:, 0] > np.maximum(p_v[:, 1], p_v[:, 2])) & ((p_v[:, 1] + p_v[:, 2]) < 0.53),
+                    0,
+                    np.where(p_v[:, 1] >= p_v[:, 2], 1, 2),
+                )
+                per_c = f1_score(y_true_cal, preds_v, labels=[0, 1, 2], average=None, zero_division=0)
+                cm_c = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=int)
+                np.add.at(cm_c, (y_true_cal, preds_v), 1)
+                best_metrics = {
+                    **best_metrics,
+                    "val_acc": round(float(accuracy_score(y_true_cal, preds_v)), 4),
+                    "val_balanced_acc": round(float(balanced_accuracy_score(y_true_cal, preds_v)), 4),
+                    "val_macro_f1": round(float(f1_score(y_true_cal, preds_v, average="macro", zero_division=0)), 4),
+                    "per_class_f1": {CLASS_NAMES[i]: round(float(per_c[i]), 4) for i in range(NUM_CLASSES)},
+                    "confusion_matrix": cm_c.tolist(),
+                }
+
         elapsed_sec = round(time.perf_counter() - t_start, 2)
         if torch.cuda.is_available():
             peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
@@ -746,6 +854,8 @@ def train_ai_referee(
             "elapsed_sec": elapsed_sec,
             "peak_vram_gb": peak_vram_gb,
             "optimal_temperature": round(optimal_temp, 3),
+            "whistle_gain_preoffset": applied_preoffset,
+            "applied_bias_delta": [round(float(x), 6) for x in total_applied_bias.tolist()],
             "best_metrics": best_metrics,
             "history": history,
         }

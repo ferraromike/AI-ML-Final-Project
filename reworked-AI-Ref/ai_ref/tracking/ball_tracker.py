@@ -75,6 +75,7 @@ class FrameBallTrack:
     bodies_in_box: int = 0
     contact_score: float = 0.0
     role_kinematics: Tuple[float, ...] = field(default_factory=lambda: (0.0,) * ROLE_KINEMATIC_DIM)
+    impact_whistle_score: float = 0.0
 
     @property
     def interaction_box(self) -> Tuple[int, int, int, int]:
@@ -236,6 +237,85 @@ def _box_iou(box_a: Tuple[float, float, float, float], box_b: Tuple[float, float
     area_a = max(1.0, (box_a[2] - box_a[0]) * (box_a[3] - box_a[1]))
     area_b = max(1.0, (box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
     return float(inter / (area_a + area_b - inter))
+
+
+def compute_live_broadcast_whistle_prior(
+    frame_idx: int,
+    total_frames: int,
+    fps: float,
+    shot_boundaries: Sequence[Tuple[int, int]],
+    for_whistle_selection: bool = True,
+) -> float:
+    """
+    Temporal action-core & camera-cut prior for whistle localization:
+      1. Never blow the whistle inside the dead 1.0s walk-around right before an internal camera cut
+         (`[cut_i - 1.0s .. cut_i]` when shot duration >= 2.5s).
+      2. Single-shot long broadcast clips (`>= 13.0s`): favor live action core `[0.34 .. 0.84]`,
+         suppressing early mid-court bring-up and post-whistle dead-ball huddles.
+      3. Multi-shot L2M broadcast clips (`>= 13.0s`) whose Shot 0 (`[0 .. first_cut]`) is `>= 8.5s` long
+         (full live play in Shot 0 followed by post-whistle replay/outro cuts, e.g. `0022600196_2132_05`):
+         anchor primary whistle selection on Shot 0's live action core `[0.34 .. 0.90]` and strongly
+         down-weight post-cut replay/outro tails (`> first_cut`).
+    """
+    eff_fps = max(1.0, float(fps))
+    n_tot = max(1, int(total_frames))
+    fi = int(np.clip(frame_idx, 0, n_tot - 1))
+    clip_dur = float(n_tot) / eff_fps
+
+    # Pre-cut dead walk-around & post-cut opening ramp guards across camera cuts
+    pre_cut_mult = 1.0
+    if len(shot_boundaries) >= 2:
+        for s_idx, (f_s, f_e) in enumerate(shot_boundaries):
+            shot_len_s = float(f_e - f_s + 1) / eff_fps
+            if f_s <= fi <= f_e and shot_len_s >= 3.0:
+                elapsed_s = float(fi - f_s) / eff_fps
+                if elapsed_s < 0.95:
+                    open_floor = 0.22 if for_whistle_selection else 0.55
+                    pre_cut_mult = min(pre_cut_mult, open_floor + (1.0 - open_floor) * max(0.0, elapsed_s / 0.95))
+            if s_idx < len(shot_boundaries) - 1 and f_s <= fi <= f_e and shot_len_s >= 2.5:
+                rem_s = float(f_e - fi) / eff_fps
+                if rem_s <= 1.0:
+                    pre_cut_mult = min(pre_cut_mult, 0.16 + 0.18 * max(0.0, rem_s))
+            elif s_idx == len(shot_boundaries) - 1 and f_s <= fi <= f_e and shot_len_s >= 2.5:
+                rem_last_s = float(f_e - fi) / eff_fps
+                if rem_last_s <= 0.65:
+                    pre_cut_mult = min(pre_cut_mult, 0.30)
+    elif clip_dur >= 4.0:
+        elapsed0_s = float(fi) / eff_fps
+        if elapsed0_s < 0.85:
+            open0 = 0.25 if for_whistle_selection else 0.60
+            pre_cut_mult = min(pre_cut_mult, open0 + (1.0 - open0) * max(0.0, elapsed0_s / 0.85))
+
+    if len(shot_boundaries) <= 1:
+        if clip_dur < 13.0 or n_tot <= 1:
+            return float(pre_cut_mult)
+        fr = float(fi) / float(max(1, n_tot - 1))
+        if fr < 0.34:
+            env = 0.28 + 0.72 * (fr / 0.34)
+        elif fr <= 0.84:
+            env = 1.0
+        else:
+            env = max(0.28, 1.0 - 0.64 * ((fr - 0.84) / 0.16))
+        return float(env * pre_cut_mult)
+
+    # Multi-shot clip: check if Shot 0 is a full live broadcast possession (>= 8.5s on a >= 13.0s clip)
+    s0_s, s0_e = int(shot_boundaries[0][0]), int(shot_boundaries[0][1])
+    s0_dur = float(s0_e - s0_s + 1) / eff_fps
+    if clip_dur >= 13.0 and s0_dur >= 8.5:
+        if fi <= s0_e:
+            fr0 = float(fi - s0_s) / float(max(1, s0_e - s0_s))
+            if fr0 < 0.34:
+                env0 = 0.28 + 0.72 * (fr0 / 0.34)
+            elif fr0 <= 0.90:
+                env0 = 1.0
+            else:
+                env0 = 0.32
+            return float(env0 * pre_cut_mult)
+        # Post-cut replay / outro tail on a live-play-first broadcast clip
+        tail_w = 0.20 if for_whistle_selection else 0.62
+        return float(tail_w * pre_cut_mult)
+
+    return float(pre_cut_mult)
 
 
 def _zero_phase_smooth(values: np.ndarray, alpha: float = 0.35, passes: int = 2) -> np.ndarray:
@@ -719,8 +799,15 @@ class BallCentricTracker:
             if is_ref:
                 continue
 
-            off_cue = cf_f if cid in BBALL_OFFENSE_ACTION_CLASS_IDS else 0.0
-            def_cue = cf_f if cid in BBALL_DEFENSE_BLOCK_CLASS_IDS else 0.0
+            # Distinguish active shooting/driving/shot-blocking (classes 7=jump-shot, 8=layup-dunk, 9=shot-block)
+            # from generic mid-court ball possession (class 6)
+            if cid in (7, 8):
+                off_cue = min(1.0, cf_f * 1.18)
+            elif cid in BBALL_OFFENSE_ACTION_CLASS_IDS:
+                off_cue = cf_f * 0.68
+            else:
+                off_cue = 0.0
+            def_cue = min(1.0, cf_f * 1.18) if cid in BBALL_DEFENSE_BLOCK_CLASS_IDS else 0.0
             players_by_box.append((x1, y1, x2, y2, cf_f, off_cue, def_cue))
 
         # Deduplicate multi-label detections on the SAME player (e.g., class 5 `player` + class 6 `player-in-possession`),
@@ -1113,6 +1200,10 @@ class BallCentricTracker:
         samp_ball_box = np.zeros((n_samp, 4), dtype=np.float64)
         samp_bodies_cnt = np.zeros(n_samp, dtype=np.int32)
         samp_contact = np.zeros(n_samp, dtype=np.float64)
+        samp_phys_col = np.zeros(n_samp, dtype=np.float64)
+        samp_closing_pos = np.zeros(n_samp, dtype=np.float64)
+        samp_speed_sum = np.zeros(n_samp, dtype=np.float64)
+        samp_sem_mult = np.full(n_samp, 0.72, dtype=np.float64)
         samp_kin = np.zeros((n_samp, ROLE_KINEMATIC_DIM), dtype=np.float64)
         samp_crop_hints = np.zeros((n_samp, 6), dtype=np.float64)
         samp_crop_hints[:, 0] = 0.50
@@ -1125,6 +1216,7 @@ class BallCentricTracker:
         prev_off_id: int = -1
         prev_def_id: int = -1
         prev_patch_gray: Optional[np.ndarray] = None
+        last_rim_xy: Optional[Tuple[float, float]] = None
 
         for s_idx in range(n_samp):
             if s_idx in shot_start_set:
@@ -1132,6 +1224,7 @@ class BallCentricTracker:
                 prev_off_id = -1
                 prev_def_id = -1
                 prev_patch_gray = None
+                last_rim_xy = None
 
             bx, by = float(samp_bx[s_idx]), float(samp_by[s_idx])
             bbox_zone = _make_ball_box(bx, by, float(ball_box_side), orig_w, orig_h)
@@ -1176,7 +1269,21 @@ class BallCentricTracker:
                 trk.cx += dx_pred
                 trk.cy += dy_pred
 
-            players_raw, _, _ = norm_dets[s_idx]
+            players_raw, _, rims_raw = norm_dets[s_idx]
+            if rims_raw:
+                best_rim = max(rims_raw, key=lambda r_item: r_item[3])
+                if last_rim_xy is None:
+                    last_rim_xy = (float(best_rim[0]), float(best_rim[1]))
+                else:
+                    last_rim_xy = (
+                        0.65 * last_rim_xy[0] + 0.35 * float(best_rim[0]),
+                        0.65 * last_rim_xy[1] + 0.35 * float(best_rim[1]),
+                    )
+            rim_prox = (
+                float(np.clip(1.15 - np.hypot(bx - last_rim_xy[0], by - last_rim_xy[1]) / max(80.0, 2.5 * float(ball_box_side)), 0.0, 1.0))
+                if last_rim_xy is not None
+                else 0.22
+            )
             high_dets = [p for p in players_raw if p[4] >= 0.34]
             low_dets = [p for p in players_raw if p[4] < 0.34]
 
@@ -1388,6 +1495,26 @@ class BallCentricTracker:
                         1.0,
                     )
                 )
+                arm_ball_prox = float(np.clip(1.0 - 0.80 * min(samp_kin[s_idx, 10], samp_kin[s_idx, 11]), 0.0, 1.0))
+                samp_phys_col[s_idx] = float(
+                    np.clip(
+                        0.44 * samp_contact[s_idx] + 0.30 * samp_kin[s_idx, 12] + 0.26 * arm_ball_prox,
+                        0.0,
+                        1.0,
+                    )
+                )
+                samp_closing_pos[s_idx] = float(max(0.0, closing_v))
+                samp_speed_sum[s_idx] = float(sp_off + sp_def)
+                sem_act = float(
+                    np.clip(
+                        0.56 * max(t_off.avg_off_cue, t_def.avg_def_cue)
+                        + 0.22 * (t_off.avg_off_cue + t_def.avg_def_cue)
+                        + 0.32 * rim_prox,
+                        0.0,
+                        1.0,
+                    )
+                )
+                samp_sem_mult[s_idx] = float(0.66 + 0.56 * sem_act)
             elif len(in_box_candidates) == 1 and shot_has_ball[s_idx] > 0.0:
                 # Heavily occluded / NMS-merged colliding silhouette inside the Ball Box
                 t_one, b1_clip, d1 = in_box_candidates[0]
@@ -1402,12 +1529,52 @@ class BallCentricTracker:
                         0.68,
                     )
                 )
+                samp_phys_col[s_idx] = float(0.75 * samp_contact[s_idx])
+                sem_one = float(np.clip(0.60 * max(t_one.avg_off_cue, t_one.avg_def_cue) + 0.32 * rim_prox, 0.0, 1.0))
+                samp_sem_mult[s_idx] = float(0.64 + 0.48 * sem_one)
             else:
                 samp_contact[s_idx] = float(0.24 * motion_energy * shot_has_ball[s_idx])
+                samp_phys_col[s_idx] = float(0.45 * samp_contact[s_idx])
 
         samp_arr = np.array(sampled_indices, dtype=np.int32)
         smooth_box = samp_ball_box.copy()
         smooth_contact = _zero_phase_smooth(samp_contact, alpha=0.45, passes=1)
+
+        # Compute Impact-Onset Whistle Score with pre-impact closing transient, collision deceleration,
+        # Basketball-YOLO11s semantic shooting/blocking boost, and anti-aftermath rebound suppression!
+        samp_impact = np.zeros(n_samp, dtype=np.float64)
+        for s_pos, e_pos in shot_sample_ranges:
+            for k in range(s_pos, e_pos + 1):
+                k_prev1 = max(s_pos, k - 1)
+                k_prev2 = max(s_pos, k - 2)
+                k_next1 = min(e_pos, k + 1)
+                pre_close = float(np.max(samp_closing_pos[k_prev2 : k + 1]))
+                decel_imp = float(np.clip(samp_speed_sum[k_prev1] - samp_speed_sum[k_next1], 0.0, 1.2))
+                onset_rise = float(np.clip(smooth_contact[k] - smooth_contact[k_prev2], 0.0, 0.65))
+                raw_imp = (
+                    0.58 * samp_phys_col[k]
+                    + 0.16 * min(1.0, pre_close)
+                    + 0.11 * min(1.0, decel_imp)
+                    + 0.22 * onset_rise
+                ) * samp_sem_mult[k]
+                samp_impact[k] = float(np.clip(raw_imp, 0.0, 1.0))
+
+            # Anti-aftermath decay: suppress secondary rebound/follow-through tangles 0.75s..3.2s after an active impact peak
+            seg_imp = samp_impact[s_pos : e_pos + 1].copy()
+            if len(seg_imp) >= 4:
+                local_max_indices: List[int] = []
+                for loc_i in range(1, len(seg_imp) - 1):
+                    if seg_imp[loc_i] >= 0.42 and seg_imp[loc_i] >= seg_imp[loc_i - 1] and seg_imp[loc_i] >= seg_imp[loc_i + 1]:
+                        local_max_indices.append(s_pos + loc_i)
+                for pk_k in local_max_indices:
+                    pk_val = float(seg_imp[pk_k - s_pos])
+                    for k2 in range(pk_k + 1, e_pos + 1):
+                        dt_after = float(sampled_indices[k2] - sampled_indices[pk_k]) / max(1.0, fps)
+                        if 0.75 <= dt_after <= 3.20 and float(seg_imp[k2 - s_pos]) <= pk_val * 1.08:
+                            samp_impact[k2] *= 0.54
+                        elif dt_after > 3.20:
+                            break
+        smooth_impact = _zero_phase_smooth(samp_impact, alpha=0.52, passes=1)
         for s_pos, e_pos in shot_sample_ranges:
             if (e_pos - s_pos + 1) >= 2:
                 for col in range(4):
@@ -1424,6 +1591,7 @@ class BallCentricTracker:
         full_rad = np.interp(full_frames, samp_float, samp_rad)
         full_conf = np.interp(full_frames, samp_float, samp_conf)
         full_contact = np.interp(full_frames, samp_float, smooth_contact)
+        full_impact = np.interp(full_frames, samp_float, smooth_impact)
         full_bb = np.column_stack([np.interp(full_frames, samp_float, smooth_box[:, c]) for c in range(4)])
         full_kin = np.column_stack([np.interp(full_frames, samp_float, samp_kin[:, c]) for c in range(ROLE_KINEMATIC_DIM)])
 
@@ -1456,38 +1624,42 @@ class BallCentricTracker:
                     bodies_in_box=int(samp_bodies_cnt[s_ref]),
                     contact_score=float(full_contact[f_i]),
                     role_kinematics=tuple(float(x) for x in full_kin[f_i]),
+                    impact_whistle_score=float(full_impact[f_i]),
                 )
             )
+
+        blended_onset = 0.46 * full_contact + 0.54 * full_impact
+        whistle_priors_full = np.array(
+            [
+                compute_live_broadcast_whistle_prior(fi, n_full, fps, shot_boundaries, for_whistle_selection=True)
+                for fi in range(n_full)
+            ],
+            dtype=np.float64,
+        )
+        view_priors_full = np.array(
+            [
+                compute_live_broadcast_whistle_prior(fi, n_full, fps, shot_boundaries, for_whistle_selection=False)
+                for fi in range(n_full)
+            ],
+            dtype=np.float64,
+        )
 
         shot_peaks: List[Tuple[int, float]] = []
         for f_s, f_e in shot_boundaries:
             f_e_clamped = min(n_full - 1, f_e)
             if (f_e_clamped - f_s) < max(6, int(0.35 * fps)):
                 continue
-            seg = full_contact[f_s : f_e_clamped + 1]
+            seg = blended_onset[f_s : f_e_clamped + 1] * view_priors_full[f_s : f_e_clamped + 1]
             pk_f = f_s + int(np.argmax(seg))
-            shot_peaks.append((pk_f, float(full_contact[pk_f])))
+            shot_peaks.append((pk_f, float(seg[pk_f - f_s])))
         shot_peaks.sort(key=lambda item: item[1], reverse=True)
 
         active_lo = max(decoded.start_frame, int(0.03 * n_full))
         active_hi = max(active_lo + 1, min(n_full, int(0.97 * n_full)))
-        clip_dur_sec = float(n_full) / max(1.0, fps)
-        is_single_long_bcast = (len(shot_boundaries) <= 1) and (clip_dur_sec >= 13.5)
-        if is_single_long_bcast and n_full > 1:
-            frac_grid = np.linspace(0.0, 1.0, num=n_full, dtype=np.float64)
-            temporal_env = np.ones(n_full, dtype=np.float64)
-            early_m = frac_grid < 0.36
-            late_m = frac_grid > 0.82
-            temporal_env[early_m] = 0.32 + 0.68 * (frac_grid[early_m] / 0.36)
-            temporal_env[late_m] = 1.00 - 0.52 * ((frac_grid[late_m] - 0.82) / 0.18)
-            weighted_contact = full_contact * temporal_env
-        else:
-            weighted_contact = full_contact
+        weighted_contact = blended_onset * whistle_priors_full
 
         search_slice = weighted_contact[active_lo:active_hi]
         peak_frame_idx = (active_lo + int(np.argmax(search_slice))) if len(search_slice) > 0 else 0
-        if not is_single_long_bcast and shot_peaks and shot_peaks[0][1] > float(full_contact[peak_frame_idx]):
-            peak_frame_idx = shot_peaks[0][0]
 
         eff_ball_hits = direct_ball_hits + 0.5 * possession_bridge_hits
         return VideoTrackingResult(
@@ -1571,23 +1743,21 @@ class BallCentricTracker:
                 if sc >= max(0.14, 0.50 * top_sc) and all(abs(pk_f - c) >= min_sep for c in centers):
                     centers.append(int(pk_f))
 
-        # Intra-shot distinct local contact maxima (catches fouls occurring away from the global max overlap!)
+        # Intra-shot distinct local impact-onset maxima (catches shooting/reach-in fouls distinct from rebound tangles!)
         if manual_center_frame is None and len(centers) < k:
-            contacts = np.array([ft.contact_score for ft in track_result.frame_tracks], dtype=np.float64)
-            clip_dur_s = float(n_frames) / max(1.0, float(track_result.fps))
-            single_long = (len(track_result.shot_boundaries) <= 1) and (clip_dur_s >= 13.5)
+            onset_curve = np.array(
+                [0.45 * ft.contact_score + 0.55 * getattr(ft, "impact_whistle_score", ft.contact_score) for ft in track_result.frame_tracks],
+                dtype=np.float64,
+            )
+            fps_w = max(1.0, float(track_result.fps))
             margin = max(2, int(0.03 * n_frames))
             local_peaks: List[Tuple[int, float]] = []
             for fi in range(margin, max(margin + 1, n_frames - margin)):
-                c_val = float(contacts[fi])
-                if c_val >= 0.14 and c_val >= float(contacts[fi - 1]) and c_val >= float(contacts[min(n_frames - 1, fi + 1)]):
-                    eff_sc = c_val
-                    if single_long:
-                        fr = float(fi) / float(max(1, n_frames - 1))
-                        if fr < 0.36:
-                            eff_sc *= 0.32 + 0.68 * (fr / 0.36)
-                        elif fr > 0.82:
-                            eff_sc *= 1.00 - 0.52 * ((fr - 0.82) / 0.18)
+                c_val = float(onset_curve[fi])
+                if c_val >= 0.12 and c_val >= float(onset_curve[fi - 1]) and c_val >= float(onset_curve[min(n_frames - 1, fi + 1)]):
+                    eff_sc = c_val * compute_live_broadcast_whistle_prior(
+                        fi, n_frames, fps_w, track_result.shot_boundaries, for_whistle_selection=False
+                    )
                     local_peaks.append((fi, eff_sc))
             local_peaks.sort(key=lambda item: item[1], reverse=True)
             for pk_f, _ in local_peaks:

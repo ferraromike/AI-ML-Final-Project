@@ -89,12 +89,24 @@ class OffenseDefenseRoleEncoder(nn.Module):
         self.frame_attn_pool = nn.Linear(embed_dim, 1)
         nn.init.zeros_(self.frame_attn_pool.weight)
         nn.init.zeros_(self.frame_attn_pool.bias)
+        self.frame_kin_scorer = nn.Linear(in_dim, 1)
+        nn.init.zeros_(self.frame_kin_scorer.weight)
+        nn.init.zeros_(self.frame_kin_scorer.bias)
 
         self.out_proj = nn.Sequential(
             nn.Linear(embed_dim * 2, embed_dim),
             nn.LayerNorm(embed_dim),
             nn.GELU(),
         )
+        # NBA Rule 12B 3-Phase Temporal Contrast Biomechanics ([0:5] Pre-Contact vs [5:11] Impact vs [11:16] Post-Contact)
+        self.phase_contrast_proj = nn.Sequential(
+            nn.Linear(embed_dim * 3 + in_dim * 3, embed_dim),
+            nn.LayerNorm(embed_dim),
+            nn.GELU(),
+            nn.Linear(embed_dim, embed_dim),
+        )
+        nn.init.normal_(self.phase_contrast_proj[-1].weight, std=0.02)
+        nn.init.zeros_(self.phase_contrast_proj[-1].bias)
 
     def forward_with_frame_scores(self, role_seq: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return `(pooled_role_embedding: (N, D_role), frame_whistle_logits: (N, T))`."""
@@ -121,11 +133,32 @@ class OffenseDefenseRoleEncoder(nn.Module):
         attn_out, _ = self.attn(h, h, h, need_weights=False)
         h = self.post_norm(h + attn_out)
 
-        frame_scores = self.frame_attn_pool(h).squeeze(-1)  # (N, T)
+        frame_scores = (self.frame_attn_pool(h) + self.frame_kin_scorer(role_seq)).squeeze(-1)  # (N, T)
         frame_weights = torch.softmax(frame_scores.float(), dim=-1).to(dtype=h.dtype)
         attn_pool = (frame_weights.unsqueeze(-1) * h).sum(dim=1)
         max_pool = h.max(dim=1).values
-        return self.out_proj(torch.cat([attn_pool, max_pool], dim=-1)), frame_scores.float()
+        base_pooled = self.out_proj(torch.cat([attn_pool, max_pool], dim=-1))
+
+        if t_len >= 3:
+            i1 = 5 if t_len == 16 else max(1, min(t_len - 2, int(round(5.0 * t_len / 16.0))))
+            i2 = 11 if t_len == 16 else max(i1 + 1, min(t_len - 1, int(round(11.0 * t_len / 16.0))))
+            h_pre = h[:, :i1, :].mean(dim=1)
+            h_imp = h[:, i1:i2, :].mean(dim=1)
+            h_post = h[:, i2:, :].mean(dim=1)
+            r_pre = role_seq[:, :i1, :].mean(dim=1)
+            r_imp = role_seq[:, i1:i2, :].max(dim=1).values
+            r_post = role_seq[:, i2:, :].mean(dim=1)
+        else:
+            h_pre = h[:, :1, :].mean(dim=1)
+            h_imp = h.mean(dim=1)
+            h_post = h[:, -1:, :].mean(dim=1)
+            r_pre = role_seq[:, :1, :].mean(dim=1)
+            r_imp = role_seq.max(dim=1).values
+            r_post = role_seq[:, -1:, :].mean(dim=1)
+
+        phase_vec = torch.cat([h_imp, h_imp - h_pre, h_post - h_imp, r_pre, r_imp, r_post - r_pre], dim=-1)
+        pooled_out = base_pooled + self.phase_contrast_proj(phase_vec)
+        return pooled_out, frame_scores.float()
 
     def forward(self, role_seq: torch.Tensor) -> torch.Tensor:
         pooled, _ = self.forward_with_frame_scores(role_seq)
@@ -167,6 +200,8 @@ class ViewAttentionAggregator(nn.Module):
         zn = self.norm(view_features)
         gated = torch.tanh(self.attn_u(zn)) * torch.sigmoid(self.attn_v(zn))
         scores = self.attn_w(gated).squeeze(-1).float()  # (B, V) in FP32 for stable softmax
+        # Prevent single-view one-hot collapse across active views before padding/view_mask suppression
+        scores = 2.6 * torch.tanh(scores / 2.6)
 
         if view_mask is not None:
             valid = view_mask.to(device=scores.device, dtype=torch.bool)

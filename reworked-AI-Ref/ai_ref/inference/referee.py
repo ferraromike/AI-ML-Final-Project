@@ -37,7 +37,11 @@ from ai_ref.constants import (
 from ai_ref.data.dataset import normalize_rgb_tube
 from ai_ref.models.r2plus1d_referee import load_referee_checkpoint
 from ai_ref.profiles import HardwareProfile, get_hardware_profile
-from ai_ref.tracking.ball_tracker import BallCentricTracker, VideoTrackingResult
+from ai_ref.tracking.ball_tracker import (
+    BallCentricTracker,
+    VideoTrackingResult,
+    compute_live_broadcast_whistle_prior,
+)
 
 logger = logging.getLogger("ai_ref.inference")
 
@@ -155,9 +159,15 @@ class RefereeRuling:
     base_probabilities: Dict[str, float] = field(default_factory=dict)
     raw_view_logits: List[List[float]] = field(default_factory=list)
     shot_cut_timestamps: List[float] = field(default_factory=list)
-    timeline: Dict[str, List[float]] = field(default_factory=dict)
+    timeline: Dict[str, Any] = field(default_factory=dict)
     decision_latency_sec: float = 0.0
     stage_timings_sec: Dict[str, float] = field(default_factory=dict)
+    foul_probability: float = 0.0
+    ruling_confidence: float = 0.0
+    review_grade: str = "MARGINAL — FLOOR OFFICIAL REVIEW"
+    camera_views: List[Dict[str, Any]] = field(default_factory=list)
+    window_center_frames: List[int] = field(default_factory=list)
+    shot_cut_frames: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -263,45 +273,44 @@ def apply_whistle_calibration(
     charge_block_bias: float = 0.0,
 ) -> Tuple[np.ndarray, int, float]:
     """
-    Smoothly recalibrate 3-class probabilities and ruling around `DEFAULT_WHISTLE_SENSITIVITY` (0.65):
-      - Maps `[0.25, 0.95]` asymmetrically around `0.65` (`u in [-1.0, +1.0]`, `u = 0` at `0.65`)
-        so tightening (`0.65 -> 0.95`) and loosening (`0.65 -> 0.25`) each span full dynamic range.
-      - Modulates foul-vs-legal odds via `exp(1.30 * u + 0.12)` so all 3 probability bars scale
-        smoothly and monotonically with zero discontinuity, while shifting Def <-> Off via `charge_block_bias`.
-      - Applies hierarchical foul threshold `clip(0.50 - 0.16 * u, 0.28, 0.74)` (`0.50` at `0.65`).
+    Coherent 3-class Rule 12 probability & decision recalibration shared identically with the VAR Studio UI:
+      1. Applies `charge_block_bias` (`b` in `[-0.5, 0.5]`): scales `p1 *= exp(-1.35*b)` and `p2 *= exp(+1.35*b)`
+         while preserving total foul mass `p1 + p2` prior to sensitivity modulation.
+      2. Maps `foul_sensitivity` `s` in `[0.05, 0.95]` via `u = (s - 0.65) / 0.35` (`u = 0` at `0.65`)
+         and scales foul classes by `foul_gain = exp(1.45 * u + 0.32)`, eliminating the visual paradox where
+         a called foul could display a lower bar than `No Foul`.
+      3. Evaluates `foul_threshold = clip(0.53 - 0.15 * u, 0.30, 0.74)`: calls `0` (`No Foul`) iff
+         `p0 > max(p1, p2)` AND `(p1 + p2) < foul_threshold`, otherwise the winning foul class (`1` or `2`).
     """
-    probs = np.clip(np.asarray(base_probs, dtype=np.float64).copy(), 1e-5, None)
+    probs = np.clip(np.asarray(base_probs, dtype=np.float64).copy(), 1e-6, None)
     probs = probs / float(probs.sum())
 
-    if abs(charge_block_bias) > 1e-4:
-        shift = float(np.clip(charge_block_bias, -0.45, 0.45)) * float(probs[1] + probs[2]) * 0.5
-        probs[2] = max(1e-4, probs[2] + shift)
-        probs[1] = max(1e-4, probs[1] - shift)
+    b = float(np.clip(charge_block_bias, -0.50, 0.50))
+    if abs(b) > 1e-5:
+        foul_mass = float(probs[1] + probs[2])
+        p1_b = float(probs[1]) * float(np.exp(-1.35 * b))
+        p2_b = float(probs[2]) * float(np.exp(1.35 * b))
+        pair_sum = max(1e-8, p1_b + p2_b)
+        probs[1] = max(1e-6, foul_mass * (p1_b / pair_sum))
+        probs[2] = max(1e-6, foul_mass * (p2_b / pair_sum))
         probs = probs / float(probs.sum())
 
-    s = float(np.clip(foul_sensitivity, 0.20, 0.95))
-    anchor = DEFAULT_WHISTLE_SENSITIVITY
-    if s <= anchor:
-        u = (s - anchor) / max(1e-4, anchor - MIN_WHISTLE_SENSITIVITY)
-    else:
-        u = (s - anchor) / max(1e-4, MAX_WHISTLE_SENSITIVITY - anchor)
-    u = float(np.clip(u, -1.15, 1.0))
-
-    foul_gain = float(np.exp(1.35 * u + 0.02))
+    s = float(np.clip(foul_sensitivity, 0.05, 0.95))
+    u = (s - 0.65) / 0.35
+    foul_gain = float(np.exp(1.45 * u + 0.32))
     probs[1] *= foul_gain
     probs[2] *= foul_gain
-    probs = np.clip(probs, 1e-5, None)
+    probs = np.clip(probs, 1e-6, None)
     probs = probs / float(probs.sum())
 
     foul_prob_total = float(probs[1] + probs[2])
     top_foul_prob = float(max(probs[1], probs[2]))
-    foul_threshold = float(np.clip(0.545 - 0.16 * u, 0.30, 0.74))
-    max_nofoul_lead = float(np.clip(0.075 + 0.08 * u, -0.02, 0.16))
+    foul_threshold = float(np.clip(0.53 - 0.15 * u, 0.30, 0.74))
 
-    if foul_prob_total >= foul_threshold and (top_foul_prob + max_nofoul_lead) >= float(probs[0]):
-        pred_id = 1 if probs[1] >= probs[2] else 2
-    else:
+    if float(probs[0]) > top_foul_prob and foul_prob_total < foul_threshold:
         pred_id = 0
+    else:
+        pred_id = 1 if float(probs[1]) >= float(probs[2]) else 2
 
     return probs, pred_id, foul_threshold
 
@@ -458,6 +467,8 @@ class AIRefereeEngine:
             "hud_render_sec": 0.0,
             "cache_hit": 0.0,
         }
+        is_distinct_multi_angle = False
+        active_vm_np: Optional[np.ndarray] = None
         if cache_key in self._clip_cache:
             _report(0.55, "Reusing cached Ball-Box trajectory & Swin3D-S multi-view logits...")
             stage_timings["cache_hit"] = 1.0
@@ -470,6 +481,8 @@ class AIRefereeEngine:
             per_view_logits = cached["per_view_logits"]
             frame_whistle_probs = cached["frame_whistle_probs"]
             view_weights_arr = cached["view_weights_arr"]
+            is_distinct_multi_angle = bool(cached.get("is_distinct_multi_angle", False))
+            active_vm_np = cached.get("active_vm_np")
             probs_batch = self._logits_to_probs(raw_logits, temperature_override)
             if cached["mode"] == "vars":
                 avg_probs = (
@@ -518,7 +531,10 @@ class AIRefereeEngine:
                 )
                 norm_views.append(norm_t)
                 role_views.append(role_kin)
-                c_score = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)].contact_score
+                ft_ref = track_res.frame_tracks[min(c_idx, len(track_res.frame_tracks) - 1)]
+                c_score = 0.48 * float(ft_ref.contact_score) + 0.52 * float(
+                    getattr(ft_ref, "impact_whistle_score", ft_ref.contact_score)
+                )
                 contact_priors.append(max(0.15, float(c_score)))
 
             if use_vars and len(norm_views) >= 1:
@@ -526,23 +542,51 @@ class AIRefereeEngine:
                 rk_orig = torch.stack(role_views, dim=0)
                 fps_v_pre = max(1.0, float(track_res.fps))
                 n_tr_pre = max(1, len(track_res.frame_tracks))
-                single_long_pre = (len(track_res.shot_boundaries) <= 1) and ((float(n_tr_pre) / fps_v_pre) >= 13.5)
-                eff_priors_list: List[float] = []
-                for c_f_i, cp_v in zip(centers, contact_priors):
-                    if not single_long_pre or n_tr_pre <= 1:
-                        tp_v = 1.0
-                    else:
-                        fr_v = float(c_f_i) / float(max(1, n_tr_pre - 1))
-                        if fr_v < 0.36:
-                            tp_v = 0.32 + 0.68 * (fr_v / 0.36)
-                        elif fr_v > 0.82:
-                            tp_v = 1.00 - 0.52 * ((fr_v - 0.82) / 0.18)
-                        else:
-                            tp_v = 1.0
-                    eff_priors_list.append(float(cp_v) * tp_v)
-                k_active = 1 if len(track_res.shot_boundaries) <= 1 else min(2, len(norm_views))
-                top_view_set = set(np.argsort(-np.asarray(eff_priors_list))[:k_active].tolist())
-                vm_1d = torch.tensor([ idx_v in top_view_set for idx_v in range(len(norm_views)) ], dtype=torch.bool)
+                eff_priors_list = [
+                    float(cp_v)
+                    * compute_live_broadcast_whistle_prior(
+                        int(c_f_i),
+                        n_tr_pre,
+                        fps_v_pre,
+                        track_res.shot_boundaries,
+                        for_whistle_selection=False,
+                    )
+                    for c_f_i, cp_v in zip(centers, contact_priors)
+                ]
+                eff_arr_pre = np.asarray(eff_priors_list, dtype=np.float64)
+                best_v_idx = int(np.argmax(eff_arr_pre))
+                shots_pre = list(track_res.shot_boundaries or [])
+                clip_dur_pre = float(n_tr_pre) / fps_v_pre
+                is_live_first_l2m = bool(
+                    len(shots_pre) >= 2
+                    and clip_dur_pre >= 13.0
+                    and (float(shots_pre[0][1] - shots_pre[0][0] + 1) / fps_v_pre) >= 8.5
+                )
+
+                def _window_shot_id(cf: int) -> int:
+                    for s_i, (fs, fe) in enumerate(shots_pre):
+                        if int(fs) <= int(cf) <= int(fe):
+                            return s_i
+                    return 0
+
+                ranked_v = np.argsort(-eff_arr_pre).tolist()
+                chosen_views = [ranked_v[0]]
+                is_distinct_multi_angle = False
+                if len(norm_views) >= 2 and len(shots_pre) >= 2 and not is_live_first_l2m:
+                    s_first = _window_shot_id(int(centers[ranked_v[0]]))
+                    best_eff_val = max(1e-6, float(eff_arr_pre[ranked_v[0]]))
+                    for cand_v in ranked_v[1:]:
+                        if (
+                            _window_shot_id(int(centers[cand_v])) != s_first
+                            and float(eff_arr_pre[cand_v]) >= 0.94 * best_eff_val
+                        ):
+                            chosen_views.append(cand_v)
+                            is_distinct_multi_angle = True
+                            break
+
+                top_view_set = set(chosen_views)
+                vm_1d = torch.tensor([idx_v in top_view_set for idx_v in range(len(norm_views))], dtype=torch.bool)
+                active_vm_np = vm_1d.detach().cpu().numpy().astype(np.float64)
                 if use_tta:
                     bag_flip = torch.flip(bag_orig, dims=[-1])
                     batch_bags = torch.stack([bag_orig, bag_flip], dim=0).to(self._exec_device)
@@ -571,14 +615,23 @@ class AIRefereeEngine:
                 pv_cpu = pv_logits_out.float().cpu()
                 fprobs_all = torch.softmax(frame_logits_out.float(), dim=-1).cpu().numpy()
 
-                # Contact-prior-gated view logit fusion over active action-core views
                 cp_t = torch.tensor(eff_priors_list, dtype=torch.float32)
                 cp_rel = cp_t / torch.clamp(cp_t.max(), min=1e-5)
-                gated_vw = attn_cpu * (0.35 + 0.65 * cp_rel.unsqueeze(0))
-                gated_vw = gated_vw / torch.clamp(gated_vw.sum(dim=-1, keepdim=True), min=1e-6)
-                contact_pooled_logits = (gated_vw.unsqueeze(-1) * pv_cpu).sum(dim=1)
-                raw_logits = 0.68 * vars_logits_cpu + 0.32 * contact_pooled_logits
-                attn_np = gated_vw.numpy()
+                if is_distinct_multi_angle:
+                    gated_vw = attn_cpu * (0.35 + 0.65 * cp_rel.unsqueeze(0))
+                    gated_vw = gated_vw / torch.clamp(gated_vw.sum(dim=-1, keepdim=True), min=1e-6)
+                    contact_pooled_logits = (gated_vw.unsqueeze(-1) * pv_cpu).sum(dim=1)
+                    raw_logits = 0.68 * vars_logits_cpu + 0.32 * contact_pooled_logits
+                    attn_np = gated_vw.numpy()
+                else:
+                    raw_logits = vars_logits_cpu
+                    # Surface non-collapsed top-2 window salience telemetry for the VARS Replay Console UI
+                    sal_mask = torch.zeros_like(cp_rel, dtype=torch.bool)
+                    for sv_i in ranked_v[: min(2, len(norm_views))]:
+                        sal_mask[sv_i] = True
+                    sal_scores = (2.2 * cp_rel).masked_fill(~sal_mask, -1e4)
+                    sal_w = torch.softmax(sal_scores, dim=-1).unsqueeze(0).expand(attn_cpu.shape[0], -1)
+                    attn_np = sal_w.numpy()
 
                 probs_np = self._logits_to_probs(raw_logits, temperature_override)
                 if use_tta and probs_np.shape[0] == 2:
@@ -601,6 +654,8 @@ class AIRefereeEngine:
                     "per_view_logits": per_view_logits,
                     "frame_whistle_probs": frame_whistle_probs,
                     "view_weights_arr": view_weights_arr,
+                    "is_distinct_multi_angle": is_distinct_multi_angle,
+                    "active_vm_np": active_vm_np,
                     "legacy_win_weights": None,
                 }
             else:
@@ -683,23 +738,32 @@ class AIRefereeEngine:
             charge_block_bias=charge_block_bias,
         )
 
-        # Select decisive whistle window + exact temporal whistle frame using neural foul & frame attention
+        # Select decisive whistle window + exact temporal whistle frame using Impact-Onset + Neural Attention
         fps_val = max(1.0, float(track_res.fps))
         n_total_tr = max(1, len(track_res.frame_tracks))
-        clip_dur_total = float(n_total_tr) / fps_val
-        single_long_bcast = (len(track_res.shot_boundaries) <= 1) and (clip_dur_total >= 13.5)
 
         def _broadcast_action_prior(frame_i: int) -> float:
-            if not single_long_bcast or n_total_tr <= 1:
-                return 1.0
-            fr = float(frame_i) / float(max(1, n_total_tr - 1))
-            if fr < 0.36:
-                return 0.32 + 0.68 * (fr / 0.36)
-            if fr > 0.82:
-                return 1.00 - 0.52 * ((fr - 0.82) / 0.18)
-            return 1.0
+            return compute_live_broadcast_whistle_prior(
+                frame_i,
+                n_total_tr,
+                fps_val,
+                track_res.shot_boundaries,
+                for_whistle_selection=True,
+            )
 
         per_view_probs = self._logits_to_probs(per_view_logits, temperature_override)
+        win_impacts: List[float] = []
+        for c_i in centers:
+            w_idx_c = self.tracker._compute_window_indices(track_res, center_frame=int(c_i))
+            imp_vals = [
+                float(getattr(track_res.frame_tracks[int(fi)], "impact_whistle_score", track_res.frame_tracks[int(fi)].contact_score))
+                * _broadcast_action_prior(int(fi))
+                for fi in w_idx_c
+            ]
+            win_impacts.append(max(imp_vals) if imp_vals else 0.15)
+        imp_arr_f = np.array(win_impacts, dtype=np.float64)
+        imp_norm = imp_arr_f / max(1e-6, float(np.max(imp_arr_f)))
+
         cp_arr_f = np.array(contact_priors, dtype=np.float64)
         cp_norm = cp_arr_f / max(1e-6, float(np.max(cp_arr_f)))
         vw_arr_f = np.asarray(view_weights_arr, dtype=np.float64).reshape(-1)
@@ -712,15 +776,22 @@ class AIRefereeEngine:
         else:
             fw_peak_norm = np.ones(len(centers), dtype=np.float64)
 
+        if is_distinct_multi_angle:
+            vw_term = 0.35 + 0.65 * vw_norm
+        else:
+            vw_term = np.ones(len(centers), dtype=np.float64)
+
+        imp_sharp = imp_norm ** 1.5
         if pred_id in (1, 2) and per_view_probs.shape[0] == len(centers):
             win_foul_likelihood = 0.72 * per_view_probs[:, pred_id] + 0.28 * (
                 per_view_probs[:, 1] + per_view_probs[:, 2]
             )
             win_scores = (
-                win_foul_likelihood
-                * (0.45 + 0.55 * vw_norm)
-                * (0.38 + 0.62 * cp_norm)
-                * (0.72 + 0.28 * fw_peak_norm)
+                (0.35 + 0.65 * win_foul_likelihood)
+                * vw_term
+                * (0.08 + 0.92 * imp_sharp)
+                * (0.50 + 0.50 * cp_norm)
+                * (0.78 + 0.22 * fw_peak_norm)
                 * temporal_priors
             )
         else:
@@ -729,8 +800,11 @@ class AIRefereeEngine:
                 if per_view_probs.shape[0] == len(centers)
                 else np.ones(len(centers), dtype=np.float64)
             )
-            win_scores = vw_norm * cp_norm * temporal_priors
+            win_scores = vw_term * (0.08 + 0.92 * imp_sharp) * (0.45 + 0.55 * cp_norm) * temporal_priors
 
+        if active_vm_np is not None and len(active_vm_np) == len(win_scores) and float(np.sum(active_vm_np)) > 0:
+            win_scores = win_scores * (0.02 + 0.98 * active_vm_np)
+        win_scores_norm = win_scores / max(1e-6, float(np.max(win_scores))) if len(win_scores) > 0 else np.ones(0)
         decisive_view_idx = int(np.argmax(win_scores)) if len(win_scores) > 0 else 0
         decisive_center = int(centers[decisive_view_idx])
         win_indices = self.tracker._compute_window_indices(track_res, center_frame=decisive_center)
@@ -738,9 +812,21 @@ class AIRefereeEngine:
             [float(track_res.frame_tracks[int(fi)].contact_score) for fi in win_indices],
             dtype=np.float64,
         )
+        win_imp_seq = np.array(
+            [
+                float(getattr(track_res.frame_tracks[int(fi)], "impact_whistle_score", track_res.frame_tracks[int(fi)].contact_score))
+                for fi in win_indices
+            ],
+            dtype=np.float64,
+        )
+        win_fpriors = np.array([_broadcast_action_prior(int(fi)) for fi in win_indices], dtype=np.float64)
+
         if len(win_indices) > 0:
             c_max = float(np.max(win_contacts))
             c_frame_norm = (win_contacts / c_max) if c_max > 1e-4 else np.full_like(win_contacts, 0.5)
+            i_max = float(np.max(win_imp_seq))
+            i_frame_norm = (win_imp_seq / i_max) if i_max > 1e-4 else c_frame_norm
+            phys_frame_norm = 0.68 * i_frame_norm + 0.32 * c_frame_norm
             if (
                 frame_whistle_probs.ndim == 2
                 and decisive_view_idx < frame_whistle_probs.shape[0]
@@ -748,10 +834,10 @@ class AIRefereeEngine:
             ):
                 p_whistle = np.asarray(frame_whistle_probs[decisive_view_idx], dtype=np.float64)
                 p_frame_norm = p_whistle / max(1e-6, float(np.max(p_whistle)))
-                neural_w = 0.68 if is_ckpt_loaded else 0.25
-                frame_scores = neural_w * p_frame_norm + (1.0 - neural_w) * c_frame_norm
+                neural_w = 0.48 if is_ckpt_loaded else 0.22
+                frame_scores = (neural_w * p_frame_norm + (1.0 - neural_w) * phys_frame_norm) * win_fpriors
             else:
-                frame_scores = c_frame_norm
+                frame_scores = phys_frame_norm * win_fpriors
             whistle_frame = int(win_indices[int(np.argmax(frame_scores))])
         else:
             whistle_frame = int(track_res.peak_frame_idx)
@@ -759,12 +845,24 @@ class AIRefereeEngine:
         peak_ft = track_res.frame_tracks[min(whistle_frame, len(track_res.frame_tracks) - 1)]
         probs_dict = {CLASS_NAMES[i]: round(float(avg_probs[i]), 4) for i in range(len(CLASS_NAMES))}
 
-        # Project continuous neural whistle likelihood curve onto full video frame timeline
-        full_whistle_signal = np.zeros(n_total_tr, dtype=np.float64)
+        # Smooth continuous whistle impact telemetry curve across all frames (linearly interpolated per window + shot-aware Gaussian smoothing)
+        full_fpriors = np.array([_broadcast_action_prior(fi) for fi in range(n_total_tr)], dtype=np.float64)
+        full_imp_base = np.array(
+            [
+                float(getattr(track_res.frame_tracks[fi], "impact_whistle_score", track_res.frame_tracks[fi].contact_score))
+                for fi in range(n_total_tr)
+            ],
+            dtype=np.float64,
+        )
+        base_foul_scale = float(avg_probs[1] + avg_probs[2])
+        full_whistle_signal = np.clip(0.32 * base_foul_scale * full_imp_base * full_fpriors, 0.0, 1.0)
+
         for v_i, c_val in enumerate(centers):
             v_indices = self.tracker._compute_window_indices(track_res, center_frame=int(c_val))
-            v_foul_prob = float(win_foul_likelihood[v_i]) if v_i < len(win_foul_likelihood) else 0.5
-            v_tprior = float(temporal_priors[v_i]) if v_i < len(temporal_priors) else 1.0
+            if len(v_indices) == 0:
+                continue
+            v_foul_prob = float(win_foul_likelihood[v_i]) if v_i < len(win_foul_likelihood) else base_foul_scale
+            v_wscore = float(win_scores_norm[v_i]) if v_i < len(win_scores_norm) else 0.5
             if (
                 frame_whistle_probs.ndim == 2
                 and v_i < frame_whistle_probs.shape[0]
@@ -772,16 +870,46 @@ class AIRefereeEngine:
             ):
                 v_fp = np.asarray(frame_whistle_probs[v_i], dtype=np.float64)
                 v_fp_norm = v_fp / max(1e-6, float(np.max(v_fp)))
-                for t_k, fi_raw in enumerate(v_indices):
-                    fi_clamped = min(max(0, int(fi_raw)), n_total_tr - 1)
-                    sig_val = min(
-                        1.0,
-                        v_tprior
-                        * v_foul_prob
-                        * (0.65 * float(v_fp_norm[t_k]) + 0.35 * float(track_res.frame_tracks[fi_clamped].contact_score)),
-                    )
-                    if sig_val > full_whistle_signal[fi_clamped]:
-                        full_whistle_signal[fi_clamped] = sig_val
+            else:
+                v_fp_norm = np.ones(len(v_indices), dtype=np.float64) * 0.5
+
+            v_imp_local = np.array(
+                [
+                    float(getattr(track_res.frame_tracks[int(fi)], "impact_whistle_score", track_res.frame_tracks[int(fi)].contact_score))
+                    for fi in v_indices
+                ],
+                dtype=np.float64,
+            )
+            v_imp_norm = v_imp_local / max(1e-6, float(np.max(v_imp_local)))
+            v_priors_local = np.array([_broadcast_action_prior(int(fi)) for fi in v_indices], dtype=np.float64)
+            v_curve_16 = np.clip(
+                v_priors_local
+                * (0.35 + 0.65 * max(v_foul_prob, base_foul_scale))
+                * (0.35 + 0.65 * v_wscore)
+                * (0.48 * v_fp_norm + 0.52 * v_imp_norm),
+                0.0,
+                1.0,
+            )
+            uniq_f, uniq_pos = np.unique(v_indices.astype(int), return_index=True)
+            uniq_vals = v_curve_16[uniq_pos]
+            f_lo = max(0, int(uniq_f[0]))
+            f_hi = min(n_total_tr - 1, int(uniq_f[-1]))
+            if f_hi >= f_lo:
+                dense_f = np.arange(f_lo, f_hi + 1, dtype=np.float64)
+                interp_vals = np.interp(dense_f, uniq_f.astype(np.float64), uniq_vals)
+                full_whistle_signal[f_lo : f_hi + 1] = np.maximum(full_whistle_signal[f_lo : f_hi + 1], interp_vals)
+
+        # Apply 5-tap Gaussian kernel within each camera shot so curve is smooth without bleeding across cuts
+        gauss_k = np.array([0.12, 0.23, 0.30, 0.23, 0.12], dtype=np.float64)
+        shots_for_smooth = track_res.shot_boundaries if track_res.shot_boundaries else [(0, n_total_tr - 1)]
+        for s_lo_f, s_hi_f in shots_for_smooth:
+            lo_c = max(0, int(s_lo_f))
+            hi_c = min(n_total_tr - 1, int(s_hi_f))
+            if (hi_c - lo_c + 1) >= 5:
+                seg_w = full_whistle_signal[lo_c : hi_c + 1]
+                padded = np.pad(seg_w, (2, 2), mode="edge")
+                full_whistle_signal[lo_c : hi_c + 1] = np.convolve(padded, gauss_k, mode="valid")
+        full_whistle_signal = np.clip(full_whistle_signal, 0.0, 1.0)
 
         decision_elapsed = round(time.perf_counter() - t0, 3)
         stage_timings["decision_total_sec"] = decision_elapsed
@@ -804,10 +932,33 @@ class AIRefereeEngine:
         rendered_whistle_sec = round(max(0.0, float(whistle_frame - start_f_tl) / eff_src_rate), 3)
         rendered_duration_sec = round(max(0.05, float(n_rendered_tl) / out_fps_tl), 3)
 
-        shot_cuts_sec = [
-            round(max(0.0, float(s_f - start_f_tl) / eff_src_rate), 3)
+        shot_cut_frames_list = [
+            int(s_f)
             for s_f, _ in track_res.shot_boundaries[1:]
             if start_f_tl < s_f < end_f_tl
+        ]
+        shot_cuts_sec = [
+            round(max(0.0, float(s_f - start_f_tl) / eff_src_rate), 3)
+            for s_f in shot_cut_frames_list
+        ]
+        # Ensure exact whistle frame is included or represented in timeline whistle_signal peak
+        off_sp_list = [
+            round(
+                float(track_res.frame_tracks[i].role_kinematics[4])
+                if len(track_res.frame_tracks[i].role_kinematics) > 5
+                else 0.0,
+                3,
+            )
+            for i in tl_indices
+        ]
+        def_sp_list = [
+            round(
+                float(track_res.frame_tracks[i].role_kinematics[5])
+                if len(track_res.frame_tracks[i].role_kinematics) > 5
+                else 0.0,
+                3,
+            )
+            for i in tl_indices
         ]
         timeline_dict: Dict[str, Any] = {
             "rendered_whistle_sec": rendered_whistle_sec,
@@ -819,6 +970,7 @@ class AIRefereeEngine:
             "render_stride": int(render_stride_tl),
             "rendered_fps": round(out_fps_tl, 4),
             "playback_speed": round(eff_src_rate / fps_val, 4),
+            "shot_cut_frames": shot_cut_frames_list,
             "rendered_times": [round(float(i - start_f_tl) / eff_src_rate, 3) for i in tl_indices],
             "source_times": [round(float(track_res.frame_tracks[i].timestamp_sec), 3) for i in tl_indices],
             "frames": [int(i) for i in tl_indices],
@@ -826,24 +978,10 @@ class AIRefereeEngine:
             "whistle_signal": [round(float(full_whistle_signal[i]), 3) for i in tl_indices],
             "bodies": [int(track_res.frame_tracks[i].bodies_in_box) for i in tl_indices],
             "ball_conf": [round(float(track_res.frame_tracks[i].ball_conf), 3) for i in tl_indices],
-            "off_speed": [
-                round(
-                    float(track_res.frame_tracks[i].role_kinematics[4])
-                    if len(track_res.frame_tracks[i].role_kinematics) > 5
-                    else 0.0,
-                    3,
-                )
-                for i in tl_indices
-            ],
-            "def_speed": [
-                round(
-                    float(track_res.frame_tracks[i].role_kinematics[5])
-                    if len(track_res.frame_tracks[i].role_kinematics) > 5
-                    else 0.0,
-                    3,
-                )
-                for i in tl_indices
-            ],
+            "off_speed": off_sp_list,
+            "def_speed": def_sp_list,
+            "offense_speed": off_sp_list,
+            "defense_speed": def_sp_list,
         }
 
         annotated_str: Optional[str] = None
@@ -876,6 +1014,31 @@ class AIRefereeEngine:
         _report(1.0, "Complete")
         elapsed = round(time.perf_counter() - t0, 3)
         ckpt_name = self.checkpoint_file.name if self.checkpoint_file is not None else f"{self.backbone_arch}_baseline"
+
+        foul_prob_val = round(float(avg_probs[1] + avg_probs[2]), 4)
+        ruling_conf_val = foul_prob_val if pred_id in (1, 2) else round(float(avg_probs[0]), 4)
+        if ruling_conf_val >= 0.58:
+            grade_str = "CALL CONFIRMED"
+        elif ruling_conf_val >= 0.46:
+            grade_str = "CALL STANDS"
+        else:
+            grade_str = "MARGINAL — FLOOR OFFICIAL REVIEW"
+
+        camera_views_list: List[Dict[str, Any]] = []
+        for idx_c, c_frame in enumerate(centers):
+            cf_clamped = min(max(0, int(c_frame)), n_total_tr - 1)
+            camera_views_list.append(
+                {
+                    "cam_id": int(idx_c + 1),
+                    "center_frame": int(cf_clamped),
+                    "timestamp_sec": round(float(cf_clamped) / fps_val, 2),
+                    "rendered_timestamp_sec": round(max(0.0, float(cf_clamped - start_f_tl) / eff_src_rate), 3),
+                    "attention_weight": round(float(view_weights_arr[idx_c]), 4) if idx_c < len(view_weights_arr) else 0.0,
+                    "contact_score": round(float(track_res.frame_tracks[cf_clamped].contact_score), 3),
+                    "whistle_score": round(float(win_scores_norm[idx_c]), 3) if idx_c < len(win_scores_norm) else 0.0,
+                    "is_primary_whistle": bool(idx_c == decisive_view_idx),
+                }
+            )
 
         return RefereeRuling(
             video_path=str(vpath),
@@ -910,6 +1073,12 @@ class AIRefereeEngine:
             timeline=timeline_dict,
             decision_latency_sec=decision_elapsed,
             stage_timings_sec=stage_timings,
+            foul_probability=foul_prob_val,
+            ruling_confidence=ruling_conf_val,
+            review_grade=grade_str,
+            camera_views=camera_views_list,
+            window_center_frames=[int(c) for c in centers],
+            shot_cut_frames=shot_cut_frames_list,
         )
 
     def render_annotated_video(

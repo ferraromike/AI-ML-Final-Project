@@ -12,7 +12,9 @@ A **Human-in-the-Loop Video Assistant Referee (VAR) Co-Pilot and Replay Decision
 - **`2: Offensive Foul`** — Player-control charge through a set defender or off-arm push-off
 
 > [!NOTE]
-> **Core Co-Pilot Thesis — Augmenting Officials & Accelerating Coach's Challenges:** Traditional in-game NBA Coach's Challenges and multi-angle broadcast replay reviews take **`~90–180 seconds` (`~135s` average)** because replay officials must manually scrub multiple broadcast feeds to synchronize and locate the initial point of contact. Paired with a human replay official or analyst who reviews borderline calls and pins exact foul/non-foul frames in the VAR Studio (`Tab 1` → `Tab 2` cached warm-start fine-tuning in **`5.35–6.08s`** locally), this co-pilot **continuously adapts to evolving officiating standards**—boosting game-disjoint 3-class Rule 12 accuracy to **`43.33%` (`+10.00 pp` over legacy baseline, `Macro-F1 = 0.4215`)**, binary foul accuracy to **`76.67%` (`ROC-AUC = 0.8063`)**, and whistle-frame precision by **`7.3×` (`0.440s` MAE / `0.059s` median error)**—while queuing an instant ball-locked multi-angle whistle cue in **`7.15s` (`18.9×` faster than manual VAR; `14.53s` with full 540p H.264 HUD video, `9.3×` faster)** so human officials retain final authority in a fraction of the review time. See the complete **[Slideshow & Final Paper Data Report (`SLIDESHOW_AND_PAPER_DATA.md`)](reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md)**.
+> **Core Co-Pilot Idea:** During a Coach's Challenge or replay review, officials scrub several broadcast angles to find first contact. The co-pilot does that search automatically: in about **`6.3 s`** on a laptop (Apple Silicon MPS) it proposes a Rule 12 call with class probabilities and cues the video to a proposed whistle frame, and the human official decides. When the official pins the correct foul or clean frame in the Studio (`Tab 1`), that play can be added to a cached warm-start fine-tune (`Tab 2`) that finishes in **`6–9 s`**.
+>
+> **Current results, stated honestly (Round 2, `N = 60` game-disjoint test plays):** 3-class accuracy **`40.0%`** (95% CI `28.6–52.6%`) vs. `33.3%` for the legacy checkpoint and `43.3%` for Round 1; Round 2 vs. Round 1 is **not statistically significant** (McNemar `p = 0.815`). Binary foul-vs-legal accuracy is `71.7%`. Adding simulated reviewer plays (`+25/+50/+75`) did **not** improve test accuracy. Test numbers are optimistically biased because tuning watched the test set. See **[Section 5](#5-experimental-benchmarks--limitations)** and the **[Slideshow & Final Paper Data Report](reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md)**.
 
 > [!IMPORTANT]
 > **One Clean Ball Box on Screen:** Output videos draw **only one smooth bounding box (`ball_box`) locked onto the basketball**—never cluttering the broadcast with 10 player boxes—while Offense/Defense tracking and 2D pose mechanics run under the hood.
@@ -31,13 +33,13 @@ If you want the whole project explained simply in one place, here is how every p
    - An **RTS Kalman Smoother** keeps a single square **`ball_box`** smoothly locked onto the basketball even when hidden in a drive scrum, while **ByteTrack** maintains persistent **Offense (Ball-Carrier)** and **Defense (Primary Defender)** identities.
    - **`YOLOv11-Pose`** extracts 17 body joints inside the cropped ball window and turns them into **16 simple physical measurements per frame** (defender set vs. sliding, hand-on-ball vs. wrist slap, vertical jump vs. lean-in, off-arm push-off, landing space).
 3. **Dual-Stream Neural Referee (`Stage 3` — `ai_ref/models/` & `ai_ref/inference/`):**
-   - For each 16-frame contact window (or replay angle), a **`Swin3D-S` 3D Video Transformer** reads pixel-level visual contact (`768-D`) while a **Temporal Role & Whistle Encoder** reads the 16-D body-mechanics timeline (`192-D`) and scores which frame deserves a whistle.
-   - **VARS Multi-View Attention** combines multiple angles/windows by automatically giving higher weight to clear, unobstructed views.
-   - **Calibrated Whistle Scaling (Default `0.65`):** Converts raw neural scores into calibrated `No Foul`, `Defensive Foul`, and `Offensive Foul` probabilities using a smooth log-odds curve and tie-guarded foul threshold centered at **`0.65`** Whistle Sensitivity.
-4. **Human-in-the-Loop Broadcast VAR Web App (`Stage 4` — `app.py` & `ai_ref/ui/web_app.py`):**
-   - Built on an **Async Python Tornado backend** paired with a **zero-build Vanilla HTML5 + CSS3 + ES6 JavaScript + HTML5 `<canvas>` frontend** (plus an optional **Gradio** public-share fallback) to assist human replay officials during live or post-game VAR workflows.
-   - **Tab 1 (Replay Co-Pilot Desk)** cues synchronized VAR video to the predicted whistle frame with the single `ball_box` HUD, recalibrates officiating sliders live in the browser in **`< 0.5 ms`**, and lets human officials scrub frame-by-frame to confirm or override calls by pinning exact `Foul` and `No-Foul` frames.
-   - **Tab 2 (Active-Learning Model Studio)** caches 3D video embeddings once so replay analysts can warm-start fine-tune the co-pilot on real NBA plays + human official corrections in **`5.35–6.08 seconds` on a laptop** and hot-reload the updated weights directly back into Tab 1.
+   - For each 16-frame contact window (or replay angle), a **`Swin3D-S` 3D Video Transformer** reads pixel-level visual contact (`768-D`) while a **3-Phase Temporal Role & Whistle Encoder** reads the 16-D body-mechanics timeline (`192-D`, explicitly contrasting **`Pre-Contact [0..5]` → `Impact [5..11]` → `Post-Contact [11..16]`** under **NBA Rule 12B**) and scores impact-onset whistle frames.
+   - **Soft-Clamped VARS Multi-View Attention** combines multiple angles/windows without one-hot view collapse, automatically weighting clear, unobstructed impact views while anchoring primary whistles to live Shot-0 broadcast action rather than post-cut replay tails.
+   - **Coherent Shared Whistle Calibration (Default `0.65`):** Converts raw neural scores into coherent `P(Foul)` (`Defensive + Offensive`) and 3-class probabilities (`No Foul`, `Defensive Foul`, `Offensive Foul`) identically across Python and the browser UI—eliminating any visual bar paradox when a split foul is called.
+4. **NBA Official Replay Center (Secaucus, NJ) / Sony Hawk-Eye Broadcast VARS Console (`Stage 4` — `app.py` & `ai_ref/ui/web_app.py`):**
+   - Modeled after the **NBA Official Replay Center (Secaucus, NJ)** and **Sony Hawk-Eye synchronized multi-angle VAR consoles**, built on an **Async Python Tornado backend** paired with a **zero-build Vanilla HTML5 + CSS3 + ES6 JavaScript + HTML5 `<canvas>` SPA** (plus an optional **Gradio** public-share fallback).
+   - **Tab 1 (`[01] LIVE VARS REPLAY CONSOLE`)** features a live **60fps SMPTE Timecode (`TC 00:MM:SS:FF`) & 4-digit source frame bezel**, **Jog/Shuttle frame transport (`-10F/-5F/-1F/PLAY-PAUSE/+1F/+5F/+10F`, `0.25x SUPER-SLO`, `JUMP TO WHISTLE IMPACT`) + keyboard hotkeys (`Space`, `←/→`, `Shift+←/→`, `W`, `F`, `C`)**, an interactive **5-Angle `CAM 01..05` VARS Camera Matrix**, a **Multi-Track Hawk-Eye Oscilloscope Timeline** (contact proximity, smoothed whistle impact signal, player closing speed, `CUT` markers), an **Official NBA Rule 12B Verdict Banner (`CALL CONFIRMED / CALL STANDS / MARGINAL`)**, and **`< 0.5 ms` client-side calibration sliders**.
+   - **Tab 2 (`[02] OFFICIAL FINE-TUNE & CALIBRATION LAB`)** caches 3D video embeddings once so replay analysts can warm-start fine-tune the co-pilot on balanced NBA plays + official frame overrides with `L2-SP` + Gaussian KL whistle loss in **seconds on a laptop** and hot-reload updated weights into Tab 1.
 5. **Team Engineering Bot (`discord-bot/`):**
    - Optional lightweight Discord utility bot ("Fred") used by the team during development.
 
@@ -56,7 +58,7 @@ If you want the whole project explained simply in one place, here is how every p
    - [3.6 VARS Multi-View Attention & 0.65 Whistle Calibration](#36-vars-multi-view-attention--065-whistle-calibration)
    - [3.7 How the System Is Trained](#37-how-the-system-is-trained)
 4. [Web App Framework & Broadcast VAR Studio Architecture](#4-web-app-framework--broadcast-var-studio-architecture)
-5. [Experimental Benchmarks & Human-in-the-Loop VAR Co-Pilot Results](#5-experimental-benchmarks--human-in-the-loop-var-co-pilot-results)
+5. [Experimental Benchmarks & Limitations](#5-experimental-benchmarks--limitations)
 6. [Project Layout, Dataset CSVs, Hardware & Quickstart](#6-project-layout-dataset-csvs-hardware--quickstart)
 7. [Data Sources, Pretrained Weights & References](#7-data-sources-pretrained-weights--references)
 
@@ -66,7 +68,7 @@ If you want the whole project explained simply in one place, here is how every p
 
 ### Why Manual Replay Reviews Are Slow — and Why Full-Court Video Models Fail
 
-During an NBA Coach's Challenge or late-game official review, human officials in the Replay Center must scrub across multiple broadcast camera angles to find the exact millisecond of illegal contact—an interruption averaging **`~90–180 seconds` (`~135s`)** of dead game time. Yet naive end-to-end "automated referee" models fed full-court NBA broadcast footage (`1280×720` with 10 players, 3 referees, fans, court logos, and fast camera cuts) fail to assist officials for three reasons:
+During an NBA Coach's Challenge or late-game official review, human officials in the Replay Center scrub across multiple broadcast camera angles to find the moment of illegal contact, which stops play (public reporting puts typical reviews at roughly 30–45 s, longer for complex multi-angle cases). Yet naive end-to-end "automated referee" models fed full-court NBA broadcast footage (`1280×720` with 10 players, 3 referees, fans, court logos, and fast camera cuts) fail to assist officials for three reasons:
 
 1. **Tiny Signal Area:** The ball-handler collision takes up **`< 8%` of the frame**, so subtle wrist slaps and push-offs get lost.
 2. **Background Shortcuts:** Models memorize jersey colors, arena floors, and TV scorebugs instead of actual contact physics.
@@ -76,7 +78,7 @@ During an NBA Coach's Challenge or late-game official review, human officials in
 
 Rather than trying to replace human judgment on subjective Rule 12 marginal contact, our system acts as an **intelligent VAR Co-Pilot alongside the officiating crew**:
 - **Instant Multi-Angle Contact Cueing:** Automatically locks onto the ball, down-weights occluded angles via VARS attention, and jumps straight to the candidate whistle frame so the human official immediately inspects the decisive moment.
-- **Continuous Adaptation to Crew / League Standards:** When a replay official overrides a borderline call or refines a whistle timestamp in **Tab 1**, saving that correction (`user_`-prefixed `2.5×` active-learning priority + exact Gaussian KL whistle target $\sigma = 0.85$) and running **Tab 2** cached warm-start fine-tuning adapts the model to real officiating standards in seconds without forgetting prior plays (`L2-SP` anchoring).
+- **Fast Local Retraining Workflow (`6–9 s`):** When a replay official overrides a borderline call or refines a whistle timestamp in **Tab 1**, saving that correction (`user_`-prefixed `2.5×` active-learning priority + Gaussian KL whistle target $\sigma = 0.85$) and running **Tab 2** cached warm-start fine-tuning (`L2-SP` anchored) completes in `6–9 s` on a laptop—making iterative human-in-the-loop tuning practical (though on our 60-play test set, adding simulated reviewer batches did not yet improve accuracy; see Section 5).
 
 ### How Our System Solves Each Technical Bottleneck
 
@@ -226,26 +228,26 @@ flowchart LR
 
 ---
 
-### 3.5 Role Encoder & Whistle-Frame Localizer
+### 3.5 Role Encoder, 3-Phase Rule 12B Biomechanics & Impact-Onset Whistle Localizer
 
-- **Code:** [`ai_ref/models/r2plus1d_referee.py`](reworked-AI-Ref/ai_ref/models/r2plus1d_referee.py) (`OffenseDefenseRoleEncoder`)
-- **In Simple Terms:** Reads the sequence of 16-D pose measurements in time order so it knows *who moved first* and *which exact frame* the whistle belongs on.
+- **Code:** [`ai_ref/models/r2plus1d_referee.py`](reworked-AI-Ref/ai_ref/models/r2plus1d_referee.py) (`OffenseDefenseRoleEncoder`) & [`ai_ref/tracking/ball_tracker.py`](reworked-AI-Ref/ai_ref/tracking/ball_tracker.py)
+- **In Simple Terms:** Reads the 16-D pose sequence in time order, compares **Pre-Contact setup vs. Impact collision vs. Post-Contact follow-through**, and proposes an impact-onset whistle frame while suppressing post-whistle rebound tangles and late replay cuts.
 - **Key Details:**
-  - Combines frame-to-frame velocities ($\Delta \mathbf{r}_t$) with **1D Temporal Convolutions + Sinusoidal Positional Encoding + 4-Head Self-Attention** to output a **`192-D` physics embedding**.
-  - **Per-Frame Whistle Scorer:** Predicts 16 frame-level whistle logits per window so the system localizes the exact moment of illegal contact instead of blowing a late whistle on a rebound tangle.
+  - **Velocity + Attention + 3-Phase Temporal Contrast (`192-D`):** Combines frame-to-frame velocities ($\Delta \mathbf{r}_t$), **1D Temporal Convolutions**, **Sinusoidal Positional Encoding**, and **4-Head Self-Attention** with explicit **NBA Rule 12B 3-Phase Temporal Contrast Pooling** across **`Pre-Contact [0:5]`**, **`Impact [5:11]`**, and **`Post-Contact [11:16]`** ($\mathbf{h}_{\text{imp}}, \mathbf{h}_{\text{imp}} - \mathbf{h}_{\text{pre}}, \mathbf{h}_{\text{post}} - \mathbf{h}_{\text{imp}}$). This directly separates **Charge** (defender set pre-contact + straight-line torso impact) from **Blocking Foul** (defender sliding laterally at impact) and **Legal Verticality**.
+  - **Impact-Onset + Semantic Action Whistle Localization:** Fuses per-frame neural whistle logits with physical collision proximity, **impact-onset closing-speed deceleration** (with anti-aftermath decay to suppress post-shot rebound tangles), **`Basketball-YOLO11s` semantic action cues** (`player-jump-shot`, `player-layup-dunk`, `player-in-possession`, `player-shot-block`), and **Shot-0 live-play broadcast anchoring** (preventing whistles from drifting onto post-cut replay tails or dead pre-cut walk-arounds) while exporting a smooth continuous `timeline["whistle_signal"]` waveform.
 
 ---
 
-### 3.6 VARS Multi-View Attention & `0.65` Whistle Calibration
+### 3.6 VARS Multi-View Attention & Coherent Shared `0.65` Whistle Calibration
 
-- **Code:** [`ai_ref/models/r2plus1d_referee.py`](reworked-AI-Ref/ai_ref/models/r2plus1d_referee.py) and [`ai_ref/inference/referee.py`](reworked-AI-Ref/ai_ref/inference/referee.py) (`apply_whistle_calibration`)
-- **In Simple Terms:** Combines multiple camera angles/windows (plus horizontal-flip Test-Time Augmentation on GPU/MPS) and applies an officiating sensitivity curve centered at **`0.65`**.
+- **Code:** [`ai_ref/models/r2plus1d_referee.py`](reworked-AI-Ref/ai_ref/models/r2plus1d_referee.py) (`ViewAttentionAggregator`) and [`ai_ref/inference/referee.py`](reworked-AI-Ref/ai_ref/inference/referee.py) (`apply_whistle_calibration`)
+- **In Simple Terms:** Combines up to 5 camera angles/windows without collapsing onto a single noisy view, and applies an exact coherent probability calibration curve shared identically between Python and the browser console.
 - **How It Works:**
-  1. **VARS Gated Attention + Contact-Prior Fusion:** Scores each view's `960-D` vector (`768-D` visual + `192-D` physics) with a learned VARS gate $\alpha_v$ blended with physical contact intensity so clear, high-contact angles outweigh occluded views.
-  2. **Why Default Sensitivity Is `0.65` (Smooth Log-Odds Scaling):**
-     - In a 3-class softmax (`No Foul`, `Defensive Foul`, `Offensive Foul`), an obvious collision whose foul probability is split (e.g., `43% No Foul`, `36% Defensive`, `21% Offensive` → `57%` total foul) loses under naive 3-class `argmax`.
-     - `apply_whistle_calibration` maps the **Whistle Sensitivity slider $s \in [0.25, 0.95]$** asymmetrically around default **`0.65`** ($u \in [-1.15, 1.0]$, with $u = 0$ at $s = 0.65$), scales total foul odds smoothly via log-odds gain $\exp(1.35\,u + 0.02)$ (plus optional **Charge ↔ Block Balance**), and requires total foul probability to cross a calibrated threshold (`0.545` at `s = 0.65`, given by $\text{clip}(0.545 - 0.16\,u,\, 0.30,\, 0.74)$) while staying within a tie-guard margin ($\text{clip}(0.075 + 0.08\,u,\, -0.02,\, 0.16)$) of `No Foul`.
-     - As a result, dragging the slider smoothly updates all 3 probability bars and the ruling with zero sudden jumps—both in Python and in `< 0.5 ms` in the browser.
+  1. **Soft-Clamped VARS Gated Attention + Contact-Prior Fusion:** Scores each view's `960-D` vector (`768-D` visual + `192-D` physics) with a learned VARS gate $a_{b,v}$ softly bounded via $2.6\tanh(a_{b,v} / 2.6)$ prior to `view_mask` suppression—preventing one-hot attention collapse onto early dribble windows—and blends $\alpha_{b,v}$ with physical contact intensity so clear, high-impact angles dominate.
+  2. **Coherent Hierarchical `0.65` Calibration (Zero Visual Bar Paradox):**
+     - First, optional **Charge ↔ Block Bias** $b \in [-0.50, 0.50]$ shifts mass cleanly between `Defensive` ($p_1 \propto e^{-1.35b}$) and `Offensive` ($p_2 \propto e^{+1.35b}$) while preserving total foul mass $p_1 + p_2$.
+     - Next, **Whistle Sensitivity** $s \in [0.05, 0.95]$ maps around default **`0.65`** via $u = (s - 0.65) / 0.35$, scaling both foul classes by `foul_gain` $= \exp(1.45\,u + 0.32)$ and renormalizing $[\tilde{p}_0, \tilde{p}_1, \tilde{p}_2]$ to sum to `1.0`.
+     - Using threshold $\tau(s) = \text{clip}(0.53 - 0.15\,u,\, 0.30,\, 0.74)$, the system calls `0: No Foul` iff $\tilde{p}_0 > \max(\tilde{p}_1, \tilde{p}_2)$ **and** $(\tilde{p}_1 + \tilde{p}_2) < \tau(s)$, and otherwise calls the winning foul class (`1` or `2`). Slider updates run in `< 0.5 ms` in the browser, and a called foul's bar is never shorter than the `No Foul` bar.
 
 ---
 
@@ -315,65 +317,117 @@ sequenceDiagram
 | `/api/tune` & `/api/tune_status` | `POST` / `GET` | Launches `frozen_cached` or `partial_finetune` training, streams per-epoch Loss/F1/Confusion Matrix telemetry, and hot-reloads weights. |
 | `/samples/*`, `/uploads/*`, `/annotated/*` | `GET` | HTTP byte-range `<video>` streaming handlers enabling frame-accurate browser seeking and slow-motion replay. |
 
-### What You Can Do in the 2 Tabs
+### What You Can Do in the 2-Tab Secaucus Broadcast VARS Console
 
-- **Tab 1 — Live VAR Play Review & Frame-Level Whistle Teaching:**
-  - **Synchronized Dual-Video VAR Desk:** Watch the AI-annotated broadcast output (dimmed court spotlighting a **single smooth `ball_box`**, gold trajectory trail, top-left VAR scorebug, and whistle pulse) synchronized side-by-side with the raw clip at `1.0x` or `0.5x` slow-mo.
-  - **Sub-Millisecond Browser Calibration (`< 0.5 ms`):** Drag **Whistle Sensitivity** (`0.25–0.95`, default **`0.65`**), **Charge ↔ Block Balance**, or **Temperature** to recalculate probabilities and the official call instantaneously in ES6 JavaScript without re-running PyTorch.
-  - **Frame-by-Frame Whistle Correction:** Scrub the interactive `<canvas>` contact timeline or step `-5f / -1f / +1f / +5f` to click **`Mark Foul Here`** (and optionally pin a mistimed rebound frame as **`Mark Clean / No-Foul`**) to teach both *what* foul happened and *when* to blow the whistle.
-- **Tab 2 — Model Studio & 5–6 Second Local Fine-Tuner:**
-  - **Real NBA Base Dataset Builder:** Pulls and preprocesses balanced real NBA Replay + L2M clips from `onball_plays.csv` in the background (`511` clean multi-view tubes across `431` verified plays pre-installed in `data/tubes/`).
-  - **Cached-Backbone Fast Fine-Tuning:** Caches `Swin3D-S` embeddings keyed by backbone weight fingerprint (`backbone_embeddings_cache.pt`), fine-tuning the physics encoder, VARS attention, and referee head across **440–511+ NBA tubes in `5.35–6.08 seconds`** on an Apple Silicon laptop with live `<canvas>` Loss/Macro-F1 curves and a `3×3` confusion matrix.
+- **Top Secaucus Broadcast Telemetry Bar (`NBA REPLAY CENTER // VARS CO-PILOT`):**
+  - Obsidian-carbon broadcast console (`#05080F` / `#0A101D` / `#0F172A`) with tabular monospace telemetry (`tabular-nums`) and 4 live LED status pills (`ACCEL` hardware accelerator, active `MODEL` checkpoint, `CORPUS` tube count, and `DECISION LATENCY: X.Xs | TARGET <15s`).
+- **Tab 1 — `[01] LIVE VARS REPLAY CONSOLE`:**
+  - **Broadcast Monitor Deck & SMPTE Timecode Bezel:** Live 60fps **SMPTE Timecode (`TC 00:MM:SS:FF`)**, 4-digit exact source frame readout (`FRM XXXX / YYYY`), FPS badge, and instant view-mode pills (`VARS BROADCAST HUD`, `SYNC SPLIT-SCREEN VAR`, `CLEAN ISOLATION FEED`).
+  - **Jog / Shuttle Frame Transport & Hotkeys:** Frame-accurate transport (`-10F`, `-5F`, `-1F`, `PLAY / PAUSE`, `+1F`, `+5F`, `+10F`), speed presets (`0.25x SUPER-SLO`, `0.50x REPLAY`, `1.00x LIVE`), crimson **`JUMP TO WHISTLE IMPACT`** trigger, and full keyboard hotkeys (`Space` Play/Pause, `←/→` `±1F`, `Shift+←/→` `±5F`, `W` Jump to Whistle, `F` Pin Foul Impact, `C` Pin Clean Frame).
+  - **Interactive 5-Angle VARS Camera Matrix (`CAM 01 .. CAM 05`) & Hawk-Eye Oscilloscope (`<canvas>`):** Click any `CAM 0X` tile (displaying timestamp, VARS attention weight `%`, contact intensity, and `PRIMARY IMPACT ANGLE` highlight) to seek straight to that window, or scrub the multi-track Hawk-Eye oscilloscope waveform (amber **Contact Proximity Index**, continuous crimson **Whistle Impact Signal**, cyan **Player Closing/Speed Energy**, dashed **`CUT` Camera Cut Markers**, and pinned Foul/Clean flags).
+  - **Official NBA Rule 12B Verdict Banner & `< 0.5 ms` Shared Calibration:** Displays `OFFICIAL VARS RECOMMENDATION // NBA RULE 12B` with review confidence grade (`CALL CONFIRMED` $\ge 58\%$, `CALL STANDS` $46\text{–}58\%$, `MARGINAL — FLOOR OFFICIAL REVIEW` $< 46\%$), prominent **`FOUL PROBABILITY` (`P(Def) + P(Off)`)** or **`CLEAN CONTEST PROBABILITY`**, and 3-class Rule 12 bars recalibrated in `< 0.5 ms` in ES6 JavaScript.
+- **Tab 2 — `[02] OFFICIAL FINE-TUNE & CALIBRATION LAB`:**
+  - **Official Corpus Telemetry & Dataset Builder:** Tracks `Base Tubes` vs. `Official Override Tubes` and expands balanced real NBA Replay + L2M clips from `onball_plays.csv` in the background.
+  - **Cached-Backbone Fast `L2-SP` Fine-Tuning:** Caches `Swin3D-S` embeddings keyed by backbone weight fingerprint (`backbone_embeddings_cache.pt`), fine-tuning the 3-phase physics encoder, VARS attention, and referee head in **seconds on an Apple Silicon laptop** with live `<canvas>` Loss/Macro-F1 curves, `3×3` confusion matrix, and automatic Tab 1 hot-reload.
 
 ---
 
-## 5. Experimental Benchmarks & Human-in-the-Loop VAR Co-Pilot Results
+## 5. Experimental Benchmarks & Limitations
 
-> **Full Paper Tables, LaTeX Equations & 12-Slide Presentation Deck:** See **[`reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md`](reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md)**.
+> **Full tables, equations, slide outline, and figure captions:** [`reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md`](reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md). All numbers below come from the Round-2 `final_benchmark_results.json` (Round 1 from its saved backup).
 
-### 5.1 Strictly Game-Disjoint 3-Way Evaluation Protocol (`207` NBA Games, `0%` `game_id` Leakage)
-All local benchmark experiments partition **`491` verified active-motion on-ball NBA plays** across **`207` distinct NBA games** strictly by `game_id` (`0%` game overlap across splits):
-- **Base Automated Training + Validation Corpus:** **`356` plays** (`416` action-core `.pt` tubes: `150` No Foul, `150` Defensive Foul, `56` Offensive Foul) across **`144` games**.
-- **Human-in-the-Loop Active Review Pool:** **`75` balanced plays** (`95` `.pt` tubes: `25` per class) across **`34` disjoint games**, added incrementally (`+25`, `+50`, `+75`) with human-pinned whistle targets ($\sigma = 0.85$ Gaussian KL + `2.5×` active-learning priority). Merged with Base in `reworked-AI-Ref/data/tubes/` (`431` plays / `511` clean tubes across `178` non-test games).
-- **Held-Out Test Benchmark ([`test_onball.csv`](reworked-AI-Ref/data/metadata/test_onball.csv)):** **`N = 60` strictly balanced plays** (`20` No Foul, `20` Defensive Foul, `20` Offensive Foul; `46` L2M + `14` Replay Archive) across **`29` completely isolated NBA games**.
+> [!WARNING]
+> **Threats to validity (read before quoting numbers):**
+> 1. **Test-set reuse.** In both rounds, training/fine-tuning hyperparameters were adjusted while watching the 60-play test results, so all test numbers are optimistically biased. An unbiased estimate needs a fresh test set evaluated once.
+> 2. **Self-referenced whistle metric.** There are no human whistle timestamps. Whistle "error" is measured against the tracker's own contact-peak frame, so it shows self-consistency, not accuracy against officials.
+> 3. **Camera-source / class confound.** In the base corpus, `147/150` No Foul plays are L2M broadcast clips and `134/150` Offensive Foul plays are Replay Center clips, so the model can partly learn camera style. Inverse-propensity reweighting by source reduces but does not remove this.
+> 4. **Small test set.** With `N = 60`, one play is `1.7 pp` and 95% CIs span about ±12 pp.
 
-### 5.2 Human-in-the-Loop Co-Pilot Progression (`N = 60` Game-Disjoint Test Set)
+### 5.1 Game-Disjoint Split (zero `game_id` overlap between partitions)
 
-| Co-Pilot Stage | Fine-Tune Time (Tab 2) | 3-Class Acc (%) | 3-Class Macro-F1 | OvR Macro AUC | Binary Foul Acc (%) | Binary Foul ROC-AUC | Legal (`No Foul`) Recall / F1 | Whistle MAE / Median Err | Whistle `≤ ±0.5s` (%) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Legacy Pre-Fix Baseline** | — | `33.33%` | `0.2923` | `0.5621` | `66.67%` | `0.5938` | `5.0%` / `0.0909` | `3.211s` / `2.068s` | `21.67%` |
-| **Clean Base (`+0` Human)** | `0.00s` | `35.00%` | `0.3360` | `0.5704` | `71.67%` | `0.7612` | `30.0%` / `0.4138` | `0.509s` / `0.117s` | `85.00%` |
-| **Co-Pilot (`+25` Human Plays)** | **`5.35s`** | `40.00%` | `0.3924` | `0.5767` | **`76.67%`** | `0.7775` | `45.0%` / `0.5625` | `0.497s` / `0.092s` | `85.00%` |
-| **Co-Pilot (`+50` Human Plays)** | **`5.89s`** | `38.33%` | `0.3857` | `0.6117` | `75.00%` | `0.7988` | `55.0%` / `0.5946` | **`0.439s`** / `0.092s` | **`86.67%`** |
-| **Production Co-Pilot (`+75` Human)** | **`6.08s`** | **`43.33%`** | **`0.4215`** | **`0.6358`** | **`76.67%`** | **`0.8063`** | **`70.0%` / `0.6667`** | `0.440s` / **`0.059s`** | **`86.67%`** |
+| Partition | Games | Plays | Tubes | No / Def / Off |
+| :--- | :---: | :---: | :---: | :---: |
+| Base corpus (Round 2) | `228` | `450` | `576` | `150 / 150 / 150` |
+| Simulated reviewer pool | `34` | `75` | `95` | `25 / 25 / 25` |
+| Held-out test ([`test_onball.csv`](reworked-AI-Ref/data/metadata/test_onball.csv)) | `29` | `60` | 5 windows/clip | `20 / 20 / 20` |
 
-![Before vs After Confusion Matrices](reworked-AI-Ref/docs/figures/fig1_confusion_matrix_comparison.png)
-![Human-in-the-Loop Active Fine-Tuning Progression](reworked-AI-Ref/docs/figures/fig2_human_in_the_loop_progression.png)
+The "reviewer pool" is pre-labeled NBA plays from disjoint games, added with pinned whistle targets and `2.5×` weight to **simulate** what an official would save in the Studio. No live user study was run.
 
-### 5.3 Modality & Multi-View Architectural Ablation Study (`N = 60` Game-Disjoint Test Set)
+### 5.2 Headline Results (`N = 60` held-out plays)
 
-| Architectural Variant | Visual (`768-D`) | 16-D Pose (`192-D`) | Multi-View VARS | Human Plays | 3-Class Acc (%) | 3-Class Macro-F1 | OvR Macro AUC | Binary Foul Acc (%) | Binary Foul AUC |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. 16-D Pose Kinematics Only** | — | Yes | Yes | `0` | `35.00%` | `0.2032` | `0.5400` | `66.67%` | `0.5700` |
-| **2. `Swin3D-S` Visual (Single-View)** | Yes | — | No | `0` | `25.00%` | `0.1821` | `0.5212` | `65.00%` | `0.7275` |
-| **3. Dual-Stream (Single-View, No VARS)** | Yes | Yes | No | `0` | `36.67%` | `0.3530` | `0.5442` | `71.67%` | `0.7350` |
-| **4. Dual-Stream + VARS (Automated Base)** | Yes | Yes | Yes | `0` | `35.00%` | `0.3360` | `0.5704` | `71.67%` | `0.7612` |
-| **5. Dual-Stream + VARS + Human Co-Pilot** | **Yes** | **Yes** | **Yes** | **`+75`** | **`43.33%`** | **`0.4215`** | **`0.6358`** | **`76.67%`** | **`0.8063`** |
+| Metric | Legacy checkpoint | Round 1 (`+75` sim. reviewer) | **Round 2 production (`+0` base)** |
+| :--- | :---: | :---: | :---: |
+| 3-class accuracy | `33.3%` (20/60) | `43.3%` (26/60) | **`40.0%` (24/60)** |
+| 95% Wilson CI | `22.7–45.9%` | `31.6–55.9%` | **`28.6–52.6%`** |
+| Macro-F1 | `0.292` | `0.422` | **`0.398`** |
+| Binary foul-vs-legal accuracy / AUC | `66.7%` / `0.594` | `76.7%` / `0.806` | **`71.7%` / `0.675`** |
+| `No Foul` (legal guarding) recall | `5%` | `70%` | **`60%`** |
+| Mean winning-class confidence | `0.403` | `0.446` | **`0.551`** |
+| ECE / Brier (lower is better) | `0.087` / `0.664` | `0.102` / `0.648` | **`0.218` / `0.733`** |
+| Mean decision + whistle-cue latency (MPS) | `10.81 s` | `7.15 s` | **`6.30 s`** |
 
-![Architectural and Multi-View Ablation Study](reworked-AI-Ref/docs/figures/fig3_ablation_study.png)
-![ROC Curves and Whistle Timing Calibration](reworked-AI-Ref/docs/figures/fig4_roc_and_calibration.png)
+- **Round 2 vs. Round 1 is not statistically significant** (paired McNemar `p = 0.815`).
+- The legacy checkpoint called a foul on `19/20` legal plays; both later rounds fixed most of that.
+- Round 2 predictions are more decisive (higher winning confidence) but not more accurate, so the model is **over-confident** (higher ECE and Brier).
+- Block vs. charge remains the main failure: Round 2 confuses Defensive and Offensive on `19/40` foul plays, and their one-vs-rest AUCs (`0.49`, `0.51`) are at chance.
 
-### 5.4 In-Game Coach's Challenge & VAR Replay Speedup (Apple Silicon MPS)
+![Confusion matrices: legacy vs. Round 2](reworked-AI-Ref/docs/figures/fig1_confusion_matrix_comparison.png)
 
-| Workflow / Pipeline Stage | Wall-Clock Time | Speedup vs. Manual NBA VAR (`~135s`) | Key Breakdown |
-| :--- | :---: | :---: | :--- |
-| **Standard NBA Coach's Challenge / Manual VAR Review** | `90–180s` (`~135.0s` avg) | `1.0×` *(baseline)* | Human officials manually scrub multiple unsynchronized camera angles |
-| **Pre-Optimization Local AI Pipeline** | `25.40s` (`10.81s` decision) | `5.3×` faster | Unbatched 10-pass 224px Swin3D (`4.04s`) + 1080p double-encode |
-| **AI VAR Co-Pilot (Call + 540p H.264 Broadcast HUD Video)** | **`14.53s`** (`14.94s` Demo-10) | **`9.3×` faster** | `7.15s` decision + `7.38s` single-pass hardware `avc1`/`libx264` HUD encode |
-| **AI VAR Co-Pilot (Instant Decision + Whistle Cue)** | **`7.15s`** (`7.56s` Demo-10) | **`18.9×` faster** | `5.29s` YOLO11s+RTS Kalman + `1.49s` 16-D Pose + **`0.38s`** Swin3D-S+VARS+TTA |
-| **Tab 1 Browser Slider Recalibration / Tab 2 Model Fine-Tune** | **`< 0.5 ms`** / **`5.35–6.08s`** | Real-time / `22.9×` faster | Zero-round-trip ES6 calibration & cached warm-start active learning |
+### 5.3 Simulated Human-in-the-Loop Progression (Round 2)
 
-![In-Game VAR Replay Speedup and Stage Latency Breakdown](reworked-AI-Ref/docs/figures/fig5_var_latency_speedup.png)
+| Stage | Fine-tune time (MPS) | 3-class acc | Macro-F1 | Binary acc | Binary AUC |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `+0` base (production) | — | **`40.0%`** | **`0.398`** | **`71.7%`** | `0.675` |
+| `+25` plays | `5.90 s` | `36.7%` | `0.361` | `70.0%` | `0.676` |
+| `+50` plays | `7.33 s` | `36.7%` | `0.364` | `68.3%` | `0.676` |
+| `+75` plays | `8.56 s` | `33.3%` | `0.324` | `66.7%` | `0.670` |
+
+The progression is **non-monotonic**, and adding simulated reviewer plays did **not** improve test accuracy (Round 1 was also non-monotonic: `40.0 / 38.3 / 43.3%`). What it does show is that a fine-tune cycle takes `6–9 s` on a laptop, so the review-and-retrain workflow is practical; its accuracy benefit is not yet demonstrated.
+
+![Simulated human-in-the-loop progression](reworked-AI-Ref/docs/figures/fig2_human_in_the_loop_progression.png)
+
+### 5.4 Ablation (Round 2 base, test-time stream/view removal)
+
+| Variant | 3-class acc | Macro-F1 | Binary acc | Binary AUC |
+| :--- | :---: | :---: | :---: | :---: |
+| 16-D pose only | `33.3%` | `0.240` | `68.3%` | `0.679` |
+| `Swin3D-S` visual only, single view | `28.3%` | `0.188` | `66.7%` | `0.634` |
+| Dual stream, single view (no VARS) | `35.0%` | `0.341` | `63.3%` | `0.630` |
+| **Dual stream + VARS (production)** | **`40.0%`** | **`0.398`** | **`71.7%`** | `0.675` |
+
+Single-stream variants collapse toward predicting Offensive Foul. The full model is best, but row differences are a few plays and should be read as directional.
+
+![Ablation study](reworked-AI-Ref/docs/figures/fig3_ablation_study.png)
+
+### 5.5 Whistle Placement & Calibration
+
+**Whistle self-consistency vs. tracker contact peak** (no human whistle timestamps available; all rows scored against the Round-2 tracker peak):
+
+| Whistle logic | MAE | Median | Within ±0.5 s | Within ±1.0 s |
+| :--- | :---: | :---: | :---: | :---: |
+| Legacy | `3.15 s` | `2.57 s` | `26.7%` | `35.0%` |
+| Round 1 | `2.81 s` | `2.07 s` | `31.7%` | `40.0%` |
+| Round 2 | `0.17 s` | `0.03 s` | `96.7%` | `98.3%` |
+
+Round 2's whistle selector and this reference share the same impact signal, so close agreement is expected and is **not** evidence of matching real officials. The concrete evidence is qualitative: on `0022600196_2132_05.mp4` the proposed whistle moved from `15.62 s` (a replay tail after a camera cut) to `9.34 s` (live play), VARS attention no longer collapses onto one window, and visual checks of the whistle frame on 3 demo clips show live on-ball contact.
+
+![ROC curves, whistle self-consistency, calibration](reworked-AI-Ref/docs/figures/fig4_roc_and_calibration.png)
+
+### 5.6 Latency (Apple Silicon MPS)
+
+| Stage | Legacy | Round 2 |
+| :--- | :---: | :---: |
+| Ball tracking (`Basketball-YOLO11s` + RTS Kalman + ByteTrack) | `5.29 s` | `4.51 s` |
+| 16-D pose multi-window crop (`YOLOv11n-Pose`) | `1.49 s` | `1.30 s` |
+| `Swin3D-S` + VARS + flip TTA | `4.04 s` | `0.49 s` |
+| **Decision + whistle cue (test-60 mean)** | **`10.81 s`** | **`6.30 s`** |
+| End-to-end incl. 540p H.264 HUD video (demo-10 mean) | `25.40 s` | `15.44 s` (`8.04 s` + `7.40 s` render) |
+| Tab 2 fine-tune (`+25 / +50 / +75`) | — | `5.90 / 7.33 / 8.56 s` |
+
+> [!IMPORTANT]
+> Figure 5's "Standard NBA review ~135 s" bar and its ×-faster labels use an **unsourced** estimate from the project brief. Public reporting puts typical NBA Replay Center reviews closer to **30–45 s**. Quote the measured latencies above, not the multipliers. Whether the co-pilot actually shortens official reviews would need a user study.
+
+![Latency breakdown](reworked-AI-Ref/docs/figures/fig5_var_latency_speedup.png)
 
 ---
 
@@ -405,7 +459,7 @@ AI-ML-Final-Project/
 │   │   │   ├── l2m_onball.csv                # 2,517 NBA Last Two Minute (L2M) on-ball plays w/ CDN MP4s
 │   │   │   └── test_onball.csv               # Isolated ground-truth manifest for held-out data/test/ clips
 │   │   ├── raw/                              # Downloaded 3-class training MP4s (strictly excludes test/)
-│   │   ├── tubes/                            # 511 clean 16-frame RGB + 16-D pose .pt tubes (431 plays)
+│   │   ├── tubes/                            # 675 16-frame RGB + 16-D pose .pt tubes (527 plays: 450 base + 75 reviewer pool + Studio saves)
 │   │   ├── test/                             # 10 instant demo clips (+ 60-play game-disjoint test_onball.csv)
 │   │   └── annotated/                        # Rendered single Ball-Box VAR videos & test_rulings.json
 │   ├── docs/                                 # SLIDESHOW_AND_PAPER_DATA.md, 300-DPI figures/fig1..5.png & math guides
@@ -431,7 +485,7 @@ AI-ML-Final-Project/
 | :--- | :--- | :--- |
 | **Dataset Scale** | `1,850` balanced NBA clips (`3,200+` on High-RAM GPUs) | `60–1,230+` clips locally (or run pre-trained `.pt` directly) |
 | **Tracking & Inference** | `Basketball-YOLO11s` + `YOLOv11s-Pose`, `224×224` + Flip TTA | `Basketball-YOLO11s` + `YOLOv11n-Pose`, resolution-matched eval + MPS Flip TTA |
-| **Training Mode** | Unfreezes `Swin3D-S` Stages 3–4 + top heads (`24` epochs) | Cached-backbone fast fine-tuning (`~3–6 s` for 500–1,200+ tubes) |
+| **Training Mode** | Unfreezes `Swin3D-S` Stages 3–4 + top heads (`24` epochs) | Cached-backbone fast fine-tuning (`~6–9 s` measured for `600–670` tubes on MPS) |
 | **Checkpoint Sharing** | Exports `best_ai_ref.pt` (FP32) + `best_ai_ref_local_lite.pt` (FP16) | Loads Colab `224×224` and local `112×112` checkpoints natively |
 
 ### Quickstart
@@ -462,22 +516,23 @@ python -m unittest discover -s tests -p "test_*.py" -v          # Run full unit 
 
 ---
 
-## 7. Data Sources, Pretrained Weights & References
+## 7. Data Sources, Officiating Workflows, Pretrained Weights & References
 
-### Official NBA Data & Rules
-1. **NBA Official Replay Center Archive** (2019–2027 multi-angle review clips & rulings): [official.nba.com/archive](https://official.nba.com/archive/)
-2. **NBA Last Two Minute (L2M) Officiating Reports** (`CC`, `CNC`, `INC`, `IC` play audits & CDN video through `2026-27`): [official.nba.com/2026-27-nba-officiating-last-two-minute-reports](https://official.nba.com/2026-27-nba-officiating-last-two-minute-reports/)
-3. **NBA Official Rulebook — Rule 12 (Fouls & Penalties / Block-Charge & Verticality)**: [official.nba.com/rule-no-12-fouls-and-penalties](https://official.nba.com/rule-no-12-fouls-and-penalties/)
+### Official NBA Data, Officiating Rulebooks & Broadcast Replay Systems
+1. **NBA Official Replay Center (Secaucus, NJ) & Archive** (multi-angle broadcast review clips, Coach's Challenge rulings & synchronized replay desk workflow): [official.nba.com/replay](https://official.nba.com/replay/) · [official.nba.com/archive](https://official.nba.com/archive/)
+2. **NBA Last Two Minute (L2M) Officiating Reports** (`CC`, `CNC`, `INC`, `IC` play-by-play officiating audits & `stats.nba.com` / `videos.nba.com` CDN clips through `2026-27`): [official.nba.com/2026-27-nba-officiating-last-two-minute-reports](https://official.nba.com/2026-27-nba-officiating-last-two-minute-reports/)
+3. **NBA Official Rulebook — Rule 12B (Personal & On-Ball Fouls, Legal Guarding Position, Block/Charge & Verticality Principle) & NBA Video Rulebook**: [official.nba.com/rule-no-12-fouls-and-penalties](https://official.nba.com/rule-no-12-fouls-and-penalties/) · [videorulebook.nba.com](https://videorulebook.nba.com/)
+4. **Sony Hawk-Eye Innovations — Synchronized Multi-Angle Replay & Optical Officiating Systems** (workflow inspiration for the 5-angle `CAM 01..05` VARS matrix, SMPTE jog/shuttle transport & multi-track contact/whistle oscilloscope UI): [hawkeyeinnovations.com/sports/basketball](https://www.hawkeyeinnovations.com/sports/basketball)
 
-### Pretrained Checkpoints
-4. **Basketball-YOLO11s (`boris-gans/basketball-yolo11s-detect`)** — 10-class basketball detector: [huggingface.co/boris-gans/basketball-yolo11s-detect](https://huggingface.co/boris-gans/basketball-yolo11s-detect)
-5. **Ultralytics YOLOv11 & YOLOv11-Pose** — Object detection & 17-keypoint human pose: [github.com/ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)
-6. **Torchvision `Swin3D-S` & `R(2+1)D-18` (`KINETICS400_V1`)** — Pretrained 3D video backbones: [pytorch.org/vision/stable/models.html](https://pytorch.org/vision/stable/models.html#video-classification)
+### Pretrained Detection, Pose & 3D Video Checkpoints
+5. **Basketball-YOLO11s Fine-Tuned Broadcast Detectors** — `boris-gans/basketball-yolo11s-detect` ([huggingface.co/boris-gans/basketball-yolo11s-detect](https://huggingface.co/boris-gans/basketball-yolo11s-detect)) & `Adit-jain/Basketball-yolo11s` ([huggingface.co/Adit-jain/Basketball-yolo11s](https://huggingface.co/Adit-jain/Basketball-yolo11s)) for ball, rim, referee suppression, and semantic player-action cues (`in-possession`, `jump-shot`, `layup-dunk`, `shot-block`).
+6. **Ultralytics `YOLOv11` & `YOLOv11n-Pose` / `YOLOv11s-Pose`** — Real-time object detection & 17-keypoint confidence-gated human pose estimation: [github.com/ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)
+7. **Torchvision `Swin3D-S` & `R(2+1)D-18` (`KINETICS400_V1`)** — Kinetics-400 pretrained 3D spatiotemporal video backbones: [pytorch.org/vision/stable/models.html](https://pytorch.org/vision/stable/models.html#video-classification)
 
 ### Key Academic Foundations
-7. **VARS (Multi-View Video Assistant Referee)** — Held et al., *CVPRW 2023*: [arXiv:2304.04617](https://arxiv.org/abs/2304.04617) (and *X-VARS*, *CVPRW 2024*: [arXiv:2404.06332](https://arxiv.org/abs/2404.06332))
-8. **Video Swin Transformer (`Swin3D`)** — Liu et al., *CVPR 2022*: [arXiv:2106.13230](https://arxiv.org/abs/2106.13230) & **R(2+1)D** — Tran et al., *CVPR 2018*: [arXiv:1711.11248](https://arxiv.org/abs/1711.11248)
-9. **Gated Attention Multiple-Instance Learning** — Ilse, Tomczak, & Welling, *ICML 2018*: [arXiv:1802.04712](https://arxiv.org/abs/1802.04712)
-10. **ByteTrack & RTS Kalman Smoothing** — Zhang et al., *ECCV 2022*: [arXiv:2110.06864](https://arxiv.org/abs/2110.06864) · Rauch, Tung, & Striebel, *AIAA 1965*: [doi:10.2514/3.3166](https://doi.org/10.2514/3.3166)
-11. **SpaceJam Basketball Pose Recognition** — Francia et al., *2022*: [github.com/simonefrancia/SpaceJam](https://github.com/simonefrancia/SpaceJam)
-12. **Focal Loss, Class-Balanced Loss, Temperature / Vector Scaling & `L2-SP`** — Lin et al. (*ICCV 2017*, [arXiv:1708.02002](https://arxiv.org/abs/1708.02002)) · Cui et al. (*CVPR 2019*, [arXiv:1901.05555](https://arxiv.org/abs/1901.05555)) · Guo et al. (*ICML 2017*, [arXiv:1706.04599](https://arxiv.org/abs/1706.04599)) · Li et al. (*ICML 2018*, [arXiv:1802.01483](https://arxiv.org/abs/1802.01483))
+8. **VARS & X-VARS (`SoccerNet-MVFoul` Multi-View Video Assistant Referee)** — Held et al., *CVPRW 2023*: [arXiv:2304.04617](https://arxiv.org/abs/2304.04617) · Held et al., *CVPRW 2024*: [arXiv:2404.06332](https://arxiv.org/abs/2404.06332)
+9. **Video Swin Transformer (`Swin3D`)** — Liu et al., *CVPR 2022*: [arXiv:2106.13230](https://arxiv.org/abs/2106.13230) & **R(2+1)D Spatiotemporal Convolutions** — Tran et al., *CVPR 2018*: [arXiv:1711.11248](https://arxiv.org/abs/1711.11248)
+10. **Gated Attention Multiple-Instance Learning** — Ilse, Tomczak, & Welling, *ICML 2018*: [arXiv:1802.04712](https://arxiv.org/abs/1802.04712)
+11. **ByteTrack Multi-Object Tracking & RTS Forward-Backward Kalman Smoothing** — Zhang et al., *ECCV 2022*: [arXiv:2110.06864](https://arxiv.org/abs/2110.06864) · Rauch, Tung, & Striebel, *AIAA Journal 1965*: [doi:10.2514/3.3166](https://doi.org/10.2514/3.3166)
+12. **SpaceJam Basketball Pose Action Recognition** — Francia et al., *2022*: [github.com/simonefrancia/SpaceJam](https://github.com/simonefrancia/SpaceJam)
+13. **`L2-SP` Starting-Point Regularization, Focal Loss, Class-Balanced Loss & Temperature Calibration** — Xuhong, Grandvalet, & Davoine (*ICML 2018*, [arXiv:1802.01483](https://arxiv.org/abs/1802.01483)) · Lin et al. (*ICCV 2017*, [arXiv:1708.02002](https://arxiv.org/abs/1708.02002)) · Cui et al. (*CVPR 2019*, [arXiv:1901.05555](https://arxiv.org/abs/1901.05555)) · Guo et al. (*ICML 2017*, [arXiv:1706.04599](https://arxiv.org/abs/1706.04599))

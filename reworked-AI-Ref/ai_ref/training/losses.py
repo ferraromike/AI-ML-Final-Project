@@ -51,7 +51,7 @@ class MultiClassFocalLoss(nn.Module):
             )
             smooth_targets.scatter_(1, targets.unsqueeze(1), 1.0 - self.label_smoothing)
 
-        focal_factor = (1.0 - probs).pow(self.gamma)
+        focal_factor = (1.0 - probs).clamp(min=1e-6).pow(self.gamma)
         per_class_loss = -smooth_targets * focal_factor * log_probs
 
         if self.class_weights is not None:
@@ -106,9 +106,10 @@ def compute_whistle_frame_loss(
         torch.full_like(ww, 1.50),
     ).unsqueeze(-1)
 
-    q_raw = torch.exp(-0.5 * ((t_grid - t_star) / sigma).pow(2))
-    q = q_raw / q_raw.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-    kl_pos = (q * (torch.log(q.clamp(min=1e-7)) - log_p)).sum(dim=-1)
+    neg_half_z2 = (-0.5 * ((t_grid - t_star) / sigma).pow(2)).clamp(min=-20.0)
+    log_q = F.log_softmax(neg_half_z2, dim=-1)
+    q = torch.exp(log_q)
+    kl_pos = (q * (log_q - log_p)).sum(dim=-1)
 
     unif_val = 1.0 / float(t_len)
     log_unif = math.log(unif_val)

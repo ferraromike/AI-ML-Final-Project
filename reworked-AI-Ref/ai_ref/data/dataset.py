@@ -382,6 +382,47 @@ class OnBallPlayBagDataset(Dataset):
             self.labels.append(cls_id)
             self.play_ids.append(bpid)
 
+        # Causal Inverse-Propensity Domain De-Confounding across broadcast (`l2m_`) vs replay (`rep_`) sources:
+        # Prevents visual/kinematic heads from associating camera zoom/FPS (`rep_` vs `l2m_`) with foul sub-type
+        # while preserving exact 1:1:1 marginal class weights.
+        self.domain_ipw: List[float] = [1.0] * len(self.play_bags)
+        dom_tags: List[str] = []
+        for bpid, _, _ in self.play_bags:
+            clean_id = bpid[5:] if bpid.startswith("user_") else bpid
+            if clean_id.startswith("rep_"):
+                dom_tags.append("rep")
+            elif clean_id.startswith("l2m_") or clean_id[:3].isdigit():
+                dom_tags.append("l2m")
+            else:
+                dom_tags.append("other")
+        has_both_domains = ("l2m" in dom_tags) and ("rep" in dom_tags)
+        if has_both_domains and len(self.play_bags) >= 18:
+            dom_totals: Dict[str, float] = {}
+            dom_cls_counts: Dict[Tuple[int, str], float] = {}
+            for (_, cid, _), dtag in zip(self.play_bags, dom_tags):
+                dom_totals[dtag] = dom_totals.get(dtag, 0.0) + 1.0
+                dom_cls_counts[(cid, dtag)] = dom_cls_counts.get((cid, dtag), 0.0) + 1.0
+            raw_ipw: List[float] = []
+            for (_, cid, _), dtag in zip(self.play_bags, dom_tags):
+                dtot = dom_totals.get(dtag, 0.0)
+                dcc = dom_cls_counts.get((cid, dtag), 0.0)
+                if dtag in ("l2m", "rep") and dtot >= 4.0 and dcc > 0.0:
+                    p_c_given_d = dcc / dtot
+                    w_ipw = float(np.clip(((1.0 / float(NUM_CLASSES)) / p_c_given_d) ** 0.72, 0.45, 3.25))
+                else:
+                    w_ipw = 1.0
+                raw_ipw.append(w_ipw)
+            # Re-normalize within each class so marginal class totals remain unchanged (exact 1:1:1 on balanced splits)
+            cls_sums: Dict[int, float] = {}
+            cls_cnts: Dict[int, int] = {}
+            for (_, cid, _), wv in zip(self.play_bags, raw_ipw):
+                cls_sums[cid] = cls_sums.get(cid, 0.0) + wv
+                cls_cnts[cid] = cls_cnts.get(cid, 0) + 1
+            self.domain_ipw = [
+                wv * (float(cls_cnts[cid]) / max(1e-6, cls_sums[cid]))
+                for (_, cid, _), wv in zip(self.play_bags, raw_ipw)
+            ]
+
     def __len__(self) -> int:
         return len(self.play_bags)
 
@@ -424,6 +465,11 @@ class OnBallPlayBagDataset(Dataset):
         if self.augment and len(chosen) > 1:
             perm = torch.randperm(len(chosen)).tolist()
             chosen = [chosen[i] for i in perm]
+        elif self.augment and len(chosen) == 1 and self.max_views >= 2:
+            # Present single-shot broadcast plays as 2-view augmented bags 45% of the time so
+            # VARS multi-view pooling never associates `n_views == 2` exclusively with replay fouls.
+            if bool(torch.rand(()) < 0.45):
+                chosen = [chosen[0], chosen[0]]
         chosen = chosen[: self.max_views]
 
         loaded_x: List[torch.Tensor] = []
@@ -454,7 +500,8 @@ class OnBallPlayBagDataset(Dataset):
             return bag_x, bag_rk, view_mask, lbl_t, base_pid
 
         is_user_play = base_pid.startswith("user_")
-        sample_w = torch.tensor(2.50 if is_user_play else 1.0, dtype=torch.float32)
+        ipw_mult = float(self.domain_ipw[idx]) if idx < len(self.domain_ipw) else 1.0
+        sample_w = torch.tensor((1.65 if is_user_play else 1.0) * ipw_mult, dtype=torch.float32)
         wtgt_t = torch.tensor(loaded_wtgt, dtype=torch.long)
         ww_t = torch.tensor(loaded_ww, dtype=torch.float32)
         return bag_x, bag_rk, view_mask, lbl_t, wtgt_t, ww_t, sample_w, base_pid
@@ -634,10 +681,14 @@ def build_dataloaders(
         extra_dl["timeout"] = 60
         extra_dl["multiprocessing_context"] = "spawn"
 
+    drop_tail = bool(
+        len(train_ds) >= 2 * batch_size and 0 < (len(train_ds) % batch_size) < max(4, batch_size // 4)
+    )
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
+        drop_last=drop_tail,
         num_workers=num_workers,
         pin_memory=pin,
         persistent_workers=False,
