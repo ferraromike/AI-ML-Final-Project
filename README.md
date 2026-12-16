@@ -345,6 +345,12 @@ Auditing all `1,365` local MP4s revealed `613` `320×180` SD Replay Center clips
 | **Simulated Reviewer Pool (`HITL-75`)** | `34` | `75` | **`97`** | `25 / 25 / 25` | Pre-labeled disjoint plays (`user_` `2.5×` weight + pinned whistle KL) |
 | **Held-Out Test ([`test_onball.csv`](reworked-AI-Ref/data/metadata/test_onball.csv))** | **`59`** | **`90`** | `450` eval windows | **`30 / 30 / 30`** | `54 L2M : 36 Replay` (`No` `22:8` · `Def` `15:15` · `Off` `17:13`) |
 
+![Colab Cell 4 — Full Manifest (8,744 Plays) & Downloaded Pure-HD Split (1,340 Clips)](reworked-AI-Ref/docs/figures/colab_cell4_dataset_split.png)
+*`AI_Referee_Colab_T4.ipynb` Cell 4 output: Full `onball_plays.csv` manifest (`8,744` verified non-test plays: `3,596` `no_foul`, `4,542` `defensive_foul`, `606` `offensive_foul`) and downloaded pure-HD `data/raw/` corpus (`1,340` `720p`/`1080p` clips: `679` / `380` / `281`).*
+
+![Colab Cell 5 — 8-Frame Stabilized 1:1 Ball-Box Action-Tube Crop (224x224, f=0..f=14)](reworked-AI-Ref/docs/figures/colab_cell5_ball_box_tube.png)
+*`AI_Referee_Colab_T4.ipynb` Cell 5 output: `224×224` stabilized `1:1` `ball_box` action-tube crop (`l2m_0022600021_2151_02`, `defensive_foul`, `f=0..f=14`) tracking the dribble drive, paint gather, defender body-contact foul at the rim, and shot release.*
+
 ### 5.2 Pure-HD Single-Shot Headline Results (`N = 90` & Virgin `New-30`)
 
 On pure-HD tubes, `Base-600` jumped to **`60.00%` `Val-120` accuracy (`0.5905` Macro-F1)**, edging `+25/+50/+75` (`57.50% / 57.50% / 56.67%`) on `Val-120`; honoring zero-peeking selection, `base_dual_vars_0human` was installed as `best_ai_ref.pt`:
@@ -361,7 +367,8 @@ On pure-HD tubes, `Base-600` jumped to **`60.00%` `Val-120` accuracy (`0.5905` M
 | **Mean Win Conf / ECE / Brier** | `0.441` / `0.1628` / `0.7019` | **`0.570` / `0.1923` / `0.7583`** | `0.570` / `0.2311` / `0.7469` | `24`-clip `data/test/` acc: `45.83%` (`+75`) vs `25.00%` Legacy |
 | **Full-HD Decision + Whistle Cue (`MPS`)** | `7.31 s` *(10.81s unopt.)* | **`6.81 s`** (`Test-90`) | **`6.81 s`** (`Test-90`) | **`7.64 s`** decision / **`15.07 s`** w/ `960×540` HUD (`25` clips) |
 
-![Pure-HD confusion matrices on N=90 held-out test set](reworked-AI-Ref/docs/figures/fig1_confusion_matrix_comparison.png)
+![Colab Cell 7 — Training & Validation Focal Loss, Macro-F1 / Accuracy Convergence, and Best Val-120 3x3 Confusion Matrix](reworked-AI-Ref/docs/figures/colab_cell7_training_convergence.png)
+*`AI_Referee_Colab_T4.ipynb` Cell 7 output (from installed `weights/best_ai_ref.pt` across `18` epochs on `480` train / `120` `Val-120` plays): Class-Balanced Focal Loss, Validation Macro-F1 / Balanced Accuracy / Accuracy convergence (best epoch `11`: `60.00%` `Val-120` Acc, `0.5905` Macro-F1), and Best Validation `3×3` Confusion Matrix `[[20, 9, 11], [9, 19, 12], [2, 5, 33]]`.*
 
 ### 5.3 Simulated Reviewer-Pool Progression (`N = 90` Pure-HD)
 
@@ -371,8 +378,6 @@ On pure-HD tubes, `Base-600` jumped to **`60.00%` `Val-120` accuracy (`0.5905` M
 | **Sim. Reviewer (`+25` Plays)** | `8.39 s` | `57.50%` / `0.5677` | **`41.11%`** | `0.4072` | **`65.56%` / `0.5539`** | `43.33%` | **`45.83%`** |
 | **Sim. Reviewer (`+50` Plays)** | `8.83 s` | `57.50%` / `0.5753` | `40.00%` | `0.3880` | `63.33%` / `0.5367` | `43.33%` | `41.67%` |
 | **Sim. Reviewer (`+75` Plays)** | `10.38 s` | `56.67%` / `0.5534` | **`41.11%`** | **`0.4086`** | `64.44%` / `0.5406` | **`46.67%`** | **`45.83%`** |
-
-![Pure-HD simulated reviewer-pool progression on N=90](reworked-AI-Ref/docs/figures/fig2_human_in_the_loop_progression.png)
 
 ### 5.4 Modality & Multi-View Architectural Ablations (`N = 90` Pure-HD)
 
@@ -384,15 +389,10 @@ On pure-HD tubes, `Base-600` jumped to **`60.00%` `Val-120` accuracy (`0.5905` M
 | **4. Dual-Stream + VARS (`+0` Clean Base)** | **`37.78%` (`28.5–48.1%`)** | **`0.3650`** | **`0.5357`** | `62.22%` / `0.5389` |
 | **5. Dual-Stream + VARS (`+75` Reviewer)** | **`41.11%` (`31.5–51.4%`)** | **`0.4086`** | **`0.5461`** | `64.44%` / `0.5406` |
 
-![Architectural ablation study on pure-HD N=90](reworked-AI-Ref/docs/figures/fig3_ablation_study.png)
-
 ### 5.5 Whistle Self-Consistency, Multi-Shot HUD Verification & Full-HD MPS Latency
 
 - **Whistle Self-Consistency vs. Tracker Contact Peak (`N = 90`):** No human whistle timestamps exist in NBA metadata. Measured against `BallCentricTracker`'s impact peak, offset drops from `2.222 s` MAE (`40.00% ≤ ±0.5 s`, Legacy) to **`0.070 s` MAE / `0.050 s` median (`98.89% ≤ ±0.5 s`, `100.0% ≤ ±1.0 s`)**. Qualitative whistle & multi-shot visual checks confirmed `0022600196_2132_05.mp4` moved from `15.62 s` (replay tail) → **`9.34 s`** (live Shot 0) and `rep_0022600085_55754` adapted its `ball_box` cleanly across wide (`269 px`), zoom (`341 px`), and second wide (`281 px`) angles on a crisp `960×540` HUD.
-- **Full-HD Stage Latency (Apple Silicon MPS):** `4.85 s` (`Basketball-YOLO11s` + per-shot RTS Kalman on `720p`/`1080p` HD) + `1.47 s` (`16-D YOLOv11n-Pose` crop) + `0.49 s` (`Swin3D-S` + VARS + Flip TTA) = **`6.81 s` (`6.813 s`) decision + whistle cue** on `Test-90`; **`15.07 s` (`15.073 s`) end-to-end** (`7.64 s` decision + `7.44 s` `960×540` H.264 HUD render) across all `25` full-HD clips in `data/test/`.
-
-![ROC curves, whistle-peak self-consistency, and calibration](reworked-AI-Ref/docs/figures/fig4_roc_and_calibration.png)
-![Full-HD stage latency breakdown on Apple Silicon MPS](reworked-AI-Ref/docs/figures/fig5_var_latency_speedup.png)
+- **Full-HD Stage Latency (Apple Silicon MPS):** `4.85 s` (`Basketball-YOLO11s` + per-shot RTS Kalman on `720p`/`1080p` HD) + `1.47 s` (`16-D YOLOv11n-Pose` crop) + `0.49 s` (`Swin3D-S` + VARS + Flip TTA) = **`6.81 s` (`6.813 s`) decision + whistle cue** on `Test-90`; **`15.07 s` (`15.073 s`) end-to-end** (`7.64 s` decision + `7.44 s` `960×540` H.264 HUD render) across all `25` full-HD clips in `data/test/`. (Additional held-out test-set charts live in [`reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md`](reworked-AI-Ref/docs/SLIDESHOW_AND_PAPER_DATA.md).)
 
 ### 5.6 Limitations & Threats to Validity
 
@@ -435,7 +435,7 @@ AI-ML-Final-Project/
 │   │   ├── tubes/                            # 939 clean HD 16-frame RGB + 16-D pose .pt tubes (675 plays: 600 base + 75 reviewer)
 │   │   ├── test/                             # 25 pure-HD held-out demo MP4s (12x1080p + 13x720p; 36 HD clips in Web UI)
 │   │   └── annotated/                        # Standardized 960x540 single Ball-Box VAR videos & test_rulings.json
-│   ├── docs/                                 # SLIDESHOW_AND_PAPER_DATA.md, 300-DPI figures/fig1..5.png & math guides
+│   ├── docs/                                 # SLIDESHOW_AND_PAPER_DATA.md, 300-DPI Colab & paper figures & math guides
 │   ├── tests/test_pipeline_smoke.py          # Automated unit & live Tornado HTTP integration tests
 │   └── weights/                              # Basketball-YOLO11s, YOLOv11-Pose & AI Referee .pt weights
 └── discord-bot/                              # Optional team engineering Discord bot ("Fred")

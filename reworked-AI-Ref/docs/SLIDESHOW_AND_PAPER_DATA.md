@@ -6,7 +6,7 @@
 > - **100%-HD Video Corpus (`0` Non-HD Clips Remaining):** Upgraded **`613/613` (`100%`) `320×180` SD Replay Center MP4s to native `1280×720` HD** (`data/raw/`: `1,340/1,340` HD = `657×1080p + 683×720p`; `data/test/`: `25/25` HD = `12×1080p + 13×720p`; Web App Recommended Clips: `36/36` HD = `17×1080p + 19×720p`), eliminating both HUD/box distortion and a subtle **SD-vs-HD spatial-resolution shortcut** between Replay and L2M sources
 > - **Expanded Game-Disjoint Held-Out Benchmark:** [`../data/metadata/test_onball.csv`](../data/metadata/test_onball.csv) — **`N = 90` `1:1:1` balanced pure-HD on-ball NBA plays** (`30` No Foul, `30` Defensive Foul, `30` Offensive Foul; `54` L2M + `36` Replay Archive) across **`59` isolated NBA games** with **`0%` `game_id` overlap** against all `387` non-test games (`446` distinct NBA games total)
 > - **Validation-Selected Installed Checkpoints (`base_dual_vars_0human`, selected purely on `Val-120` at `60.00%` val acc / `0.5905` Macro-F1 before loading `Test-90`):** [`../weights/best_ai_ref.pt`](../weights/best_ai_ref.pt) (`FP32`, `T* = 1.45`) & [`../weights/best_ai_ref_local_lite.pt`](../weights/best_ai_ref_local_lite.pt) (`FP16` compact mirror)
-> - **Regenerated 300-DPI Figures (`N = 90`, Pure-HD):** [`figures/fig1_confusion_matrix_comparison.png`](figures/fig1_confusion_matrix_comparison.png) through [`figures/fig5_var_latency_speedup.png`](figures/fig5_var_latency_speedup.png)
+> - **300-DPI Figures (`N = 90`, Pure-HD + Colab Cells 4, 5 & 7):** [`figures/colab_cell4_dataset_split.png`](figures/colab_cell4_dataset_split.png), [`figures/colab_cell5_ball_box_tube.png`](figures/colab_cell5_ball_box_tube.png), [`figures/colab_cell7_training_convergence.png`](figures/colab_cell7_training_convergence.png), plus held-out benchmark figures [`figures/fig1_confusion_matrix_comparison.png`](figures/fig1_confusion_matrix_comparison.png) through [`figures/fig5_var_latency_speedup.png`](figures/fig5_var_latency_speedup.png)
 
 > [!IMPORTANT]
 > **Methodological Summary & Honest Graded-Paper Caveats (See Section 9):**
@@ -205,6 +205,18 @@
 ---
 
 ## 12. Publication Figures & Copy-Paste Captions (300 DPI)
+
+### Colab Program Output A — Exploratory Data Analysis (`AI_Referee_Colab_T4.ipynb` Cell 4)
+![Colab Cell 4: Full Manifest & Downloaded Pure-HD Split](figures/colab_cell4_dataset_split.png)
+> *Exact `AI_Referee_Colab_T4.ipynb` Cell 4 diagnostic chart. Left: Full `onball_plays.csv` manifest (`8,744` verified non-test Rule 12 plays: `3,596` `no_foul`, `4,542` `defensive_foul`, `606` `offensive_foul`). Right: Downloaded pure-HD (`720p`/`1080p`) MP4 corpus in `data/raw/` (`1,340` clips: `679` `no_foul`, `380` `defensive_foul`, `281` `offensive_foul`).*
+
+### Colab Program Output B — Stabilized `1:1` Ball-Box Action-Tube Crop (`AI_Referee_Colab_T4.ipynb` Cell 5)
+![Colab Cell 5: Stabilized 1:1 Ball-Box Action-Tube Crop](figures/colab_cell5_ball_box_tube.png)
+> *Exact `AI_Referee_Colab_T4.ipynb` Cell 5 action-tube strip (`l2m_0022600021_2151_02`, `defensive_foul`): 8 evenly spaced `224×224` frames (`f=0, 2, 4, 6, 8, 10, 12, 14` from a 16-frame tube) extracted by `BallCentricTracker` from `1920×1080` pure-HD footage, isolating the dribble drive, paint gather, defender body-contact foul at the rim, and shot release.*
+
+### Colab Program Output C — Training Convergence & Validation Confusion Matrix (`AI_Referee_Colab_T4.ipynb` Cell 7)
+![Colab Cell 7: Training Convergence & Best Val-120 Confusion Matrix](figures/colab_cell7_training_convergence.png)
+> *Exact `AI_Referee_Colab_T4.ipynb` Cell 7 convergence telemetry from the installed `Val-120`-selected checkpoint (`weights/best_ai_ref.pt`, `18` epochs across `480` train plays / `120` `Val-120` plays). Left: Class-Balanced Focal Loss (`Train Loss` `1.186 → 0.310` min vs. `Val Loss`). Center: Validation Macro-F1, Balanced Accuracy, and Accuracy (`best_metrics` at epoch `11`: `60.00%` `Val-120` Accuracy, `0.5905` Macro-F1; per-class F1 `0.563` / `0.521` / `0.688`). Right: Best `Val-120` `3 × 3` confusion matrix (`[[20, 9, 11], [9, 19, 12], [2, 5, 33]]`, `72/120 = 60.00%`).*
 
 ### Figure 1 — Before vs. After Confusion Matrices (`N = 90` Pure-HD Test Set)
 ![Figure 1: Confusion Matrix Comparison](figures/fig1_confusion_matrix_comparison.png)

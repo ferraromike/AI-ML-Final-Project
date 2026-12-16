@@ -138,7 +138,16 @@ Evaluated once under `single_shot_validation_selected_zero_test_peeking` on **10
 2. **\*Self-Referenced Whistle Metric vs. Qualitative & Multi-Shot Checks:** No human whistle timestamps exist in NBA metadata; `0.070s` MAE (`98.89% ≤ ±0.5s`, `100.0% ≤ ±1.0s`) measures self-consistency against `BallCentricTracker`'s impact peak, not agreement with real officials. Direct visual inspection verified `0022600196_2132_05.mp4` (`15.62s` replay tail → `9.34s` live Shot 0) and per-shot `ball_box` adaptation across wide/zoom cuts on `960×540` HUD videos.
 3. **Residual `Offensive Foul` Camera Skew & Manual-Review Context:** Replay `no_foul` rose `17.7×` (`3 → 53`) and `defensive_foul` is `101:99`, while `offensive_foul` remains `183 Replay : 17 L2M` (IPW-mitigated). Fig. 5's `~135s` manual review bar is an unsourced project-brief estimate (`~30–45s` in public NBA Replay Center reporting).
 
-- **300-DPI Figures (`docs/figures/`):** [`fig1_confusion_matrix_comparison.png`](docs/figures/fig1_confusion_matrix_comparison.png) · [`fig2_human_in_the_loop_progression.png`](docs/figures/fig2_human_in_the_loop_progression.png) · [`fig3_ablation_study.png`](docs/figures/fig3_ablation_study.png) · [`fig4_roc_and_calibration.png`](docs/figures/fig4_roc_and_calibration.png) · [`fig5_var_latency_speedup.png`](docs/figures/fig5_var_latency_speedup.png).
+### Colab Program Output Charts (`AI_Referee_Colab_T4.ipynb` Cells 4, 5 & 7 — 300 DPI)
+
+![Colab Cell 4 — Full Manifest (8,744 Plays) & Downloaded Pure-HD Split (1,340 Clips)](docs/figures/colab_cell4_dataset_split.png)
+*Cell 4 (`colab_cell4_dataset_split.png`): Full `onball_plays.csv` manifest (`8,744` verified non-test plays: `3,596` `no_foul`, `4,542` `defensive_foul`, `606` `offensive_foul`) and downloaded pure-HD `data/raw/` split (`1,340` `720p`/`1080p` clips: `679` / `380` / `281`).*
+
+![Colab Cell 5 — 8-Frame Stabilized 1:1 Ball-Box Action-Tube Crop (224x224, f=0..f=14)](docs/figures/colab_cell5_ball_box_tube.png)
+*Cell 5 (`colab_cell5_ball_box_tube.png`): `224×224` stabilized `1:1` `ball_box` action-tube crop (`l2m_0022600021_2151_02`, `defensive_foul`, `f=0..f=14`) extracted via `BallCentricTracker` from pure-HD `1080p` footage.*
+
+![Colab Cell 7 — Training & Validation Focal Loss, Macro-F1 / Accuracy Convergence, and Best Val-120 3x3 Confusion Matrix](docs/figures/colab_cell7_training_convergence.png)
+*Cell 7 (`colab_cell7_training_convergence.png`): `18`-epoch Class-Balanced Focal Loss, Validation Macro-F1 / Balanced Accuracy / Accuracy convergence (best epoch `11`: `60.00%` `Val-120` Acc, `0.5905` Macro-F1), and Best Validation `3×3` Confusion Matrix `[[20, 9, 11], [9, 19, 12], [2, 5, 33]]` from `weights/best_ai_ref.pt`. (Additional held-out benchmark charts live in [`docs/SLIDESHOW_AND_PAPER_DATA.md`](docs/SLIDESHOW_AND_PAPER_DATA.md).)*
 
 ---
 
