@@ -1028,22 +1028,44 @@ class BallCentricTracker:
             end_f = sampled_indices[e_pos] if c_i < len(cut_positions) - 2 else (total_read - 1)
             shot_boundaries.append((start_f, max(start_f, end_f)))
 
-        body_heights = [(p[3] - p[1]) for players, _, _ in norm_dets for p in players if (p[3] - p[1]) > 20.0]
+        min_p_h = max(12.0, 0.035 * float(orig_h))
+        body_heights = [(p[3] - p[1]) for players, _, _ in norm_dets for p in players if (p[3] - p[1]) > min_p_h]
         median_bh = float(np.median(body_heights)) if body_heights else float(0.26 * orig_h)
         eff_scale = self.ball_box_scale if ball_box_scale is None else float(np.clip(ball_box_scale, 0.60, 1.60))
         min_dim = min(orig_w, orig_h)
-        ball_box_side = int(
-            round(
-                np.clip(
-                    1.84 * median_bh * eff_scale,
-                    0.25 * min_dim,
-                    0.76 * min_dim,
-                )
-            )
-        )
 
         dt_sec = max(1.0 / fps, scan_stride / fps)
         n_samp = len(sampled_indices)
+        samp_box_side = np.zeros(n_samp, dtype=np.float64)
+        samp_shot_bh = np.full(n_samp, median_bh, dtype=np.float64)
+        for s_pos, e_pos in shot_sample_ranges:
+            shot_bhs = [
+                (p[3] - p[1])
+                for k_s in range(s_pos, e_pos + 1)
+                for p in norm_dets[k_s][0]
+                if (p[3] - p[1]) > min_p_h
+            ]
+            if len(shot_bhs) >= 3:
+                shot_bh = 0.78 * float(np.median(shot_bhs)) + 0.22 * median_bh
+            else:
+                shot_bh = median_bh
+            shot_side = float(
+                np.clip(
+                    1.75 * shot_bh * eff_scale,
+                    0.24 * min_dim,
+                    0.56 * min_dim,
+                )
+            )
+            samp_box_side[s_pos : e_pos + 1] = shot_side
+            samp_shot_bh[s_pos : e_pos + 1] = shot_bh
+
+        ball_box_side = int(
+            round(
+                float(np.median(samp_box_side))
+                if n_samp > 0
+                else np.clip(1.75 * median_bh * eff_scale, 0.24 * min_dim, 0.56 * min_dim)
+            )
+        )
         samp_bx = np.full(n_samp, 0.50 * orig_w, dtype=np.float64)
         samp_by = np.full(n_samp, 0.48 * orig_h, dtype=np.float64)
         samp_rad = np.full(n_samp, max(9.0, 0.065 * median_bh), dtype=np.float64)
@@ -1227,7 +1249,9 @@ class BallCentricTracker:
                 last_rim_xy = None
 
             bx, by = float(samp_bx[s_idx]), float(samp_by[s_idx])
-            bbox_zone = _make_ball_box(bx, by, float(ball_box_side), orig_w, orig_h)
+            cur_box_side = float(samp_box_side[s_idx]) if n_samp > 0 else float(ball_box_side)
+            cur_shot_bh = float(samp_shot_bh[s_idx]) if n_samp > 0 else float(median_bh)
+            bbox_zone = _make_ball_box(bx, by, cur_box_side, orig_w, orig_h)
             samp_ball_box[s_idx] = bbox_zone
             zone_w = max(8.0, bbox_zone[2] - bbox_zone[0])
             zone_h = max(8.0, bbox_zone[3] - bbox_zone[1])
@@ -1280,7 +1304,7 @@ class BallCentricTracker:
                         0.65 * last_rim_xy[1] + 0.35 * float(best_rim[1]),
                     )
             rim_prox = (
-                float(np.clip(1.15 - np.hypot(bx - last_rim_xy[0], by - last_rim_xy[1]) / max(80.0, 2.5 * float(ball_box_side)), 0.0, 1.0))
+                float(np.clip(1.15 - np.hypot(bx - last_rim_xy[0], by - last_rim_xy[1]) / max(80.0, 2.5 * cur_box_side), 0.0, 1.0))
                 if last_rim_xy is not None
                 else 0.22
             )
@@ -1379,8 +1403,8 @@ class BallCentricTracker:
             in_box_candidates.sort(key=lambda item: item[2])
             samp_bodies_cnt[s_idx] = len(in_box_candidates)
 
-            norm_s = float(max(32, ball_box_side))
-            vel_norm_unit = float(max(40.0, median_bh))
+            norm_s = float(max(32.0, cur_box_side))
+            vel_norm_unit = float(max(30.0, cur_shot_bh))
 
             if len(in_box_candidates) >= 2 and shot_has_ball[s_idx] > 0.0:
                 # Consider up to top 3 closest tracks in the ball box and solve (Offense, Defense) assignment

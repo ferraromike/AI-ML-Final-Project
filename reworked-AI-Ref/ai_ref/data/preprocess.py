@@ -546,7 +546,7 @@ def add_labeled_clip_for_tuning(
 def prepare_base_tuning_dataset(
     profile: HardwareProfile,
     target_clips: int = 360,
-    replay_quality: str = "sd",
+    replay_quality: str = "hd",
     angles_per_replay: int = 2,
     output_dir: Path = TUBES_DIR,
     tubes_dir: Optional[Path] = None,

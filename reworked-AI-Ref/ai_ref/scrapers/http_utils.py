@@ -140,6 +140,7 @@ def download_video_file(
     timeout: int = 12,
     min_bytes: int = 10_240,
     max_wall_sec: float = 25.0,
+    allow_sd_fallback: bool = False,
 ) -> bool:
     """Atomically stream-download an MP4 video clip with strict connect/read AND total wall-clock deadlines."""
     if dest_path.exists() and dest_path.stat().st_size >= min_bytes:
@@ -150,7 +151,7 @@ def download_video_file(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_suffix(".mp4.part")
     urls_to_try = [mp4_url]
-    if "_1280x720.mp4" in mp4_url:
+    if allow_sd_fallback and "_1280x720.mp4" in mp4_url:
         urls_to_try.append(mp4_url.replace("_1280x720.mp4", "_320x180.mp4"))
 
     req_timeout = (min(5.0, float(timeout)), float(timeout))

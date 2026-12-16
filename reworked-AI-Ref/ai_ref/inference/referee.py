@@ -1114,10 +1114,10 @@ class AIRefereeEngine:
 
         src_w = max(2, int(track_result.width))
         src_h = max(2, int(track_result.height))
-        max_render_w = 960
-        render_scale = min(1.0, float(max_render_w) / float(src_w)) if src_w > max_render_w else 1.0
-        raw_out_w = int(round(src_w * render_scale))
-        raw_out_h = int(round(src_h * render_scale))
+        target_w = 960
+        render_scale = float(target_w) / float(src_w)
+        raw_out_w = target_w
+        raw_out_h = max(2, int(round(src_h * render_scale)))
         even_w = raw_out_w if raw_out_w % 2 == 0 else raw_out_w - 1
         even_h = raw_out_h if raw_out_h % 2 == 0 else raw_out_h - 1
         rx_scale = float(even_w) / float(src_w)
@@ -1130,7 +1130,7 @@ class AIRefereeEngine:
         end_f = int(round(end_sec * fps)) if (end_sec > start_sec and end_sec > 0.0) else track_result.total_frames
         total_span = max(1, end_f - start_f)
 
-        scale = max(0.42, min(1.15, even_w / 1280.0))
+        scale = float(even_w) / 1280.0
         font = cv2.FONT_HERSHEY_SIMPLEX
         trail_len = 18
         tracks = track_result.frame_tracks
@@ -1141,10 +1141,10 @@ class AIRefereeEngine:
         cv2.circle(circle_mask_u8, (spot_r, spot_r), spot_r, 255, -1)
         circle_mask_bool = circle_mask_u8 > 0
 
-        # Compact corner scorebug (~77% smaller area than before, sitting neatly in top-left corner)
-        hud_x, hud_y = max(6, int(round(10 * scale))), max(6, int(round(10 * scale)))
-        hud_w = min(even_w - hud_x - 4, max(145, int(round(252 * scale))))
-        hud_h = min(even_h - hud_y - 4, max(76, int(round(108 * scale))))
+        # Compact corner scorebug strictly proportional to normalized 960px canvas
+        hud_x, hud_y = max(4, int(round(10 * scale))), max(4, int(round(10 * scale)))
+        hud_w = min(even_w - hud_x - 4, max(80, int(round(248 * scale))))
+        hud_h = min(even_h - hud_y - 4, max(44, int(round(104 * scale))))
         hud_bg = np.full((max(1, hud_h), max(1, hud_w), 3), (14, 17, 26), dtype=np.uint8)
         hud_hdr_h = min(hud_h, max(1, int(round(19 * scale))))
         hud_bg[:hud_hdr_h, :] = (22, 27, 42)
@@ -1171,10 +1171,9 @@ class AIRefereeEngine:
             if not ok or frame is None:
                 f_idx += 1
                 continue
-            if render_scale < 0.999:
-                frame = cv2.resize(frame, (even_w, even_h), interpolation=cv2.INTER_AREA)
-            elif frame.shape[1] != even_w or frame.shape[0] != even_h:
-                frame = frame[:even_h, :even_w].copy()
+            if frame.shape[1] != even_w or frame.shape[0] != even_h:
+                interp = cv2.INTER_AREA if render_scale < 1.0 else cv2.INTER_LINEAR
+                frame = cv2.resize(frame, (even_w, even_h), interpolation=interp)
 
             if progress_callback is not None and (f_idx - start_f) % 45 == 0:
                 try:
@@ -1250,11 +1249,11 @@ class AIRefereeEngine:
                     p_thick = max(1, int(round((3.0 - 0.16 * max(0, whistle_delta)) * scale)))
                     cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, p_thick, cv2.LINE_AA)
 
-                box_thick = max(2, int(round((3.5 if is_foul_active else 2) * scale)))
+                box_thick = max(1, int(round((3.2 if is_foul_active else 2.0) * scale)))
                 cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), box_color, box_thick, cv2.LINE_AA)
 
-                corner_len = max(12, int(round(0.14 * (ix2 - ix1))))
-                c_thick = max(3, int(round((5 if is_foul_active else 3.5) * scale)))
+                corner_len = max(8, int(round(0.14 * (ix2 - ix1))))
+                c_thick = max(2, int(round((4.5 if is_foul_active else 3.2) * scale)))
                 for (cx, cy), (dx, dy) in (
                     ((ix1, iy1), (1, 1)),
                     ((ix2, iy1), (-1, 1)),
@@ -1350,8 +1349,8 @@ class AIRefereeEngine:
                     ("Def Foul", probabilities.get("defensive_foul", 0.0), CLASS_BGR_COLORS[1], 1),
                     ("Off Foul", probabilities.get("offensive_foul", 0.0), CLASS_BGR_COLORS[2], 2),
                 ]
-                bx_start = pad_l + max(48, int(round(84 * scale)))
-                bx_max_w = max(26, hud_x + hud_w - bx_start - max(5, int(round(8 * scale))))
+                bx_start = pad_l + max(32, int(round(82 * scale)))
+                bx_max_w = max(18, hud_x + hud_w - bx_start - max(4, int(round(8 * scale))))
                 bar_h_px = max(4, int(round(6 * scale)))
                 for row_i, (lbl, p_val, b_col, c_idx) in enumerate(bar_labels):
                     ry = hud_y + int(round((47 + row_i * 15) * scale))
@@ -1385,11 +1384,12 @@ class AIRefereeEngine:
                     c_col = (55, 75, 245) if ft.contact_score >= 0.55 else (235, 195, 50)
                     cv2.rectangle(frame, (pad_l, c_bar_y), (pad_l + c_fill, c_bar_y + c_bar_h), c_col, -1)
 
-                telem_txt = f"Box {track_result.ball_box_side}px | In-Box:{ft.bodies_in_box} | F:{f_idx}"
+                cur_box_px = max(2, int(round(ft.ball_box[2] - ft.ball_box[0])))
+                telem_txt = f"Box {cur_box_px}px | In-Box:{ft.bodies_in_box} | F:{f_idx}"
                 cv2.putText(
                     frame,
                     telem_txt,
-                    (pad_l, hud_y + int(round(101 * scale))),
+                    (pad_l, hud_y + int(round(98 * scale))),
                     font,
                     0.28 * scale,
                     (158, 174, 196),

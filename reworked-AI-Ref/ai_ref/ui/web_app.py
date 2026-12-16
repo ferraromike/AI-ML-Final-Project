@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import csv
 import hashlib
 import json
 import logging
+import re
 import socket
 import sys
 import tempfile
@@ -17,6 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
 import torch
 
 from ai_ref.constants import (
@@ -29,7 +32,9 @@ from ai_ref.constants import (
     PROJECT_ROOT,
     RAW_DIR,
     TEST_DIR,
+    TEST_METADATA_CSV,
     TUBES_DIR,
+    UNIFIED_METADATA_CSV,
     WEIGHTS_DIR,
     ensure_data_directories,
     list_available_checkpoints,
@@ -55,6 +60,23 @@ _UPLOAD_CACHE: OrderedDict[str, Tuple[Path, str]] = OrderedDict()
 _UPLOAD_LOCK = threading.Lock()
 
 _CKPT_META_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_CSV_PLAY_META_CACHE: Dict[Tuple[str, int, int], Tuple[List[Dict[str, str]], Dict[str, Dict[str, str]]]] = {}
+_CSV_CACHE_LOCK = threading.Lock()
+_VIDEO_RES_CACHE: Dict[Tuple[str, int, int], Tuple[int, int]] = {}
+_VIDEO_RES_LOCK = threading.Lock()
+
+_TEAM_SHORT_NAMES: Dict[str, str] = {
+    "Trail Blazers": "Blazers",
+    "Timberwolves": "Wolves",
+    "76ers": "Sixers",
+    "Mavericks": "Mavs",
+    "Cavaliers": "Cavs",
+}
+_CLASS_ID_TO_TAG: Dict[int, str] = {0: "No Foul", 1: "Def Foul", 2: "Off Foul"}
+_FRIENDLY_DEMO_TITLES: Dict[str, Tuple[str, Optional[int], str]] = {
+    "celticsfoul": ("Celtics Rim Contest", None, "Demo"),
+    "off_foul_cavsheat": ("Cavs @ Heat Charge", 2, "Demo"),
+}
 
 _EVAL_PROGRESS_LOCK = threading.Lock()
 _EVAL_PROGRESS: OrderedDict[str, Dict[str, Any]] = OrderedDict()
@@ -122,47 +144,328 @@ def _resolve_cached_upload(clip_id: str) -> Optional[Tuple[Path, str]]:
     return None
 
 
-def _discover_sample_clips() -> Dict[str, Dict[str, Any]]:
-    """Discover ready-to-play basketball clips in `data/test/`, project root, and `data/raw/`."""
-    samples: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+def _load_cached_csv_metadata(csv_path: Path) -> Tuple[List[Dict[str, str]], Dict[str, Dict[str, str]]]:
+    """Load and index play metadata CSV by `play_id` and video basename, cached by `(path, size, mtime_ns)`."""
+    if not csv_path.is_file():
+        return [], {}
+    try:
+        st = csv_path.stat()
+    except OSError:
+        return [], {}
+    cache_key = (str(csv_path), int(st.st_size), int(st.st_mtime_ns))
+    with _CSV_CACHE_LOCK:
+        cached = _CSV_PLAY_META_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
-    def _register(path: Path, category: str, pretty_prefix: str = "") -> None:
-        if not path.is_file() or path.stat().st_size < 10_240:
-            return
-        key = hashlib.blake2b(str(path.resolve()).encode("utf-8"), digest_size=8).hexdigest()
-        stem = path.stem
-        pretty = stem.replace("_approved_1280x720", "").replace("_", " ")
-        if len(pretty) > 34:
-            pretty = pretty[:32] + "…"
-        label = f"{pretty_prefix}{pretty}" if pretty_prefix else pretty
-        samples[key] = {
-            "key": key,
-            "filename": path.name,
-            "label": label,
-            "category": category,
-            "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
-            "path": path.resolve(),
-            "url": f"/samples/{key}",
-        }
+    rows: List[Dict[str, str]] = []
+    lookup: Dict[str, Dict[str, str]] = {}
+    try:
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                rows.append(row)
+                pid = (row.get("play_id") or "").strip()
+                if pid:
+                    lookup[pid] = row
+                vp = (row.get("video_path") or "").strip()
+                if vp:
+                    v_stem = Path(vp).stem
+                    if v_stem:
+                        lookup.setdefault(v_stem, row)
+                mp4_u = (row.get("mp4_url") or "").strip()
+                if mp4_u:
+                    u_stem = Path(mp4_u.split("?")[0]).stem
+                    if u_stem:
+                        lookup.setdefault(u_stem, row)
+    except Exception:
+        return [], {}
 
-    root_demo = PROJECT_ROOT / "off_foul_cavsheat.mp4"
-    if root_demo.exists():
-        _register(root_demo, "Featured", "★ ")
+    with _CSV_CACHE_LOCK:
+        if len(_CSV_PLAY_META_CACHE) > 8:
+            _CSV_PLAY_META_CACHE.clear()
+        _CSV_PLAY_META_CACHE[cache_key] = (rows, lookup)
+    return rows, lookup
 
-    if TEST_DIR.exists():
-        for ext in ("*.mp4", "*.mov", "*.webm"):
-            for f in sorted(TEST_DIR.glob(ext)):
-                _register(f, "Held-Out Test")
 
-    if len(samples) < 8 and RAW_DIR.exists():
-        cls_tags = {"offensive_foul": "Off Foul • ", "defensive_foul": "Def Foul • ", "no_foul": "No Foul • "}
-        for cls_name in ("offensive_foul", "defensive_foul", "no_foul"):
-            cls_dir = RAW_DIR / cls_name
-            if cls_dir.exists():
-                for f in sorted(cls_dir.glob("*.mp4"))[:2]:
-                    _register(f, cls_name, cls_tags.get(cls_name, ""))
+def _short_player_surname(full_name: str) -> str:
+    s = (full_name or "").strip()
+    if not s:
+        return ""
+    if "Gilgeous-Alexander" in s:
+        return "SGA"
+    if "Karl-Anthony Towns" in s:
+        return "Towns"
+    parts = [p for p in s.split() if p.rstrip(".") not in ("Jr", "Sr", "II", "III", "IV")]
+    return parts[-1] if parts else s
 
-    return samples
+
+def _build_clean_clip_title(
+    stem: str,
+    meta: Optional[Dict[str, str]],
+    used_titles: set[str],
+) -> Tuple[str, Optional[int], str, str]:
+    """Return `(title, class_id, class_tag, source_tag)` with concise human-readable play title (<=28 chars)."""
+    if stem in _FRIENDLY_DEMO_TITLES and not meta:
+        base_t, c_id, s_tag = _FRIENDLY_DEMO_TITLES[stem]
+        c_tag = _CLASS_ID_TO_TAG.get(c_id, "Demo") if c_id is not None else "Demo"
+        used_titles.add(base_t)
+        return base_t, c_id, c_tag, s_tag
+
+    cls_id: Optional[int] = None
+    src_tag = "Demo"
+    base = ""
+
+    if meta:
+        raw_cid = (meta.get("class_id") or "").strip()
+        if raw_cid in ("0", "1", "2"):
+            cls_id = int(raw_cid)
+        else:
+            cname = (meta.get("class_name") or "").strip()
+            if cname in CLASS_NAMES:
+                cls_id = CLASS_NAMES.index(cname)
+
+        raw_src = (meta.get("source") or "").strip().lower()
+        if "replay" in raw_src:
+            src_tag = "Replay"
+        elif "l2m" in raw_src:
+            src_tag = "L2M"
+
+        p1 = _short_player_surname(meta.get("player_committing", ""))
+        p2 = _short_player_surname(meta.get("player_disadvantaged", ""))
+        call = (meta.get("raw_call_type") or "").strip()
+        desc = (meta.get("description") or "").strip().lower()
+        period = (meta.get("period") or "").strip()
+        q_short = f"Q{period[0]}" if (period and period[0].isdigit()) else (period if period.startswith("Q") else "")
+
+        if "Challenge" in call and ":" in call:
+            matchup = call.split(":", 1)[1].strip()
+            for k, v in _TEAM_SHORT_NAMES.items():
+                matchup = matchup.replace(k, v)
+            base = f"{matchup} ({q_short})" if (q_short and len(matchup) <= 21) else matchup
+        elif p1 and p2:
+            if cls_id == 2:
+                cand = f"{p1} vs {p2} Charge"
+                base = cand if len(cand) <= 27 else f"{p1} vs {p2}"
+            else:
+                if "block" in desc:
+                    act = "Block"
+                elif "deflect" in desc or "steal" in desc:
+                    act = "Strip"
+                elif "shot" in desc or "Shooting" in call:
+                    act = "Contest" if cls_id == 0 else "Shot"
+                else:
+                    act = "Drive"
+                cand = f"{p2} vs {p1} {act}"
+                base = cand if len(cand) <= 27 else f"{p2} vs {p1}"
+        elif p2 or p1:
+            who = p2 or p1
+            base = f"{who} Challenge ({q_short})" if ("Challenge" in call and q_short) else f"{who} Drive"
+
+    if not base:
+        cleaned = re.sub(r"^(rep|l2m|trigger\d+)_", "", stem)
+        cleaned = re.sub(r"_approved_\d+x\d+$", "", cleaned)
+        cleaned = re.sub(r"\b\d{4,}\b", "", cleaned).replace("_", " ").strip()
+        base = cleaned.title() if cleaned else "NBA Play Clip"
+
+    base = re.sub(r"\s+", " ", base).strip()
+    if len(base) > 28:
+        base = base[:27].rstrip() + "…"
+
+    title = base
+    if title in used_titles:
+        clk = ((meta or {}).get("clock") or "").split(".")[0].lstrip("0")
+        if clk.startswith(":"):
+            clk = "0" + clk
+        cand2 = f"{base[:20].rstrip()} ({clk})" if clk else f"{base[:23].rstrip()} #2"
+        if len(cand2) > 28:
+            cand2 = cand2[:28]
+        idx_dup = 2
+        while cand2 in used_titles:
+            idx_dup += 1
+            cand2 = f"{base[:23].rstrip()} #{idx_dup}"
+        title = cand2
+    used_titles.add(title)
+
+    cls_tag = _CLASS_ID_TO_TAG.get(cls_id, "Demo") if cls_id is not None else "Demo"
+    return title, cls_id, cls_tag, src_tag
+
+
+def _get_cached_video_resolution(path: Path) -> Tuple[int, int]:
+    """Return `(width, height)` in pixels for `path`, cached by `(resolved_path, size, mtime_ns)`."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0, 0
+    cache_key = (str(path), int(st.st_size), int(st.st_mtime_ns))
+    with _VIDEO_RES_LOCK:
+        cached = _VIDEO_RES_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    w, h = 0, 0
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if cap.isOpened():
+            w = int(round(float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)))
+            h = int(round(float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)))
+    except Exception:
+        w, h = 0, 0
+    finally:
+        cap.release()
+
+    with _VIDEO_RES_LOCK:
+        if len(_VIDEO_RES_CACHE) > 1024:
+            _VIDEO_RES_CACHE.clear()
+        _VIDEO_RES_CACHE[cache_key] = (w, h)
+    return w, h
+
+
+def _discover_sample_clips(
+    target_total: int = 36,
+    min_width: int = 960,
+    min_height: int = 540,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Discover up to `36` balanced held-out recommended HD basketball test clips (`>= 960x540`) with human titles:
+      1) Playable HD clips in `data/test/` (plus optional featured root demo),
+      2) Additional local held-out HD test clips from `data/metadata/test_onball.csv`
+         balanced across `No Foul`, `Def Foul`, and `Off Foul` (never pulling training tubes!).
+    Falls back to unrestricted resolution only when zero `>= 960x540` clips exist on disk (e.g. synthetic tests).
+    """
+    test_rows, test_lookup = _load_cached_csv_metadata(TEST_METADATA_CSV)
+    _, unified_lookup = _load_cached_csv_metadata(UNIFIED_METADATA_CSV)
+
+    def _scan_samples(req_w: int, req_h: int) -> OrderedDict[str, Dict[str, Any]]:
+        samples: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        seen_paths: set[Path] = set()
+        seen_play_ids: set[str] = set()
+        used_titles: set[str] = set()
+        class_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0}
+
+        def _probe_ok(cand: Path) -> Optional[Tuple[Path, int, int, int]]:
+            try:
+                if not cand.is_file():
+                    return None
+                st = cand.stat()
+                if st.st_size < 10_240:
+                    return None
+                resolved = cand.resolve()
+            except OSError:
+                return None
+            w, h = _get_cached_video_resolution(resolved)
+            if req_w > 0 and req_h > 0 and (w < req_w or h < req_h):
+                return None
+            return resolved, int(st.st_size), w, h
+
+        def _register(
+            path: Path,
+            explicit_meta: Optional[Dict[str, str]] = None,
+            fallback_cat: str = "Held-Out Test",
+        ) -> bool:
+            probed = _probe_ok(path)
+            if probed is None:
+                return False
+            resolved, size_bytes, w, h = probed
+            if resolved in seen_paths:
+                return False
+
+            stem = path.stem
+            meta = explicit_meta or test_lookup.get(stem) or unified_lookup.get(stem)
+            pid = ((meta or {}).get("play_id") or stem).strip()
+            if pid in seen_play_ids:
+                return False
+
+            seen_paths.add(resolved)
+            seen_play_ids.add(pid)
+
+            title, cls_id, cls_tag, src_tag = _build_clean_clip_title(stem, meta, used_titles)
+            if cls_id in class_counts:
+                class_counts[cls_id] += 1
+
+            key = hashlib.blake2b(str(resolved).encode("utf-8"), digest_size=8).hexdigest()
+            cat = CLASS_NAMES[cls_id] if (cls_id is not None and 0 <= cls_id < len(CLASS_NAMES)) else fallback_cat
+            samples[key] = {
+                "key": key,
+                "filename": path.name,
+                "title": title,
+                "label": title,
+                "category": cat,
+                "class_id": cls_id,
+                "class_tag": cls_tag,
+                "source_tag": src_tag,
+                "resolution": f"{w}x{h}" if (w > 0 and h > 0) else "unknown",
+                "width": w,
+                "height": h,
+                "size_mb": round(size_bytes / (1024 * 1024), 2),
+                "path": resolved,
+                "url": f"/samples/{key}",
+            }
+            return True
+
+        root_demo = PROJECT_ROOT / "off_foul_cavsheat.mp4"
+        if root_demo.exists():
+            _register(root_demo, fallback_cat="Featured")
+
+        if TEST_DIR.exists():
+            for ext in ("*.mp4", "*.mov", "*.webm"):
+                for f in sorted(TEST_DIR.glob(ext)):
+                    _register(f, fallback_cat="Held-Out Test")
+
+        # Fill up to `target_total` (36) strictly from held-out `test_onball.csv`, balanced across 3 classes & sources
+        if len(samples) < target_total and test_rows:
+            buckets: Dict[int, List[Tuple[Path, Dict[str, str]]]] = {0: [], 1: [], 2: []}
+            for row in test_rows:
+                pid = (row.get("play_id") or "").strip()
+                if not pid or pid in seen_play_ids:
+                    continue
+                raw_cid = (row.get("class_id") or "").strip()
+                if raw_cid not in ("0", "1", "2"):
+                    continue
+                cid = int(raw_cid)
+                cname = CLASS_NAMES[cid]
+                vp_str = (row.get("video_path") or "").strip()
+                candidates = []
+                if vp_str:
+                    vp = Path(vp_str)
+                    candidates.append(vp if vp.is_absolute() else (PROJECT_ROOT / vp))
+                candidates.append(TEST_DIR / f"{pid}.mp4")
+                candidates.append(RAW_DIR / cname / f"{pid}.mp4")
+                found_p = next((c for c in candidates if _probe_ok(c) is not None), None)
+                if found_p is not None and found_p.resolve() not in seen_paths:
+                    buckets[cid].append((found_p, row))
+
+            # Prioritize Replay Archive + L2M variety within each class bucket
+            for cid in (0, 1, 2):
+                reps = [item for item in buckets[cid] if "replay" in (item[1].get("source") or "").lower()]
+                l2ms = [item for item in buckets[cid] if "replay" not in (item[1].get("source") or "").lower()]
+                interleaved: List[Tuple[Path, Dict[str, str]]] = []
+                i_r, i_l = 0, 0
+                while i_r < len(reps) or i_l < len(l2ms):
+                    if i_r < len(reps):
+                        interleaved.append(reps[i_r])
+                        i_r += 1
+                    if i_l < len(l2ms):
+                        interleaved.append(l2ms[i_l])
+                        i_l += 1
+                buckets[cid] = interleaved
+
+            cursors = {0: 0, 1: 0, 2: 0}
+            while len(samples) < target_total:
+                avail_cids = [c for c in (0, 1, 2) if cursors[c] < len(buckets[c])]
+                if not avail_cids:
+                    break
+                # Pick class with fewest registered clips so far to balance 1:1:1
+                pick_cid = min(avail_cids, key=lambda c: (class_counts[c], c))
+                cand_path, cand_row = buckets[pick_cid][cursors[pick_cid]]
+                cursors[pick_cid] += 1
+                _register(cand_path, explicit_meta=cand_row)
+
+        return samples
+
+    hd_samples = _scan_samples(min_width, min_height)
+    if hd_samples or (min_width <= 0 and min_height <= 0):
+        return hd_samples
+    return _scan_samples(0, 0)
 
 
 def _set_eval_progress(job_id: str, progress: float, message: str, running: bool = True) -> None:
@@ -617,333 +920,258 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>NBA REPLAY CENTER // VARS CO-PILOT — Secaucus Rule 12 Review &amp; Calibration Console</title>
+<title>NBA VAR Co-Pilot</title>
 <style>
   :root {
-    --canvas: #05080F;
-    --deck: #0A101D;
-    --card: #0F172A;
-    --card-elev: #131E33;
-    --surface: #070B14;
+    --bg: #080C14;
+    --panel: #0F1624;
+    --surface: #0A0F1A;
+    --surface-hover: #152033;
     --border: #1E293B;
-    --border-hi: #334155;
-    --border-glow: #38BDF8;
-    --accent: #0EA5E9;
-    --accent-cobalt: #2563EB;
-    --cyan: #06B6D4;
-    --cyan-hi: #38BDF8;
-    --green: #10B981;
-    --green-hi: #22C55E;
+    --border-hi: #2E3F5C;
+    --accent: #2563EB;
+    --accent-hi: #3B82F6;
+    --cyan: #38BDF8;
+    --green: #22C55E;
     --crimson: #F43F5E;
-    --red: #EF4444;
     --amber: #F59E0B;
     --text: #F8FAFC;
     --text-sec: #CBD5E1;
     --muted: #94A3B8;
     --dim: #64748B;
-    --sans: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    background-color: var(--canvas);
+    background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
     min-height: 100vh;
-    line-height: 1.42;
+    line-height: 1.45;
     -webkit-font-smoothing: antialiased;
   }
   body {
-    background-image:
-      radial-gradient(1200px 420px at 14% -6%, rgba(14, 165, 233, 0.10), transparent 62%),
-      radial-gradient(960px 380px at 88% -8%, rgba(244, 63, 94, 0.08), transparent 58%),
-      linear-gradient(rgba(30, 41, 59, 0.22) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(30, 41, 59, 0.22) 1px, transparent 1px);
-    background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
-    padding-bottom: 42px;
+    background-image: radial-gradient(900px 380px at 18% -10%, rgba(37, 99, 235, 0.10), transparent 60%);
+    padding-bottom: 40px;
   }
   .tabular {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
   }
 
-  /* ================= TOP SECAUCUS BROADCAST TELEMETRY BAR ================= */
+  /* ================= MINIMAL HEADER ================= */
   .topbar {
     position: sticky;
     top: 0;
-    z-index: 60;
-    background: rgba(5, 8, 15, 0.94);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border-bottom: 1px solid var(--border-hi);
-    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.55);
-  }
-  .topbar-accent-line {
-    height: 3px;
-    background: linear-gradient(90deg, #1D4ED8 0%, #0EA5E9 38%, #F43F5E 72%, #F59E0B 100%);
+    z-index: 50;
+    background: rgba(8, 12, 20, 0.90);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
   }
   .topbar-inner {
-    max-width: 1540px;
+    max-width: 1440px;
     margin: 0 auto;
-    padding: 10px 22px;
+    padding: 10px 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 16px;
     flex-wrap: wrap;
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 13px;
+    gap: 10px;
   }
-  .brand-crest {
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    background: linear-gradient(135deg, #2563EB 0%, #F43F5E 100%);
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    width: 46px;
-    height: 42px;
-    border-radius: 7px;
-    background: linear-gradient(155deg, #0F172A 0%, #0A101D 100%);
-    border: 1px solid #334155;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 4px 14px rgba(0,0,0,0.45);
-    position: relative;
-    overflow: hidden;
-  }
-  .brand-crest::before {
-    content: "";
-    position: absolute;
-    left: 0; top: 0; bottom: 0; width: 4px;
-    background: linear-gradient(180deg, #2563EB 0%, #2563EB 50%, #F43F5E 50%, #F43F5E 100%);
-  }
-  .crest-top {
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 900;
-    letter-spacing: 0.08em;
-    color: #F8FAFC;
-    line-height: 1.05;
-  }
-  .crest-sub {
-    font-family: var(--mono);
-    font-size: 8.5px;
     font-weight: 800;
-    letter-spacing: 0.12em;
-    color: var(--cyan-hi);
-    margin-top: 2px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: #FFF;
   }
   .brand-title {
     margin: 0;
-    font-size: 16.5px;
-    font-weight: 900;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: #FFFFFF;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    flex-wrap: wrap;
-  }
-  .brand-slash { color: var(--crimson); font-weight: 900; }
-  .secaucus-badge {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.12em;
-    padding: 2px 7px;
-    border-radius: 4px;
-    background: rgba(6, 182, 212, 0.14);
-    color: var(--cyan-hi);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-  }
-  .brand-sub {
-    font-family: var(--mono);
-    font-size: 10px;
-    letter-spacing: 0.09em;
-    color: var(--muted);
-    text-transform: uppercase;
-    margin-top: 2px;
-  }
-
-  .telemetry-bar-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .led-strip {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-  .led-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    padding: 5px 10px;
-    border-radius: 6px;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
+    font-size: 16px;
     font-weight: 700;
-    color: var(--text-sec);
-    letter-spacing: 0.03em;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+    letter-spacing: -0.01em;
+    color: #FFF;
   }
-  .led-pill .pill-k {
-    color: var(--dim);
-    font-weight: 800;
-    letter-spacing: 0.07em;
-  }
-  .led-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--green-hi);
-    box-shadow: 0 0 8px var(--green-hi);
-    flex-shrink: 0;
-  }
-  .led-dot.cyan { background: var(--cyan-hi); box-shadow: 0 0 8px var(--cyan-hi); }
-  .led-dot.amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-  .led-dot.crimson { background: var(--crimson); box-shadow: 0 0 8px var(--crimson); }
 
-  .mode-tabs-bar {
-    max-width: 1540px;
-    margin: 0 auto;
-    padding: 0 22px 9px 22px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
   .nav-tabs {
     display: inline-flex;
-    background: var(--deck);
+    background: var(--surface);
     padding: 3px;
-    border-radius: 7px;
-    border: 1px solid var(--border-hi);
-    gap: 4px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    gap: 3px;
   }
   .tab-btn {
     background: transparent;
     color: var(--muted);
-    border: 1px solid transparent;
-    padding: 6px 14px;
-    border-radius: 5px;
+    border: none;
+    padding: 6px 15px;
+    border-radius: 6px;
     cursor: pointer;
-    font-family: var(--mono);
-    font-weight: 800;
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-family: var(--sans);
+    font-weight: 600;
+    font-size: 13px;
     transition: all 0.14s ease;
   }
-  .tab-btn:hover { color: #FFFFFF; background: rgba(30, 41, 59, 0.5); }
+  .tab-btn:hover { color: #FFF; }
   .tab-btn.active {
-    background: linear-gradient(135deg, rgba(14, 165, 233, 0.22) 0%, rgba(37, 99, 235, 0.28) 100%);
-    color: #FFFFFF;
-    border-color: rgba(56, 189, 248, 0.55);
-    box-shadow: 0 0 14px rgba(14, 165, 233, 0.20);
-  }
-  .desk-clock-tag {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
-    color: var(--dim);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    background: var(--accent);
+    color: #FFF;
   }
 
-  /* ================= MAIN WORKSPACE GRID ================= */
+  .status-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-sec);
+  }
+  .led-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+    flex-shrink: 0;
+  }
+  .led-dot.cyan { background: var(--cyan); }
+  .led-dot.amber { background: var(--amber); }
+  .led-dot.crimson { background: var(--crimson); }
+
+  /* ================= LAYOUT ================= */
   .wrap {
-    max-width: 1540px;
-    margin: 16px auto 0 auto;
-    padding: 0 22px;
+    max-width: 1440px;
+    margin: 20px auto 0 auto;
+    padding: 0 24px;
   }
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
   .studio-grid {
     display: grid;
-    grid-template-columns: 396px minmax(0, 1fr);
-    gap: 18px;
+    grid-template-columns: 360px minmax(0, 1fr);
+    gap: 22px;
     align-items: start;
   }
-  @media (max-width: 1120px) {
+  @media (max-width: 1040px) {
     .studio-grid { grid-template-columns: 1fr; }
   }
 
-  /* ================= RACK MODULES & CARDS ================= */
+  /* ================= CARDS & COLLAPSIBLE DRAWERS ================= */
   .card {
-    background: var(--card);
+    background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 14px 16px;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.03);
-    position: relative;
+    border-radius: 12px;
+    padding: 15px 16px;
   }
-  .card + .card { margin-top: 12px; }
+  .card + .card, .card + details.drawer-card, details.drawer-card + .card, details.drawer-card + details.drawer-card {
+    margin-top: 12px;
+  }
   .card-hdr {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding-bottom: 8px;
     margin-bottom: 10px;
-    border-bottom: 1px solid rgba(51, 65, 85, 0.45);
   }
   .sec-title {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.11em;
-    color: var(--cyan-hi);
-    font-weight: 800;
+    font-size: 13px;
+    font-weight: 600;
+    color: #F1F5F9;
     margin: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .sec-title::before {
-    content: "";
-    display: inline-block;
-    width: 3px;
-    height: 11px;
-    border-radius: 1px;
-    background: var(--cyan-hi);
   }
   .badge-mini {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--muted);
-    background: var(--deck);
+    background: var(--surface);
     padding: 2px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--border-hi);
-    font-weight: 700;
+    border-radius: 999px;
+    border: 1px solid var(--border);
   }
 
-  /* Dropzone & Sample Matrix */
+  details.drawer-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 11px 16px;
+  }
+  details.drawer-card > summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-sec);
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.drawer-card > summary::-webkit-details-marker { display: none; }
+  details.drawer-card > summary::after {
+    content: "▾";
+    color: var(--muted);
+    font-size: 12px;
+    transition: transform 0.15s ease;
+  }
+  details.drawer-card[open] > summary::after {
+    transform: rotate(180deg);
+  }
+  .drawer-body {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* ================= UPLOAD & RECOMMENDED CLIPS ================= */
+  .upload-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+    margin-bottom: 10px;
+  }
   .dropzone {
+    flex: 1;
     border: 1px dashed var(--border-hi);
-    border-radius: 7px;
-    background: var(--deck);
-    padding: 13px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 8px 11px;
     text-align: center;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all 0.14s ease;
     position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   .dropzone:hover, .dropzone.dragover {
-    border-color: var(--cyan-hi);
-    background: rgba(14, 165, 233, 0.08);
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.07);
   }
   .dropzone input[type=file] {
     position: absolute;
@@ -954,1266 +1182,839 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
     height: 100%;
   }
   .dz-title {
-    font-size: 12.5px;
-    font-weight: 800;
-    letter-spacing: 0.02em;
-    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-sec);
   }
-  .dz-sub {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    color: var(--dim);
-    margin-top: 3px;
-  }
+
   .active-clip-bar {
     display: none;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-top: 8px;
+    margin-bottom: 10px;
     padding: 6px 10px;
-    border-radius: 6px;
-    background: rgba(14, 165, 233, 0.12);
-    border: 1px solid rgba(56, 189, 248, 0.38);
-    font-size: 11.5px;
-    color: #BAE6FD;
+    border-radius: 8px;
+    background: rgba(37, 99, 235, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    font-size: 12px;
+    color: #BFDBFE;
   }
   .active-clip-bar.show { display: flex; }
   .clip-name-trunc {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: var(--mono);
-    font-weight: 700;
+    font-weight: 600;
   }
 
-  .samples-wrap { margin-top: 10px; }
-  .samples-lbl {
-    font-family: var(--mono);
-    font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--muted);
-    font-weight: 700;
-    margin-bottom: 6px;
+  .filter-pills {
     display: flex;
-    justify-content: space-between;
-    align-items: center;
+    gap: 5px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
   }
-  .sample-chips { display: flex; flex-wrap: wrap; gap: 5px; }
-  .chip {
-    background: var(--deck);
-    color: var(--text-sec);
-    border: 1px solid var(--border-hi);
-    padding: 5px 9px;
-    border-radius: 5px;
-    font-size: 11px;
-    font-weight: 700;
+  .flt-btn {
+    flex: 1;
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 7px;
+    font-size: 11.5px;
+    font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
     transition: all 0.13s ease;
   }
-  .chip:hover {
-    border-color: var(--cyan-hi);
-    color: #FFFFFF;
-    background: #132038;
-  }
-  .chip.selected {
-    background: rgba(14, 165, 233, 0.22);
-    border-color: var(--cyan-hi);
-    color: #FFFFFF;
-    box-shadow: 0 0 10px rgba(14, 165, 233, 0.18);
+  .flt-btn:hover { color: #FFF; border-color: var(--border-hi); }
+  .flt-btn.active {
+    background: rgba(37, 99, 235, 0.22);
+    border-color: var(--accent-hi);
+    color: #FFF;
   }
 
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .sample-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 280px;
+    overflow-y: auto;
+    padding-right: 3px;
+  }
+  .sample-list::-webkit-scrollbar { width: 5px; }
+  .sample-list::-webkit-scrollbar-track { background: transparent; }
+  .sample-list::-webkit-scrollbar-thumb { background: #26344D; border-radius: 99px; }
+
+  .clip-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 10px;
+    cursor: pointer;
+    color: var(--text-sec);
+    transition: all 0.12s ease;
+  }
+  .clip-card:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-hi);
+    color: #FFF;
+  }
+  .clip-card.selected {
+    background: rgba(37, 99, 235, 0.18);
+    border-color: var(--accent-hi);
+    color: #FFF;
+  }
+  .clip-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+  .clip-card-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .ctag {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+  }
+  .ctag-0 { background: rgba(34, 197, 94, 0.14); color: #86EFAC; border-color: rgba(34, 197, 94, 0.30); }
+  .ctag-1 { background: rgba(244, 63, 94, 0.14); color: #FDA4AF; border-color: rgba(244, 63, 94, 0.30); }
+  .ctag-2 { background: rgba(245, 158, 11, 0.14); color: #FCD34D; border-color: rgba(245, 158, 11, 0.30); }
+  .ctag-demo { background: rgba(56, 189, 248, 0.14); color: #BAE6FD; border-color: rgba(56, 189, 248, 0.30); }
+  .stag {
+    font-size: 10px;
+    color: var(--dim);
+    font-weight: 600;
+  }
+
+  /* ================= FORMS & BUTTONS ================= */
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
   label {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-sec);
     margin-top: 8px;
     margin-bottom: 4px;
-    font-weight: 600;
+    font-weight: 500;
   }
   .val-pill {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
-    font-size: 11px;
-    color: var(--cyan-hi);
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    padding: 1px 6px;
-    border-radius: 4px;
-    font-weight: 800;
+    font-size: 11.5px;
+    color: var(--cyan);
+    font-weight: 600;
   }
   input[type=number], input[type=text], select {
     width: 100%;
-    background: var(--deck);
+    background: var(--surface);
     color: #F8FAFC;
     border: 1px solid var(--border-hi);
-    border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 12px;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: var(--sans);
     outline: none;
-    transition: border-color 0.15s;
   }
-  select { font-family: var(--sans); font-weight: 600; }
   input[type=number]:focus, input[type=text]:focus, select:focus {
-    border-color: var(--cyan-hi);
+    border-color: var(--accent-hi);
   }
   input[type=range] {
     width: 100%;
-    accent-color: var(--cyan-hi);
-    margin: 3px 0;
+    accent-color: var(--accent-hi);
+    margin: 4px 0 2px 0;
     cursor: pointer;
   }
-
-  .trim-helpers { display: flex; gap: 5px; margin-top: 6px; }
-  .mini-btn {
-    flex: 1;
-    background: var(--deck);
-    color: #93C5FD;
-    border: 1px solid var(--border-hi);
-    border-radius: 5px;
-    padding: 4px 7px;
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition: all 0.13s;
+  .range-ends {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--dim);
   }
-  .mini-btn:hover { background: #16243D; border-color: var(--cyan-hi); color: #FFFFFF; }
 
   .btn-primary {
     width: 100%;
-    padding: 11px 15px;
-    background: linear-gradient(135deg, #0284C7 0%, #2563EB 55%, #1D4ED8 100%);
-    color: #FFFFFF;
-    font-family: var(--mono);
-    font-weight: 800;
-    font-size: 12.5px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    border: 1px solid rgba(56, 189, 248, 0.5);
-    border-radius: 7px;
+    padding: 11px 16px;
+    background: var(--accent);
+    color: #FFF;
+    font-weight: 600;
+    font-size: 13.5px;
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    border-radius: 9px;
     cursor: pointer;
-    box-shadow: 0 6px 20px rgba(14, 165, 233, 0.28);
-    transition: transform 0.12s ease, box-shadow 0.15s ease, opacity 0.15s;
+    box-shadow: 0 4px 16px rgba(37, 99, 235, 0.28);
+    transition: background 0.14s ease, transform 0.1s ease, opacity 0.14s;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 7px;
   }
   .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hi);
     transform: translateY(-1px);
-    box-shadow: 0 8px 26px rgba(14, 165, 233, 0.44);
   }
   .btn-primary:disabled { opacity: 0.55; cursor: wait; }
 
   .btn-secondary {
     width: 100%;
-    padding: 8px 11px;
-    background: #132038;
-    color: #E0F2FE;
-    border: 1px solid #2B426B;
-    border-radius: 6px;
-    font-family: var(--mono);
-    font-weight: 800;
-    font-size: 11px;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
+    padding: 8px 12px;
+    background: #162238;
+    color: #E2E8F0;
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 12.5px;
     cursor: pointer;
-    transition: all 0.14s;
+    transition: all 0.13s;
   }
   .btn-secondary:hover:not(:disabled) {
-    background: #1A2C4E;
-    border-color: var(--cyan-hi);
-    color: #FFFFFF;
+    background: #1E2E4A;
+    border-color: var(--cyan);
+    color: #FFF;
   }
   .btn-rerender {
     display: none;
-    margin-top: 10px;
-    background: rgba(245, 158, 11, 0.15);
-    border: 1px solid rgba(245, 158, 11, 0.55);
+    margin-top: 9px;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.45);
     color: #FDE68A;
   }
   .btn-rerender.show { display: block; }
 
-  .toggle-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .mini-btn {
+    background: var(--surface);
+    color: var(--text-sec);
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.12s;
+  }
+  .mini-btn:hover { background: var(--surface-hover); color: #FFF; border-color: var(--cyan); }
+  .trim-helpers { display: flex; gap: 5px; margin-top: 6px; }
+  .trim-helpers .mini-btn { flex: 1; }
+
+  .toggle-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
   .tpill {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
+    background: var(--surface);
+    border: 1px solid var(--border);
     padding: 5px 9px;
-    border-radius: 5px;
-    font-size: 11px;
+    border-radius: 7px;
+    font-size: 11.5px;
     color: var(--text-sec);
     cursor: pointer;
     user-select: none;
-    font-weight: 600;
     margin: 0;
   }
-  .tpill input { margin: 0; accent-color: var(--cyan-hi); }
+  .tpill input { margin: 0; accent-color: var(--accent-hi); }
 
-  /* ================= PIPELINE EXECUTION PROGRESS BAR ================= */
+  /* ================= PROGRESS CARD ================= */
   .progress-card {
     display: none;
-    margin-bottom: 12px;
+    margin-bottom: 14px;
     padding: 12px 15px;
-    border-radius: 8px;
-    background: var(--deck);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    box-shadow: 0 0 24px rgba(14, 165, 233, 0.14);
+    border-radius: 11px;
+    background: var(--panel);
+    border: 1px solid rgba(56, 189, 248, 0.4);
   }
   .progress-card.show { display: block; }
   .prog-top {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
-    font-weight: 700;
+    font-size: 12.5px;
+    font-weight: 600;
     color: #E2E8F0;
   }
   .prog-track {
     height: 6px;
-    background: #04070D;
+    background: var(--surface);
     border-radius: 999px;
     overflow: hidden;
     margin: 8px 0;
-    border: 1px solid var(--border);
   }
   .prog-fill {
     height: 100%;
     width: 8%;
     border-radius: 999px;
-    background: linear-gradient(90deg, #2563EB, #06B6D4, #10B981);
-    transition: width 0.25s ease;
+    background: linear-gradient(90deg, #2563EB, #38BDF8, #22C55E);
+    transition: width 0.24s ease;
   }
   .prog-steps {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 6px;
-    font-family: var(--mono);
-    font-size: 10px;
+    font-size: 11px;
     color: var(--dim);
   }
   .pstep {
-    padding: 4px 6px;
-    border-radius: 4px;
+    padding: 3px 6px;
+    border-radius: 6px;
     background: var(--surface);
-    border: 1px solid var(--border);
     text-align: center;
-    font-weight: 700;
-    letter-spacing: 0.03em;
+    font-weight: 600;
   }
-  .pstep.active {
-    border-color: var(--cyan-hi);
-    color: #E0F2FE;
-    background: rgba(14, 165, 233, 0.15);
-  }
-  .pstep.done {
-    border-color: rgba(16, 185, 129, 0.45);
-    color: #6EE7B7;
-  }
+  .pstep.active { color: var(--cyan); background: rgba(56, 189, 248, 0.12); }
+  .pstep.done { color: #86EFAC; }
 
-  /* ================= OFFICIAL NBA RULE 12 VERDICT BANNER ================= */
+  /* ================= CLEAN VERDICT CARD ================= */
   .ruling-hero {
-    border-radius: 9px;
-    padding: 15px 18px;
-    background: linear-gradient(145deg, #0F172A 0%, #0A101D 100%);
-    border: 1px solid var(--border-hi);
-    border-left: 5px solid var(--cyan-hi);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    border-radius: 12px;
+    padding: 16px 18px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent-hi);
     transition: border-color 0.18s ease;
   }
-  .hero-eyebrow {
+  .hero-top-row {
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    align-items: center;
-    gap: 8px;
     flex-wrap: wrap;
-    padding-bottom: 8px;
-    border-bottom: 1px solid rgba(51, 65, 85, 0.45);
+    gap: 10px;
   }
-  .hero-banner-kicker {
+  .hero-title-group {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
-    font-family: var(--mono);
-    font-size: 10.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.11em;
-    color: #E2E8F0;
+  }
+  .hero-call {
+    font-size: 22px;
     font-weight: 800;
-  }
-  .rule12-chip {
-    background: rgba(244, 63, 94, 0.16);
-    border: 1px solid rgba(244, 63, 94, 0.45);
-    color: #FDA4AF;
-    padding: 2px 7px;
-    border-radius: 4px;
-    font-size: 9.5px;
-    letter-spacing: 0.12em;
-  }
-  .hero-badges-right {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
+    letter-spacing: -0.02em;
   }
   .grade-badge {
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 900;
-    letter-spacing: 0.10em;
-    text-transform: uppercase;
-    padding: 3px 9px;
-    border-radius: 4px;
-    background: rgba(30, 41, 59, 0.8);
+    display: none;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--surface);
     border: 1px solid var(--border-hi);
     color: var(--muted);
   }
+  .grade-badge.show { display: inline-block; }
   .grade-badge.confirmed {
-    background: rgba(16, 185, 129, 0.16);
-    border-color: rgba(34, 197, 94, 0.6);
-    color: #6EE7B7;
-    box-shadow: 0 0 12px rgba(16, 185, 129, 0.2);
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #86EFAC;
   }
   .grade-badge.stands {
-    background: rgba(245, 158, 11, 0.16);
-    border-color: rgba(245, 158, 11, 0.6);
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.45);
     color: #FCD34D;
   }
   .grade-badge.marginal {
-    background: rgba(244, 63, 94, 0.15);
-    border-color: rgba(244, 63, 94, 0.55);
+    background: rgba(244, 63, 94, 0.14);
+    border-color: rgba(244, 63, 94, 0.45);
     color: #FDA4AF;
   }
   .live-cal-tag {
     display: none;
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 3px 8px;
-    border-radius: 4px;
-    background: rgba(245, 158, 11, 0.18);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
     color: #FDE68A;
-    border: 1px solid rgba(245, 158, 11, 0.5);
+    border: 1px solid rgba(245, 158, 11, 0.4);
   }
   .live-cal-tag.show { display: inline-block; }
 
-  .hero-main {
+  .hero-summary-right {
     display: flex;
-    align-items: stretch;
-    justify-content: space-between;
-    flex-wrap: wrap;
+    align-items: baseline;
     gap: 12px;
-    margin: 11px 0 12px 0;
-  }
-  .hero-verdict-left {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 4px;
-    min-width: 240px;
-    flex: 1;
-  }
-  .hero-call {
-    font-size: 23px;
-    font-weight: 900;
-    letter-spacing: 0.01em;
-    text-transform: uppercase;
-    line-height: 1.15;
-  }
-  .hero-primary-strip {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
-    font-weight: 700;
+    font-size: 13px;
     color: var(--text-sec);
-    letter-spacing: 0.04em;
-  }
-  .hero-conf-box {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    justify-content: center;
-    background: var(--surface);
-    border: 1px solid var(--border-hi);
-    border-radius: 7px;
-    padding: 7px 13px;
-    min-width: 176px;
-  }
-  .hero-conf-lbl {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.10em;
-    text-transform: uppercase;
-    color: var(--muted);
   }
   .hero-conf {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
-    font-size: 24px;
-    font-weight: 900;
-    line-height: 1.15;
-    color: var(--cyan-hi);
-  }
-  .hero-conf-sub {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10px;
-    color: var(--dim);
+    font-size: 18px;
     font-weight: 700;
+    color: var(--cyan);
   }
 
   .prob-bars {
     display: grid;
-    gap: 6px;
-    background: rgba(5, 8, 15, 0.55);
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 9px 11px;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    margin-top: 12px;
+  }
+  @media (max-width: 680px) {
+    .prob-bars { grid-template-columns: 1fr; gap: 7px; }
   }
   .pbar-row {
-    display: grid;
-    grid-template-columns: 214px 1fr 62px;
-    align-items: center;
-    gap: 10px;
-    padding: 3px 6px;
-    border-radius: 5px;
-    transition: background 0.15s ease;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 10px;
   }
   .pbar-row.winning {
-    background: rgba(255, 255, 255, 0.04);
+    border-color: var(--border-hi);
+    background: rgba(255, 255, 255, 0.03);
   }
-  @media (max-width: 640px) {
-    .pbar-row { grid-template-columns: 140px 1fr 54px; }
+  .pbar-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 5px;
+    font-size: 12px;
   }
-  .pbar-lbl {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.05em;
-    color: var(--text-sec);
-    text-transform: uppercase;
-  }
-  .pbar-row.winning .pbar-lbl { color: #FFFFFF; }
-  .pbar-track {
-    height: 9px;
-    background: #04070D;
-    border-radius: 3px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-  }
-  .pbar-fill {
-    height: 100%;
-    border-radius: 2px;
-    transition: width 0.16s ease;
-  }
+  .pbar-lbl { font-weight: 600; color: var(--muted); }
+  .pbar-row.winning .pbar-lbl { color: #FFF; }
   .pbar-pct {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
-    font-weight: 800;
-    text-align: right;
+    font-weight: 700;
     color: #E2E8F0;
   }
-
-  .vars-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 10px;
-    padding-top: 9px;
-    border-top: 1px solid rgba(51, 65, 85, 0.45);
-    font-size: 11px;
-    color: var(--muted);
-    align-items: center;
-    justify-content: space-between;
-  }
-  .vars-pills-left { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .vpill {
-    background: var(--surface);
-    border: 1px solid var(--border-hi);
-    padding: 2px 8px;
-    border-radius: 4px;
-    color: #BAE6FD;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
-    font-weight: 700;
-  }
-
-  /* ================= SECAUCUS BROADCAST MONITOR DECK ================= */
-  .monitor-deck {
-    margin-top: 12px;
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    border-radius: 10px;
+  .pbar-track {
+    height: 6px;
+    background: #060910;
+    border-radius: 999px;
     overflow: hidden;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
   }
-  .monitor-bezel {
+  .pbar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.16s ease;
+  }
+
+  /* ================= VIDEO STAGE & SIMPLE TRANSPORT ================= */
+  .player-card {
+    margin-top: 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .player-hdr {
     display: flex;
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 13px;
-    background: linear-gradient(180deg, #111A2E 0%, #0A101D 100%);
-    border-bottom: 1px solid var(--border-hi);
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 15, 26, 0.65);
   }
-  .bezel-left {
+  .player-time-info {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-sec);
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
   }
-  .tally-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 8px;
-    border-radius: 4px;
-    background: #05080F;
-    border: 1px solid var(--border-hi);
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 900;
-    letter-spacing: 0.10em;
-    color: #E2E8F0;
-  }
-  .smpte-box {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 7px;
-    padding: 3px 10px;
-    border-radius: 4px;
-    background: #03050A;
-    border: 1px solid #283A5E;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-  }
-  .smpte-tc {
-    font-size: 12.5px;
-    font-weight: 900;
-    letter-spacing: 0.06em;
-    color: #38BDF8;
-  }
-  .smpte-sec {
-    font-size: 10.5px;
-    font-weight: 700;
-    color: var(--muted);
-  }
-  .frame-box {
-    padding: 3px 9px;
-    border-radius: 4px;
-    background: #03050A;
-    border: 1px solid var(--border-hi);
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
-    font-weight: 800;
-    color: #FCD34D;
-    letter-spacing: 0.04em;
-  }
-  .fps-badge {
-    padding: 3px 7px;
-    border-radius: 4px;
-    background: rgba(30, 41, 59, 0.75);
-    border: 1px solid var(--border-hi);
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10px;
-    font-weight: 800;
-    color: var(--text-sec);
-  }
-  .bezel-right {
+  .player-hdr-right {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     flex-wrap: wrap;
   }
   .view-modes {
     display: inline-flex;
-    background: #05080F;
+    background: var(--surface);
     padding: 2px;
-    border-radius: 6px;
-    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    border: 1px solid var(--border);
     gap: 2px;
   }
   .vm-btn {
     background: transparent;
     color: var(--muted);
-    border: 1px solid transparent;
-    padding: 4px 9px;
-    border-radius: 4px;
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 800;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
+    border: none;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
-    transition: all 0.13s;
   }
-  .vm-btn:hover { color: #FFFFFF; }
+  .vm-btn:hover { color: #FFF; }
   .vm-btn.active {
-    background: #172744;
-    color: #FFFFFF;
-    border-color: rgba(56, 189, 248, 0.45);
+    background: #1D2B45;
+    color: #FFF;
   }
 
-  .video-stage-pad {
-    padding: 10px 12px 0 12px;
-  }
-  .video-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
-  .video-grid.dual { grid-template-columns: 1fr 1fr; }
-  @media (max-width: 820px) { .video-grid.dual { grid-template-columns: 1fr; } }
+  .video-grid { display: grid; grid-template-columns: 1fr; background: #000; }
+  .video-grid.dual { grid-template-columns: 1fr 1fr; gap: 2px; background: var(--border); }
+  @media (max-width: 800px) { .video-grid.dual { grid-template-columns: 1fr; } }
   .vid-box {
     position: relative;
-    background: #020408;
-    border-radius: 7px;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    max-height: 560px;
+    background: #000;
     overflow: hidden;
-    border: 1px solid #22304A;
-    min-height: 280px;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.85);
   }
   .vid-tag {
     position: absolute;
-    top: 8px;
-    left: 8px;
+    top: 10px;
+    left: 10px;
     z-index: 5;
-    background: rgba(5, 8, 15, 0.86);
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    color: #E0F2FE;
-    padding: 3px 8px;
-    border-radius: 4px;
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.09em;
+    background: rgba(8, 12, 20, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #E2E8F0;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
     pointer-events: none;
   }
-  .vid-tag.iso {
-    border-color: rgba(148, 163, 184, 0.4);
-    color: #CBD5E1;
-  }
-  video {
+  video,
+  #outVideo,
+  #srcVideo {
     width: 100%;
-    max-height: 520px;
+    height: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: contain;
     display: block;
     background: #000;
   }
   .empty-stage {
-    padding: 54px 24px;
+    padding: 64px 24px;
     text-align: center;
     color: var(--muted);
-    max-width: 480px;
-  }
-  .empty-stage-kicker {
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 0.14em;
-    color: var(--cyan-hi);
-    text-transform: uppercase;
-    margin-bottom: 6px;
+    font-size: 13.5px;
   }
 
-  /* ================= JOG / SHUTTLE TRANSPORT & HOTKEY LEGEND ================= */
-  .transport-deck {
-    margin: 10px 12px 0 12px;
-    border-radius: 7px;
-    background: #060A13;
-    border: 1px solid var(--border-hi);
-    overflow: hidden;
-  }
   .transport-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 10px;
+    padding: 9px 14px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
   }
   .t-group {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex-wrap: wrap;
   }
   .t-btn {
-    background: #0F172A;
-    color: #E2E8F0;
-    border: 1px solid #283854;
-    padding: 5px 9px;
-    border-radius: 5px;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 0.03em;
+    background: var(--panel);
+    color: var(--text-sec);
+    border: 1px solid var(--border-hi);
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
     transition: all 0.12s ease;
   }
-  .t-btn:hover {
-    background: #1A2947;
-    border-color: var(--cyan-hi);
-    color: #FFFFFF;
-  }
+  .t-btn:hover { background: var(--surface-hover); color: #FFF; border-color: var(--cyan); }
   .t-btn.play-toggle {
-    min-width: 106px;
-    background: #15233E;
-    border-color: #3B5998;
-    color: #FFFFFF;
+    min-width: 78px;
+    background: #17253F;
+    color: #FFF;
   }
   .t-btn.play-toggle.playing {
-    background: rgba(16, 185, 129, 0.20);
-    border-color: rgba(34, 197, 94, 0.65);
-    color: #6EE7B7;
+    background: rgba(34, 197, 94, 0.18);
+    border-color: rgba(34, 197, 94, 0.55);
+    color: #86EFAC;
   }
   .t-btn.active {
-    background: rgba(14, 165, 233, 0.24);
-    border-color: var(--cyan-hi);
-    color: #FFFFFF;
+    background: rgba(37, 99, 235, 0.24);
+    border-color: var(--accent-hi);
+    color: #FFF;
   }
   .t-btn.whistle-btn {
-    background: linear-gradient(135deg, rgba(244, 63, 94, 0.26) 0%, rgba(245, 158, 11, 0.24) 100%);
-    border-color: rgba(244, 63, 94, 0.72);
-    color: #FFE4E6;
-    padding: 5px 12px;
-    box-shadow: 0 0 14px rgba(244, 63, 94, 0.22);
+    background: rgba(244, 63, 94, 0.16);
+    border-color: rgba(244, 63, 94, 0.55);
+    color: #FECDD3;
   }
   .t-btn.whistle-btn:hover {
-    background: linear-gradient(135deg, rgba(244, 63, 94, 0.42) 0%, rgba(245, 158, 11, 0.36) 100%);
-    border-color: #FDA4AF;
-    color: #FFFFFF;
-  }
-  .time-readout {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
-    color: var(--dim);
-    padding: 0 4px;
+    background: rgba(244, 63, 94, 0.30);
+    color: #FFF;
   }
 
-  .hotkey-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 5px 10px;
-    background: rgba(15, 23, 42, 0.72);
-    border-top: 1px solid rgba(30, 41, 59, 0.9);
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-  }
-  .hk-items {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 11px;
-  }
-  .hk-item {
+  .keys-help {
+    position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
   }
-  kbd {
-    display: inline-block;
-    padding: 1px 5px;
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    color: #E2E8F0;
-    background: #05080F;
-    border: 1px solid #334155;
-    border-bottom-width: 2px;
-    border-radius: 3px;
-    line-height: 1.25;
-  }
-
-  /* ================= MULTI-ANGLE VARS CAMERA MATRIX STRIP ================= */
-  .cam-matrix-wrap {
-    margin: 10px 12px 0 12px;
-    padding: 9px 10px;
-    border-radius: 7px;
-    background: #060A13;
-    border: 1px solid var(--border-hi);
-  }
-  .cam-matrix-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 7px;
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 800;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
+  .keys-badge {
+    font-size: 11.5px;
     color: var(--muted);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 8px;
+    cursor: default;
+    font-weight: 600;
+  }
+  .keys-popover {
+    display: none;
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 7px);
+    z-index: 30;
+    white-space: nowrap;
+    background: #0B111E;
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 11.5px;
+    color: var(--text-sec);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+  }
+  .keys-help:hover .keys-popover { display: block; }
+
+  /* Compact Single-Row Camera Angle Pills */
+  .cam-pills-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border);
+    background: rgba(10, 15, 26, 0.5);
+    flex-wrap: wrap;
+  }
+  .cam-pills-row.show { display: flex; }
+  .cam-row-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    margin-right: 4px;
   }
   .cam-matrix-grid {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 7px;
-  }
-  @media (max-width: 760px) {
-    .cam-matrix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  .cam-tile {
-    background: #0C1322;
-    border: 1px solid #1F2D46;
-    border-radius: 6px;
-    padding: 7px 8px;
-    cursor: pointer;
-    text-align: left;
-    transition: all 0.14s ease;
-    position: relative;
     display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .cam-tile:hover:not(.standby) {
-    border-color: var(--cyan-hi);
-    background: #121D34;
-    transform: translateY(-1px);
-  }
-  .cam-tile.standby {
-    opacity: 0.62;
-    cursor: default;
-  }
-  .cam-tile.primary-impact {
-    background: linear-gradient(155deg, rgba(244, 63, 94, 0.16) 0%, rgba(15, 23, 42, 0.96) 70%);
-    border-color: rgba(244, 63, 94, 0.72);
-    box-shadow: 0 0 14px rgba(244, 63, 94, 0.16);
-  }
-  .cam-tile.active-cue {
-    outline: 1.5px solid var(--cyan-hi);
-    outline-offset: -1px;
-  }
-  .cam-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-  }
-  .cam-id {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 900;
-    letter-spacing: 0.08em;
-    color: #F8FAFC;
-  }
-  .cam-tile.primary-impact .cam-id { color: #FDA4AF; }
-  .cam-tag {
-    font-family: var(--mono);
-    font-size: 8.5px;
-    font-weight: 900;
-    letter-spacing: 0.07em;
-    padding: 1px 4px;
-    border-radius: 3px;
-    text-transform: uppercase;
-    background: rgba(30, 41, 59, 0.9);
-    color: var(--muted);
-  }
-  .cam-tag.primary {
-    background: rgba(244, 63, 94, 0.28);
-    border: 1px solid rgba(244, 63, 94, 0.6);
-    color: #FFE4E6;
-  }
-  .cam-tc {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11px;
-    font-weight: 800;
-    color: var(--cyan-hi);
-    display: flex;
-    justify-content: space-between;
-    gap: 4px;
-  }
-  .cam-tc .cam-frm { color: var(--muted); font-size: 10px; }
-  .cam-attn-track {
-    height: 4px;
-    background: #04070D;
-    border-radius: 999px;
-    overflow: hidden;
-    border: 1px solid rgba(51, 65, 85, 0.6);
-  }
-  .cam-attn-fill {
-    height: 100%;
-    background: linear-gradient(90deg, #06B6D4, #38BDF8);
-    border-radius: 999px;
-  }
-  .cam-tile.primary-impact .cam-attn-fill {
-    background: linear-gradient(90deg, #F43F5E, #F59E0B);
-  }
-  .cam-metrics {
-    display: flex;
-    justify-content: space-between;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 9.5px;
-    font-weight: 700;
-    color: var(--muted);
-  }
-
-  /* ================= FRAME SCRUBBER & OFFICIAL PINNING BAR ================= */
-  .frame-scrub-bar {
-    margin: 10px 12px 0 12px;
-    padding: 9px 11px;
-    border-radius: 7px;
-    background: #080E1A;
-    border: 1px solid var(--border-hi);
-  }
-  .fs-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 5px;
-  }
-  .fs-title {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: #E2E8F0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .fs-readout {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11px;
-    font-weight: 800;
-    color: var(--cyan-hi);
-    background: #04070D;
-    border: 1px solid var(--border-hi);
-    padding: 2px 8px;
-    border-radius: 4px;
-  }
-  .pin-btn-foul {
-    background: rgba(244, 63, 94, 0.16);
-    color: #FECDD3;
-    border: 1px solid rgba(244, 63, 94, 0.55);
-    padding: 5px 10px;
-    border-radius: 5px;
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition: all 0.13s ease;
-  }
-  .pin-btn-foul:hover { background: rgba(244, 63, 94, 0.34); color: #FFFFFF; }
-  .pin-btn-nofoul {
-    background: rgba(16, 185, 129, 0.16);
-    color: #A7F3D0;
-    border: 1px solid rgba(16, 185, 129, 0.55);
-    padding: 5px 10px;
-    border-radius: 5px;
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition: all 0.13s ease;
-  }
-  .pin-btn-nofoul:hover { background: rgba(16, 185, 129, 0.32); color: #FFFFFF; }
-  .pin-chips-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-  .pin-chip {
-    display: inline-flex;
-    align-items: center;
     gap: 6px;
-    padding: 4px 8px;
-    border-radius: 5px;
-    font-size: 10.5px;
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-weight: 800;
+    flex: 1;
   }
-  .pin-chip-foul {
-    background: rgba(244, 63, 94, 0.16);
-    border: 1px solid rgba(244, 63, 94, 0.5);
-    color: #FDA4AF;
-  }
-  .pin-chip-nofoul {
-    background: rgba(16, 185, 129, 0.16);
-    border: 1px solid rgba(16, 185, 129, 0.5);
-    color: #6EE7B7;
-  }
-  .pin-chip-muted {
+  .cam-pill {
     background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--dim);
-    font-weight: 700;
-  }
-  .pin-act {
-    background: transparent;
-    border: none;
-    color: inherit;
-    cursor: pointer;
-    font-weight: 900;
-    padding: 0 3px;
-    opacity: 0.85;
-  }
-  .pin-act:hover { opacity: 1; color: #FFFFFF; }
-
-  /* ================= HAWK-EYE MULTI-TRACK TELEMETRY TIMELINE ================= */
-  .timeline-wrap {
-    margin: 10px 12px 12px 12px;
-    background: #050811;
     border: 1px solid var(--border-hi);
-    border-radius: 7px;
-    padding: 9px 11px;
+    color: var(--text-sec);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: all 0.12s ease;
+  }
+  .cam-pill:hover { border-color: var(--cyan); color: #FFF; background: var(--surface-hover); }
+  .cam-pill.primary-impact {
+    background: rgba(244, 63, 94, 0.15);
+    border-color: rgba(244, 63, 94, 0.55);
+    color: #FECDD3;
+  }
+  .cam-pill.active-cue {
+    box-shadow: 0 0 0 1.5px var(--cyan);
+    color: #FFF;
+  }
+
+  /* Keep redundant HTML middle frame slider hidden while preserving DOM elements */
+  #frameScrubberBar { display: none !important; }
+
+  /* Clean Single Interactive Canvas Timeline */
+  .timeline-wrap {
+    padding: 10px 14px 12px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
   }
   .tl-hdr {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-family: var(--mono);
-    font-size: 10px;
+    font-size: 11.5px;
     color: var(--muted);
     margin-bottom: 6px;
     flex-wrap: wrap;
     gap: 8px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
   }
-  .tl-legend { display: flex; gap: 11px; align-items: center; flex-wrap: wrap; }
-  .leg-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; }
-  .leg-swatch { width: 11px; height: 3px; border-radius: 2px; display: inline-block; }
+  .tl-legend { display: flex; gap: 12px; align-items: center; }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   canvas#timelineCanvas {
     width: 100%;
-    height: 112px;
+    height: 82px;
     display: block;
     cursor: crosshair;
-    border-radius: 5px;
-    background: #04070E;
-    border: 1px solid #162033;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
   }
 
-  /* ================= KPI TELEMETRY TILES & DRAWERS ================= */
+  /* Pin buttons & chips */
+  .pin-btn-foul {
+    background: rgba(244, 63, 94, 0.14);
+    color: #FECDD3;
+    border: 1px solid rgba(244, 63, 94, 0.45);
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .pin-btn-foul:hover { background: rgba(244, 63, 94, 0.28); color: #FFF; }
+  .pin-btn-nofoul {
+    background: rgba(34, 197, 94, 0.14);
+    color: #BBF7D0;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .pin-btn-nofoul:hover { background: rgba(34, 197, 94, 0.26); color: #FFF; }
+  .pin-chips-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pin-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 600;
+  }
+  .pin-chip-foul { background: rgba(244, 63, 94, 0.15); border: 1px solid rgba(244, 63, 94, 0.4); color: #FDA4AF; }
+  .pin-chip-nofoul { background: rgba(34, 197, 94, 0.15); border: 1px solid rgba(34, 197, 94, 0.4); color: #86EFAC; }
+  .pin-act {
+    background: transparent;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    font-weight: 700;
+    padding: 0 2px;
+  }
+
+  /* Bottom Quiet Technical Drawer */
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    gap: 10px;
-    margin-top: 12px;
+    gap: 8px;
+    margin-bottom: 10px;
   }
-  @media (max-width: 740px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 700px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
   .kpi-tile {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-top: 2px solid var(--border-hi);
-    border-radius: 8px;
-    padding: 10px 13px;
-  }
-  .kpi-lbl {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.10em;
-    color: var(--muted);
-    font-weight: 800;
-  }
-  .kpi-val {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 19px;
-    font-weight: 900;
-    color: #F8FAFC;
-    margin-top: 3px;
-  }
-  .kpi-sub {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
-    color: var(--dim);
-    margin-top: 2px;
-  }
-
-  details.telem-drawer {
-    margin-top: 12px;
-    background: var(--card);
+    background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 10px 14px;
+    padding: 8px 10px;
   }
-  details.telem-drawer summary {
-    cursor: pointer;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--cyan-hi);
-    user-select: none;
-  }
+  .kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .kpi-val { font-family: var(--mono); font-size: 15px; font-weight: 700; color: #F8FAFC; margin-top: 2px; }
+  .kpi-sub { font-size: 10.5px; color: var(--dim); }
   pre.code-box {
     background: var(--surface);
-    padding: 12px;
-    border-radius: 6px;
+    padding: 10px;
+    border-radius: 8px;
     border: 1px solid var(--border);
     overflow: auto;
     font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
     font-size: 11px;
     color: var(--text-sec);
-    max-height: 260px;
-    margin: 10px 0 0 0;
+    max-height: 220px;
+    margin: 8px 0 0 0;
   }
 
-  /* ================= TAB 2: OFFICIAL FINE-TUNE & CALIBRATION LAB ================= */
-  .corpus-split-grid {
+  /* ================= TAB 2: FINE-TUNE MODEL ================= */
+  .stat-boxes {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
     margin-bottom: 10px;
   }
-  .corpus-box {
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    border-radius: 7px;
-    padding: 9px 11px;
-  }
-  .corpus-box.override {
-    border-color: rgba(245, 158, 11, 0.45);
-    background: linear-gradient(145deg, rgba(245, 158, 11, 0.09) 0%, #0A101D 100%);
-  }
-  .corpus-k {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  .corpus-v {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 20px;
-    font-weight: 900;
-    margin-top: 2px;
-  }
-  .dist-bar {
-    display: flex;
-    height: 9px;
-    border-radius: 4px;
-    overflow: hidden;
+  .stat-box {
     background: var(--surface);
     border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+  }
+  .stat-k { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .stat-v { font-family: var(--mono); font-size: 19px; font-weight: 700; margin-top: 2px; }
+  .dist-bar {
+    display: flex;
+    height: 7px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--surface);
     margin: 9px 0;
   }
   .val-metrics-grid {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 8px;
-    margin-top: 11px;
+    margin-top: 12px;
   }
   @media (max-width: 720px) { .val-metrics-grid { grid-template-columns: repeat(2, 1fr); } }
-  .val-m-card {
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    border-radius: 7px;
-    padding: 8px 10px;
-  }
-  .val-m-lbl {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  .val-m-num {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 17px;
-    font-weight: 900;
-    color: #F8FAFC;
-    margin-top: 2px;
-  }
   .charts-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 11px;
-    margin-top: 11px;
+    gap: 12px;
+    margin-top: 12px;
   }
   @media (max-width: 820px) { .charts-row { grid-template-columns: 1fr; } }
   .chart-box {
-    background: var(--deck);
-    border: 1px solid var(--border-hi);
-    border-radius: 7px;
-    padding: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px;
   }
   .chart-title {
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 800;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
     margin-bottom: 6px;
   }
   canvas.train-canvas {
     width: 100%;
-    height: 168px;
+    height: 160px;
     display: block;
-    background: #050811;
-    border-radius: 5px;
-    border: 1px solid #162033;
   }
   .cm-table {
     width: 100%;
     border-collapse: separate;
     border-spacing: 4px;
     margin-top: 6px;
-    font-size: 11.5px;
+    font-size: 12px;
   }
-  .cm-table th {
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 800;
-    text-transform: uppercase;
-    padding: 4px;
-    text-align: center;
-  }
+  .cm-table th { color: var(--muted); font-size: 11px; font-weight: 600; padding: 4px; text-align: center; }
   .cm-cell {
-    border-radius: 6px;
-    padding: 9px 6px;
+    border-radius: 7px;
+    padding: 8px 6px;
     text-align: center;
     font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-weight: 800;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-weight: 700;
   }
   .ckpt-list { display: grid; gap: 6px; margin-top: 6px; }
   .ckpt-item {
@@ -2222,656 +2023,558 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
     justify-content: space-between;
     gap: 10px;
     padding: 8px 10px;
-    border-radius: 6px;
-    background: var(--surface);
-    border: 1px solid var(--border-hi);
-    font-size: 11.5px;
+    border-radius: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    font-size: 12px;
   }
 </style>
 </head>
 <body>
 
 <header class="topbar">
-  <div class="topbar-accent-line"></div>
   <div class="topbar-inner">
     <div class="brand">
-      <div class="brand-crest">
-        <span class="crest-top">VARS</span>
-        <span class="crest-sub">NJ-12</span>
-      </div>
-      <div>
-        <h1 class="brand-title">
-          <span>NBA REPLAY CENTER <span class="brand-slash">//</span> VARS CO-PILOT</span>
-          <span class="secaucus-badge">HAWK-EYE VARS v2.4</span>
-        </h1>
-        <div class="brand-sub">SECAUCUS RULE 12 ON-BALL REVIEW &amp; HUMAN-IN-THE-LOOP CALIBRATION CONSOLE</div>
-      </div>
+      <div class="brand-mark">VAR</div>
+      <h1 class="brand-title">NBA VAR Co-Pilot</h1>
     </div>
 
-    <div class="telemetry-bar-right">
-      <div class="led-strip">
-        <div class="led-pill" title="Active Compute Accelerator">
-          <span class="led-dot" id="accelLed"></span>
-          <span class="pill-k">ACCEL:</span>
-          <span id="accelPill">PROBING...</span>
-        </div>
-        <div class="led-pill" title="Active Referee Model Checkpoint">
-          <span class="led-dot cyan" id="modelLed"></span>
-          <span class="pill-k">MODEL:</span>
-          <span id="statusPill">CONNECTING...</span>
-        </div>
-        <div class="led-pill" title="Active Action-Tube Corpus in data/tubes/">
-          <span class="led-dot cyan" id="corpusLed"></span>
-          <span class="pill-k">CORPUS:</span>
-          <span id="corpusPill">-- TUBES</span>
-        </div>
-        <div class="led-pill" title="VARS Review Decision Latency vs 15s Live Target">
-          <span class="led-dot" id="latencyLed"></span>
-          <span id="latencyPill">DECISION LATENCY: --.-s | TARGET &lt;15s</span>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div class="mode-tabs-bar">
     <nav class="nav-tabs">
-      <button class="tab-btn active" id="tabBtnReview" onclick="switchTab('review')">[01] LIVE VARS REPLAY CONSOLE</button>
-      <button class="tab-btn" id="tabBtnTune" onclick="switchTab('tune')">[02] OFFICIAL FINE-TUNE &amp; CALIBRATION LAB</button>
+      <button class="tab-btn active" id="tabBtnReview" onclick="switchTab('review')">Play Review</button>
+      <button class="tab-btn" id="tabBtnTune" onclick="switchTab('tune')">Fine-Tune Model</button>
     </nav>
-    <div class="desk-clock-tag">SINGLE BALL-BOX LOCK &bull; SWIN3D-S 49.8M &bull; 3-PHASE POSE &bull; MULTI-VIEW VARS</div>
+
+    <div class="status-strip">
+      <div class="status-chip"><span class="led-dot" id="accelLed"></span><span id="accelPill">Ready</span></div>
+      <div class="status-chip"><span class="led-dot cyan" id="modelLed"></span><span id="statusPill">Loading...</span></div>
+      <div class="status-chip"><span class="led-dot cyan" id="corpusLed"></span><span id="corpusPill">--</span></div>
+      <div class="status-chip" id="latencyChipWrap" style="display:none;"><span class="led-dot" id="latencyLed"></span><span id="latencyPill"></span></div>
+    </div>
   </div>
 </header>
 
 <main class="wrap">
-  <!-- ================= TAB 01: LIVE VARS REPLAY CONSOLE ================= -->
+  <!-- ================= TAB 1: PLAY REVIEW ================= -->
   <section id="tab-review" class="tab-pane active">
     <div class="studio-grid">
-      <!-- LEFT RACK CONTROL MODULES -->
+      <!-- LEFT SIDEBAR -->
       <div>
         <form id="refForm">
+          <!-- 1. Recommended Clips & Upload -->
           <div class="card">
             <div class="card-hdr">
-              <h2 class="sec-title">MODULE 01 // INGEST &amp; IN/OUT TRIM</h2>
-              <span class="badge-mini" id="clipDurBadge">NO FEED</span>
+              <h2 class="sec-title">Clips</h2>
+              <span class="badge-mini" id="clipDurBadge" style="display:none;"></span>
             </div>
 
-            <div class="dropzone" id="dropZone">
-              <input type="file" id="videoFile" accept="video/*" />
-              <div class="dz-title">INGEST BROADCAST REPLAY CLIP (.MP4 / .MOV)</div>
-              <div class="dz-sub">DROP NBA BROADCAST OR L2M ARCHIVE FEED HERE OR CLICK TO BROWSE</div>
+            <div class="upload-row">
+              <div class="dropzone" id="dropZone">
+                <input type="file" id="videoFile" accept="video/*" />
+                <div class="dz-title">Upload Video</div>
+              </div>
+              <button type="button" class="mini-btn" onclick="fetchNbaDemoClip()" id="fetchDemoBtn">+ Fetch Clip</button>
             </div>
 
             <div class="active-clip-bar" id="activeClipBar">
               <span class="clip-name-trunc" id="activeClipName">clip.mp4</span>
-              <span id="activeClipMeta" class="tabular" style="font-size:10.5px;white-space:nowrap;"></span>
+              <span id="activeClipMeta" class="tabular" style="font-size:11px;white-space:nowrap;"></span>
             </div>
 
-            <div class="samples-wrap">
-              <div class="samples-lbl">
-                <span>SECAUCUS TEST FEEDS:</span>
-                <button type="button" class="mini-btn" style="flex:0;white-space:nowrap;padding:2px 8px;" onclick="fetchNbaDemoClip()" id="fetchDemoBtn">+ FETCH NBA FEED</button>
-              </div>
-              <div class="sample-chips" id="sampleChips">
-                <span style="font-size:11px;color:var(--muted);">Scanning local replay feeds...</span>
-              </div>
+            <div class="filter-pills" id="clipFilterBar">
+              <button type="button" class="flt-btn active" data-filter="all" onclick="setClipFilter('all', this)">All</button>
+              <button type="button" class="flt-btn" data-filter="0" onclick="setClipFilter('0', this)">No Foul</button>
+              <button type="button" class="flt-btn" data-filter="1" onclick="setClipFilter('1', this)">Def Foul</button>
+              <button type="button" class="flt-btn" data-filter="2" onclick="setClipFilter('2', this)">Off Foul</button>
             </div>
 
-            <div class="row2" style="margin-top:8px;">
-              <div>
-                <label>MARK IN (SEC)</label>
-                <input type="number" id="startSec" value="0" min="0" step="0.25" />
-              </div>
-              <div>
-                <label>MARK OUT (0 = FULL)</label>
-                <input type="number" id="endSec" value="0" min="0" step="0.25" />
-              </div>
-            </div>
-            <div class="trim-helpers">
-              <button type="button" class="mini-btn" onclick="setTrimFromPlayer('start')">IN = PLAYHEAD</button>
-              <button type="button" class="mini-btn" onclick="setTrimFromPlayer('end')">OUT = PLAYHEAD</button>
-              <button type="button" class="mini-btn" style="flex:0.55;" onclick="resetTrim()">RESET</button>
+            <div class="sample-list" id="sampleChips">
+              <span style="font-size:12px;color:var(--muted);padding:6px;">Loading clips...</span>
             </div>
 
             <div style="margin-top:12px;">
               <button type="submit" class="btn-primary" id="submitBtn">
-                <span>&#9889; EXECUTE VARS RULE 12 REVIEW</span>
+                <span>Analyze Play</span>
               </button>
             </div>
           </div>
 
+          <!-- 2. Simple Sensitivity Card -->
           <div class="card">
-            <div class="card-hdr">
-              <h2 class="sec-title">MODULE 02 // RULE 12B CALIBRATION</h2>
-              <button type="button" class="mini-btn" style="flex:0;padding:2px 8px;" onclick="resetCalibration()">DEFAULT 0.65</button>
+            <div class="card-hdr" style="margin-bottom:4px;">
+              <h2 class="sec-title">Whistle Sensitivity</h2>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="val-pill" id="sVal">0.65</span>
+                <button type="button" class="mini-btn" style="padding:2px 7px;font-size:11px;" onclick="resetCalibration()">Reset</button>
+              </div>
             </div>
-            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">
-              Zero-latency (<span class="tabular">&lt;0.5ms</span>) shared VARS Rule 12B odds calibration across all 3 officiating classes.
-            </div>
-
-            <label>Whistle Sensitivity <span class="val-pill" id="sVal">0.65</span></label>
             <input type="range" id="sensitivity" min="0.05" max="0.95" step="0.01" value="0.65" oninput="onLiveCalibrationInput()" />
-
-            <label>Charge &harr; Block Bias (-Def / +Off) <span class="val-pill" id="bVal">0.00</span></label>
-            <input type="range" id="cbBias" min="-0.50" max="0.50" step="0.01" value="0.00" oninput="onLiveCalibrationInput()" />
-
-            <label>Calibration Temp T* (0 = Auto) <span class="val-pill" id="tVal">0.00</span></label>
-            <input type="range" id="tempOvr" min="0.00" max="2.50" step="0.05" value="0.00" oninput="onLiveCalibrationInput()" />
+            <div class="range-ends"><span>Strict</span><span>Sensitive</span></div>
 
             <button type="button" class="btn-secondary btn-rerender" id="rerenderBtn" onclick="triggerEvaluation(true)">
-              &#8635; COMMIT CALIBRATION &amp; RE-RENDER HUD MP4
+              Re-render Video
             </button>
           </div>
 
-          <div class="card">
-            <div class="card-hdr">
-              <h2 class="sec-title">MODULE 03 // ENGINE &amp; HUD OPTICS</h2>
-            </div>
-            <label>Active Model Checkpoint (.pt)</label>
-            <select id="ckptSelect"><option value="auto">auto (Best Available)</option></select>
+          <!-- 3. Progressive Disclosure: Advanced Controls (Closed by default) -->
+          <details class="drawer-card">
+            <summary>Advanced Controls</summary>
+            <div class="drawer-body">
+              <label>Charge &harr; Block <span class="val-pill" id="bVal">0.00</span></label>
+              <input type="range" id="cbBias" min="-0.50" max="0.50" step="0.01" value="0.00" oninput="onLiveCalibrationInput()" />
 
-            <div class="row2">
-              <div>
-                <label>Compute Profile</label>
-                <select id="profile">
-                  <option value="auto" selected>auto (MPS / GPU)</option>
-                  <option value="local-lite">local-lite (112px)</option>
-                  <option value="colab-t4">colab-t4 (224px TTA)</option>
-                </select>
-              </div>
-              <div>
-                <label>Ball Detector</label>
-                <select id="detector">
-                  <option value="basketball_yolo11s" selected>Basketball-YOLO11s</option>
-                  <option value="yolo11n">YOLOv11n (Lite)</option>
-                </select>
-              </div>
-            </div>
+              <label>Temperature <span class="val-pill" id="tVal">0.00</span></label>
+              <input type="range" id="tempOvr" min="0.00" max="2.50" step="0.05" value="0.00" oninput="onLiveCalibrationInput()" />
 
-            <div class="row2">
-              <div>
-                <label>Ball-Box Scale <span class="val-pill" id="bbVal">1.00x</span></label>
-                <input type="range" id="ballBoxScale" min="0.70" max="1.40" step="0.05" value="1.00"
-                       oninput="document.getElementById('bbVal').innerText=Number(this.value).toFixed(2)+'x'" />
+              <div class="row2" style="margin-top:6px;">
+                <div>
+                  <label>Trim Start (s)</label>
+                  <input type="number" id="startSec" value="0" min="0" step="0.25" />
+                </div>
+                <div>
+                  <label>Trim End (s)</label>
+                  <input type="number" id="endSec" value="0" min="0" step="0.25" />
+                </div>
               </div>
-              <div>
-                <label>HUD Export Rate</label>
-                <select id="playSpeed">
-                  <option value="1.0" selected>1.00x Broadcast</option>
-                  <option value="0.5">0.50x Replay MP4</option>
-                </select>
+              <div class="trim-helpers">
+                <button type="button" class="mini-btn" onclick="setTrimFromPlayer('start')">Set Start</button>
+                <button type="button" class="mini-btn" onclick="setTrimFromPlayer('end')">Set End</button>
+                <button type="button" class="mini-btn" onclick="resetTrim()">Full</button>
               </div>
-            </div>
 
-            <div class="toggle-pills">
-              <label class="tpill"><input type="checkbox" id="ballBoxOn" checked /> Single Ball-Box</label>
-              <label class="tpill"><input type="checkbox" id="spotOn" checked /> Spotlight &amp; Trail</label>
-              <label class="tpill"><input type="checkbox" id="hudOn" checked /> VARS Scorebug</label>
+              <label>Model</label>
+              <select id="ckptSelect"><option value="auto">Auto (Best)</option></select>
+
+              <div class="row2">
+                <div>
+                  <label>Profile</label>
+                  <select id="profile">
+                    <option value="auto" selected>Auto</option>
+                    <option value="local-lite">Fast (112px)</option>
+                    <option value="colab-t4">High-Res (224px)</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Detector</label>
+                  <select id="detector">
+                    <option value="basketball_yolo11s" selected>Basketball YOLO</option>
+                    <option value="yolo11n">YOLO Lite</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="row2">
+                <div>
+                  <label>Box Scale <span class="val-pill" id="bbVal">1.00x</span></label>
+                  <input type="range" id="ballBoxScale" min="0.70" max="1.40" step="0.05" value="1.00"
+                         oninput="document.getElementById('bbVal').innerText=Number(this.value).toFixed(2)+'x'" />
+                </div>
+                <div>
+                  <label>Video Speed</label>
+                  <select id="playSpeed">
+                    <option value="1.0" selected>1.0x Normal</option>
+                    <option value="0.5">0.5x Slow-Mo</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="toggle-pills">
+                <label class="tpill"><input type="checkbox" id="ballBoxOn" checked /> Ball Box</label>
+                <label class="tpill"><input type="checkbox" id="spotOn" checked /> Spotlight</label>
+                <label class="tpill"><input type="checkbox" id="hudOn" checked /> Scoreboard</label>
+              </div>
             </div>
-          </div>
+          </details>
         </form>
 
+        <!-- 4. Compact Correct Call & Save -->
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">MODULE 04 // OFFICIAL HITL OVERRIDE</h2>
-          </div>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">
-            Cue exact contact frame via Jog/Shuttle or <kbd>F</kbd> / <kbd>C</kbd> hotkeys to log official whistle timing supervision into <code>data/tubes/</code>.
+            <h2 class="sec-title">Correct Call</h2>
           </div>
           <div class="row2" style="margin-bottom:8px;">
-            <button type="button" class="pin-btn-foul" onclick="pinFoulAtPlayhead()">&#9679; PIN FOUL [F]</button>
-            <button type="button" class="pin-btn-nofoul" onclick="pinNoFoulAtPlayhead()">&#9679; PIN CLEAN [C]</button>
+            <button type="button" class="pin-btn-foul" onclick="pinFoulAtPlayhead()">Mark Foul [F]</button>
+            <button type="button" class="pin-btn-nofoul" onclick="pinNoFoulAtPlayhead()">Mark Clean [C]</button>
           </div>
-          <div class="pin-chips-wrap" id="pinChipsCard" style="margin-bottom:8px;">
-            <span class="pin-chip pin-chip-muted">NO OVERRIDE FRAMES PINNED (AUTO PEAK IMPACT)</span>
-          </div>
-          <label class="tpill" id="autoNegWhistleRow" style="display:none;margin-bottom:8px;font-size:11px;border-color:rgba(245,158,11,0.5);color:#FDE68A;">
+          <div class="pin-chips-wrap" id="pinChipsCard" style="margin-bottom:8px;display:none;"></div>
+          <label class="tpill" id="autoNegWhistleRow" style="display:none;margin-bottom:8px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#FDE68A;">
             <input type="checkbox" id="autoNegWhistleCb" checked />
-            <span id="autoNegWhistleLbl">Also log mistimed AI whistle as Clean Window</span>
+            <span id="autoNegWhistleLbl">Mark old whistle as Clean</span>
           </label>
           <div class="row2">
             <select id="trueLabel" onchange="renderPinChips()">
-              <option value="0">0: NO FOUL (VERTICALITY)</option>
-              <option value="1" selected>1: DEFENSIVE FOUL</option>
-              <option value="2">2: OFFENSIVE CHARGE</option>
+              <option value="0">No Foul</option>
+              <option value="1" selected>Defensive Foul</option>
+              <option value="2">Offensive Foul</option>
             </select>
-            <button type="button" class="btn-secondary" onclick="addClipToTuning()">+ LOG OFFICIAL TUBE</button>
+            <button type="button" class="btn-secondary" onclick="addClipToTuning()">Save to Dataset</button>
           </div>
-          <div id="teachMsg" class="tabular" style="font-size:11px;color:var(--cyan-hi);margin-top:8px;"></div>
+          <div id="teachMsg" style="font-size:11.5px;color:var(--cyan);margin-top:6px;"></div>
         </div>
       </div>
 
-      <!-- RIGHT SECAUCUS VARS BROADCAST MONITOR & VERDICT CONSOLE -->
+      <!-- MAIN STAGE (RIGHT) -->
       <div>
-        <!-- Live Pipeline Telemetry Stepper -->
+        <!-- Compact Progress Stepper -->
         <div class="progress-card" id="progressCard">
           <div class="prog-top">
-            <span id="progMsg">INITIALIZING VARS MULTI-VIEW PIPELINE...</span>
-            <span id="progElapsed" style="color:var(--cyan-hi);">0.0s</span>
+            <span id="progMsg">Analyzing play...</span>
+            <span id="progElapsed" class="tabular" style="color:var(--cyan);">0.0s</span>
           </div>
           <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
           <div class="prog-steps">
-            <div class="pstep" id="pstep1">01 // BALL-BOX LOCK</div>
-            <div class="pstep" id="pstep2">02 // 16-D POSE CROP</div>
-            <div class="pstep" id="pstep3">03 // SWIN3D-S VARS</div>
-            <div class="pstep" id="pstep4">04 // H.264 VAR HUD</div>
+            <div class="pstep" id="pstep1">Track</div>
+            <div class="pstep" id="pstep2">Pose</div>
+            <div class="pstep" id="pstep3">Model</div>
+            <div class="pstep" id="pstep4">Video</div>
           </div>
         </div>
 
-        <!-- Official NBA Rule 12 Review Verdict Graphic -->
+        <!-- Clean Verdict Card -->
         <div class="ruling-hero" id="rulingHero">
-          <div class="hero-eyebrow">
-            <div class="hero-banner-kicker">
-              <span class="rule12-chip">SECAUCUS VARS</span>
-              <span>OFFICIAL VARS RECOMMENDATION // NBA RULE 12B</span>
-              <span id="heroMeta" style="color:var(--dim);font-weight:700;">&bull; STANDBY</span>
+          <div class="hero-top-row">
+            <div class="hero-title-group">
+              <div class="hero-call" id="heroCall" style="color:#93C5FD;">Select a clip to analyze</div>
+              <span class="grade-badge" id="reviewGradeBadge"></span>
+              <span class="live-cal-tag" id="liveCalTag">Adjusted</span>
             </div>
-            <div class="hero-badges-right">
-              <span class="live-cal-tag" id="liveCalTag">LIVE RECALIBRATED</span>
-              <span class="grade-badge" id="reviewGradeBadge">AWAITING FEED</span>
-            </div>
-          </div>
-
-          <div class="hero-main">
-            <div class="hero-verdict-left">
-              <div class="hero-call" id="heroCall" style="color:#93C5FD;">CUE REPLAY FEED TO BEGIN RULE 12 REVIEW</div>
-              <div class="hero-primary-strip" id="primaryProbBanner">
-                SELECT A TEST FEED OR DROP AN MP4 CLIP, THEN PRESS <span style="color:var(--cyan-hi);">EXECUTE VARS RULE 12 REVIEW</span>
-              </div>
-            </div>
-            <div class="hero-conf-box">
-              <div class="hero-conf-lbl" id="primaryProbLabel">PRIMARY CONFIDENCE</div>
-              <div class="hero-conf" id="heroConf">--.-%</div>
-              <div class="hero-conf-sub" id="winClassConf">3-CLASS PEAK: --.-%</div>
+            <div class="hero-summary-right">
+              <span id="primaryProbLabel" style="display:none;"></span>
+              <span class="hero-conf" id="heroConf"></span>
+              <span id="primaryProbBanner" class="tabular" style="color:var(--muted);font-size:12.5px;"></span>
             </div>
           </div>
 
           <div class="prob-bars">
             <div class="pbar-row" id="pbarRow0">
-              <span class="pbar-lbl">NO FOUL (VERTICALITY)</span>
-              <div class="pbar-track"><div class="pbar-fill" id="barNo" style="width:0%;background:var(--green-hi);"></div></div>
-              <span class="pbar-pct" id="pctNo">0.0%</span>
+              <div class="pbar-top"><span class="pbar-lbl">No Foul</span><span class="pbar-pct" id="pctNo">0%</span></div>
+              <div class="pbar-track"><div class="pbar-fill" id="barNo" style="width:0%;background:var(--green);"></div></div>
             </div>
             <div class="pbar-row" id="pbarRow1">
-              <span class="pbar-lbl">DEFENSIVE ON-BALL FOUL</span>
+              <div class="pbar-top"><span class="pbar-lbl">Defensive</span><span class="pbar-pct" id="pctDef">0%</span></div>
               <div class="pbar-track"><div class="pbar-fill" id="barDef" style="width:0%;background:var(--crimson);"></div></div>
-              <span class="pbar-pct" id="pctDef">0.0%</span>
             </div>
             <div class="pbar-row" id="pbarRow2">
-              <span class="pbar-lbl">OFFENSIVE CHARGE / PUSH-OFF</span>
+              <div class="pbar-top"><span class="pbar-lbl">Offensive</span><span class="pbar-pct" id="pctOff">0%</span></div>
               <div class="pbar-track"><div class="pbar-fill" id="barOff" style="width:0%;background:var(--amber);"></div></div>
-              <span class="pbar-pct" id="pctOff">0.0%</span>
             </div>
           </div>
 
-          <div class="vars-pills" id="heroFooter">
-            <div class="vars-pills-left">
-              <span class="vpill">KALMAN SINGLE BALL-BOX</span>
-              <span class="vpill">ZERO PLAYER-BOX CLUTTER</span>
-              <span class="vpill">5-WINDOW VARS GATED ATTENTION</span>
-            </div>
+          <!-- Hidden legacy metadata targets preserved for backward compatibility -->
+          <div style="display:none;">
+            <span id="heroMeta"></span>
+            <span id="winClassConf"></span>
+            <div id="heroFooter"></div>
           </div>
         </div>
 
-        <!-- SECAUCUS BROADCAST MONITOR DECK -->
-        <div class="monitor-deck">
-          <!-- Top Broadcast Monitor Bezel -->
-          <div class="monitor-bezel">
-            <div class="bezel-left">
-              <span class="tally-chip">
-                <span class="led-dot crimson" id="bezelTallyLed"></span>
-                <span id="bezelFeedTag">PGM // VARS</span>
-              </span>
-              <div class="smpte-box" title="Live SMPTE Broadcast Timecode (HH:MM:SS:FF at Source FPS)">
-                <span class="smpte-tc" id="bezelTimecode">TC 00:00:00:00</span>
-                <span class="smpte-sec" id="bezelSeconds">0.00s</span>
-              </div>
-              <div class="frame-box" id="bezelFrameReadout" title="Exact Source Frame Index">FRM 0000 / 0000</div>
-              <span class="fps-badge" id="bezelFpsBadge">30.00 FPS</span>
+        <!-- Video Player + Simple Transport + Timeline -->
+        <div class="player-card">
+          <div class="player-hdr">
+            <div class="player-time-info">
+              <span id="bezelSeconds">0.00s</span>
+              <span style="color:var(--dim);">&middot;</span>
+              <span id="bezelFrameReadout">Frame 0</span>
+              <span id="bezelTimecode" style="display:none;"></span>
+              <span id="bezelFpsBadge" style="display:none;"></span>
+              <span id="bezelTallyLed" style="display:none;"></span>
+              <span id="bezelFeedTag" style="display:none;"></span>
             </div>
 
-            <div class="bezel-right">
+            <div class="player-hdr-right">
               <div class="view-modes">
-                <button type="button" class="vm-btn active" id="vmHud" onclick="setViewMode('hud')">VARS BROADCAST HUD</button>
-                <button type="button" class="vm-btn" id="vmDual" onclick="setViewMode('dual')">SYNC SPLIT-SCREEN VAR</button>
-                <button type="button" class="vm-btn" id="vmSrc" onclick="setViewMode('src')">CLEAN ISOLATION FEED</button>
+                <button type="button" class="vm-btn active" id="vmHud" onclick="setViewMode('hud')">VAR Video</button>
+                <button type="button" class="vm-btn" id="vmDual" onclick="setViewMode('dual')">Side-by-Side</button>
+                <button type="button" class="vm-btn" id="vmSrc" onclick="setViewMode('src')">Original</button>
               </div>
-              <a id="downloadLink" href="#" download style="display:none;text-decoration:none;" class="t-btn">&#11015; EXPORT MP4</a>
+              <a id="downloadLink" href="#" download style="display:none;text-decoration:none;" class="t-btn">Download</a>
             </div>
           </div>
 
-          <!-- Dual-Capable Video Monitor Viewport -->
-          <div class="video-stage-pad">
-            <div class="video-grid" id="videoGrid">
-              <div class="vid-box" id="hudVidBox">
-                <span class="vid-tag" id="hudVidTag" style="display:none;">PGM 01 // VARS BALL-BOX BROADCAST HUD</span>
-                <div class="empty-stage" id="emptyStage">
-                  <div class="empty-stage-kicker">SECAUCUS MONITOR BAY // STANDBY</div>
-                  <div style="font-size:13px;color:var(--text-sec);">
-                    Select any <b>Secaucus Test Feed</b> on the left rack or drop a basketball video clip, then press <b>EXECUTE VARS RULE 12 REVIEW</b>.
-                  </div>
+          <div class="video-grid" id="videoGrid">
+            <div class="vid-box" id="hudVidBox">
+              <span class="vid-tag" id="hudVidTag" style="display:none;">VAR Overlay</span>
+              <div class="empty-stage" id="emptyStage">
+                Pick a recommended clip on the left, then click <b>Analyze Play</b> (or double-click any clip).
+              </div>
+              <video id="outVideo" controls playsinline preload="metadata" style="display:none;"></video>
+            </div>
+            <div class="vid-box" id="srcVidBox" style="display:none;">
+              <span class="vid-tag">Original</span>
+              <video id="srcVideo" controls playsinline preload="metadata" muted></video>
+            </div>
+          </div>
+
+          <div class="transport-bar" id="transportBar">
+            <div class="t-group">
+              <button type="button" class="t-btn" onclick="stepFrames(-5)">-5f</button>
+              <button type="button" class="t-btn" onclick="stepFrames(-1)">-1f</button>
+              <button type="button" class="t-btn play-toggle" onclick="togglePlayPause()" id="playPauseBtn">&#9654; Play</button>
+              <button type="button" class="t-btn" onclick="stepFrames(1)">+1f</button>
+              <button type="button" class="t-btn" onclick="stepFrames(5)">+5f</button>
+            </div>
+
+            <div class="t-group">
+              <button type="button" class="t-btn rate-btn" onclick="setPlaybackRate(0.25, this)">0.25x</button>
+              <button type="button" class="t-btn rate-btn" onclick="setPlaybackRate(0.5, this)">0.5x</button>
+              <button type="button" class="t-btn rate-btn active" onclick="setPlaybackRate(1.0, this)">1x</button>
+            </div>
+
+            <div class="t-group">
+              <span id="timeReadout" style="display:none;"></span>
+              <button type="button" class="t-btn whistle-btn" id="jumpWhistleBtn" onclick="jumpToWhistle()">
+                Jump to Whistle
+              </button>
+              <div class="keys-help">
+                <span class="keys-badge">? Keys</span>
+                <div class="keys-popover">
+                  Space: Play &middot; &larr;/&rarr;: &plusmn;1f &middot; Shift+&larr;/&rarr;: &plusmn;5f &middot; W: Whistle &middot; F/C: Mark
                 </div>
-                <video id="outVideo" controls playsinline preload="metadata" style="display:none;"></video>
-              </div>
-              <div class="vid-box" id="srcVidBox" style="display:none;">
-                <span class="vid-tag iso">ISO 02 // CLEAN ISOLATION FEED</span>
-                <video id="srcVideo" controls playsinline preload="metadata" muted></video>
               </div>
             </div>
           </div>
 
-          <!-- Broadcast Jog / Shuttle Transport Bar + On-Screen Hotkey Legend -->
-          <div class="transport-deck">
-            <div class="transport-bar" id="transportBar">
-              <div class="t-group">
-                <button type="button" class="t-btn" onclick="stepFrames(-10)" title="Step Back 10 Frames">-10F</button>
-                <button type="button" class="t-btn" onclick="stepFrames(-5)" title="Step Back 5 Frames (Shift+Left)">-5F</button>
-                <button type="button" class="t-btn" onclick="stepFrames(-1)" title="Step Back 1 Frame (Left)">-1F</button>
-                <button type="button" class="t-btn play-toggle" onclick="togglePlayPause()" id="playPauseBtn">&#9654; PLAY / PAUSE</button>
-                <button type="button" class="t-btn" onclick="stepFrames(1)" title="Step Forward 1 Frame (Right)">+1F</button>
-                <button type="button" class="t-btn" onclick="stepFrames(5)" title="Step Forward 5 Frames (Shift+Right)">+5F</button>
-                <button type="button" class="t-btn" onclick="stepFrames(10)" title="Step Forward 10 Frames">+10F</button>
-              </div>
-
-              <div class="t-group">
-                <button type="button" class="t-btn rate-btn" onclick="setPlaybackRate(0.25, this)">0.25x SUPER-SLO</button>
-                <button type="button" class="t-btn rate-btn" onclick="setPlaybackRate(0.5, this)">0.50x REPLAY</button>
-                <button type="button" class="t-btn rate-btn active" onclick="setPlaybackRate(1.0, this)">1.00x LIVE</button>
-              </div>
-
-              <div class="t-group">
-                <span class="time-readout" id="timeReadout" style="display:none;">0.00s / 0.00s</span>
-                <button type="button" class="t-btn whistle-btn" id="jumpWhistleBtn" onclick="jumpToWhistle()">
-                  &#9889; JUMP TO WHISTLE IMPACT
-                </button>
-              </div>
-            </div>
-
-            <div class="hotkey-strip">
-              <div class="hk-items">
-                <span class="hk-item"><kbd>SPACE</kbd> Play/Pause</span>
-                <span class="hk-item"><kbd>&larr;</kbd><kbd>&rarr;</kbd> &plusmn;1F</span>
-                <span class="hk-item"><kbd>SHIFT</kbd>+<kbd>&larr;</kbd><kbd>&rarr;</kbd> &plusmn;5F</span>
-                <span class="hk-item"><kbd>W</kbd> Jump to Whistle</span>
-                <span class="hk-item"><kbd>F</kbd> Pin Foul Impact</span>
-                <span class="hk-item"><kbd>C</kbd> Pin Clean Guarding</span>
-              </div>
-              <span style="color:var(--dim);">JOG / SHUTTLE ACTIVE</span>
-            </div>
+          <!-- Compact Camera Angle Pills -->
+          <div class="cam-pills-row" id="camMatrixWrap">
+            <span class="cam-row-lbl">Camera Angles</span>
+            <div class="cam-matrix-grid" id="camMatrixGrid"></div>
           </div>
 
-          <!-- Multi-Angle VARS Camera Matrix Strip (CAM 01 .. CAM 05) -->
-          <div class="cam-matrix-wrap" id="camMatrixWrap">
-            <div class="cam-matrix-hdr">
-              <span>SONY HAWK-EYE // 5-ANGLE VARS ATTENTION MATRIX (CAM 01 &ndash; CAM 05)</span>
-              <span id="camMatrixHint" style="color:var(--cyan-hi);">CLICK ANY CAM TILE TO CUE EXACT FRAME</span>
-            </div>
-            <div class="cam-matrix-grid" id="camMatrixGrid">
-              <!-- Populated dynamically by renderCameraMatrix() -->
-            </div>
-          </div>
-
-          <!-- Frame-by-Frame Scrubber & Pinning Deck -->
-          <div class="frame-scrub-bar" id="frameScrubberBar" style="display:none;">
-            <div class="fs-hdr">
-              <div class="fs-title">
-                <span>FRAME-ACCURATE WHISTLE &amp; LEGAL GUARDING SCRUBBER</span>
-                <span class="fs-readout" id="frameSliderReadout">FRM 0000 / 0000 (0.00s)</span>
-              </div>
-              <div class="t-group">
-                <button type="button" class="t-btn" style="padding:4px 8px;font-size:10px;" onclick="stepFrames(-1)">-1F</button>
-                <button type="button" class="t-btn" style="padding:4px 8px;font-size:10px;" onclick="stepFrames(1)">+1F</button>
-                <button type="button" class="pin-btn-foul" onclick="pinFoulAtPlayhead()">&#9679; PIN FOUL [F]</button>
-                <button type="button" class="pin-btn-nofoul" onclick="pinNoFoulAtPlayhead()">&#9679; PIN CLEAN [C]</button>
-              </div>
-            </div>
+          <!-- Hidden middle HTML slider preserved in DOM for JS state sync -->
+          <div id="frameScrubberBar">
+            <span id="frameSliderReadout"></span>
             <input type="range" id="frameSlider" min="0" max="150" step="1" value="0" oninput="onFrameSliderScrub(this.value)" />
-            <div class="pin-chips-wrap" id="pinChipsStage"></div>
+            <div id="pinChipsStage"></div>
           </div>
 
-          <!-- Multi-Track Hawk-Eye Telemetry Oscilloscope -->
+          <!-- Single Clean Canvas Timeline -->
           <div class="timeline-wrap" id="timelineWrap">
             <div class="tl-hdr">
-              <span style="font-weight:800;color:#E2E8F0;">HAWK-EYE TELEMETRY OSCILLOSCOPE // CLICK OR DRAG TO SCRUB</span>
+              <span style="font-weight:600;color:var(--text-sec);">Contact &amp; Whistle Timeline</span>
               <div class="tl-legend">
-                <span class="leg-item"><span class="leg-swatch" style="background:#F59E0B;"></span>CONTACT PROXIMITY</span>
-                <span class="leg-item"><span class="leg-swatch" style="background:#F43F5E;"></span>WHISTLE IMPACT SIGNAL</span>
-                <span class="leg-item"><span class="leg-swatch" style="background:#06B6D4;"></span>CLOSING / SPEED ENERGY</span>
-                <span class="leg-item"><span class="leg-swatch" style="background:#94A3B8;"></span>CAM CUT</span>
-                <span class="leg-item"><span class="leg-swatch" style="background:#22C55E;"></span>CLEAN PIN</span>
+                <span class="leg-item"><span class="leg-dot" style="background:#F59E0B;"></span>Contact</span>
+                <span class="leg-item"><span class="leg-dot" style="background:#F43F5E;"></span>Whistle</span>
+                <span class="leg-item"><span class="leg-dot" style="background:#38BDF8;"></span>Speed</span>
               </div>
             </div>
-            <canvas id="timelineCanvas" width="940" height="112"></canvas>
+            <canvas id="timelineCanvas" width="920" height="82"></canvas>
           </div>
         </div>
 
-        <!-- 4 Broadcast KPI Telemetry Cards -->
-        <div class="kpi-grid">
-          <div class="kpi-tile">
-            <div class="kpi-lbl">WHISTLE IMPACT TIMECODE</div>
-            <div class="kpi-val" id="kpiWhistle">--.--s</div>
-            <div class="kpi-sub" id="kpiWhistleSub">Peak impact localization</div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-lbl">IN-BOX CONTACT INDEX</div>
-            <div class="kpi-val" id="kpiContact">--.--</div>
-            <div class="kpi-sub" id="kpiBodies">Bodies inside Ball-Box</div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-lbl">BALL-BOX LOCK RATE</div>
-            <div class="kpi-val" id="kpiLock">--%</div>
-            <div class="kpi-sub" id="kpiBoxSide">RTS Kalman + Occlusion Bridge</div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-lbl">REVIEW PIPELINE LATENCY</div>
-            <div class="kpi-val" id="kpiLatency">--.--s</div>
-            <div class="kpi-sub" id="kpiWindows">VARS multi-angle evaluation</div>
-          </div>
-        </div>
+        <!-- Quiet Collapsed Bottom Drawer: Session History & Technical JSON -->
+        <details class="drawer-card" style="margin-top:12px;">
+          <summary>Session History &amp; Technical JSON</summary>
+          <div class="drawer-body">
+            <div id="historyCard" style="display:none;margin-bottom:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Recent Plays</span>
+                <span class="badge-mini" id="historyCount">0</span>
+              </div>
+              <div class="pin-chips-wrap" id="historyChips"></div>
+            </div>
 
-        <!-- Session Review Tape Log -->
-        <div class="card" id="historyCard" style="display:none;margin-top:12px;">
-          <div class="card-hdr" style="margin-bottom:6px;">
-            <h2 class="sec-title">SESSION REPLAY LOG // RECENT REVIEWS</h2>
-            <span class="badge-mini" id="historyCount">0 PLAYS</span>
-          </div>
-          <div class="sample-chips" id="historyChips"></div>
-        </div>
+            <div class="kpi-grid">
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Whistle</div>
+                <div class="kpi-val" id="kpiWhistle">--</div>
+                <div class="kpi-sub" id="kpiWhistleSub">Frame --</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Contact</div>
+                <div class="kpi-val" id="kpiContact">--</div>
+                <div class="kpi-sub" id="kpiBodies">--</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Ball Lock</div>
+                <div class="kpi-val" id="kpiLock">--</div>
+                <div class="kpi-sub" id="kpiBoxSide">--</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Latency</div>
+                <div class="kpi-val" id="kpiLatency">--</div>
+                <div class="kpi-sub" id="kpiWindows">--</div>
+              </div>
+            </div>
 
-        <!-- Collapsible Raw JSON Telemetry Drawer -->
-        <details class="telem-drawer" id="telemDrawer" style="display:none;">
-          <summary>INSPECT RAW SECAUCUS RULE 12 &amp; 16-D KINEMATIC TELEMETRY JSON</summary>
-          <pre class="code-box" id="jsonOut"></pre>
+            <div id="telemDrawer" style="display:none;">
+              <pre class="code-box" id="jsonOut"></pre>
+            </div>
+          </div>
         </details>
       </div>
     </div>
   </section>
 
-  <!-- ================= TAB 02: OFFICIAL FINE-TUNE & CALIBRATION LAB ================= -->
+  <!-- ================= TAB 2: FINE-TUNE MODEL ================= -->
   <section id="tab-tune" class="tab-pane">
     <div class="studio-grid">
       <div>
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">LAB 01 // ACTION-TUBE CORPUS &amp; OVERRIDES</h2>
-            <button type="button" class="mini-btn" style="flex:0;padding:3px 9px;" onclick="refreshStatus()">SYNC CORPUS</button>
+            <h2 class="sec-title">Dataset</h2>
+            <button type="button" class="mini-btn" style="padding:3px 9px;" onclick="refreshStatus()">Refresh</button>
           </div>
 
-          <div class="corpus-split-grid">
-            <div class="corpus-box">
-              <div class="corpus-k">NBA BASE TUBES</div>
-              <div class="corpus-v" id="cntRealBase" style="color:var(--cyan-hi);">0</div>
-              <div style="font-size:10px;color:var(--dim);font-family:var(--mono);">L2-SP ANCHOR CORPUS</div>
+          <div class="stat-boxes">
+            <div class="stat-box">
+              <div class="stat-k">Base Clips</div>
+              <div class="stat-v" id="cntRealBase" style="color:var(--cyan);">0</div>
             </div>
-            <div class="corpus-box override">
-              <div class="corpus-k">OFFICIAL OVERRIDE TUBES</div>
-              <div class="corpus-v" id="cntUserTubes" style="color:var(--amber);">0</div>
-              <div style="font-size:10px;color:#FDE68A;font-family:var(--mono);">2.5&times; HITL PRIORITY WEIGHT</div>
+            <div class="stat-box">
+              <div class="stat-k">Saved Overrides</div>
+              <div class="stat-v" id="cntUserTubes" style="color:var(--amber);">0</div>
             </div>
           </div>
 
           <div class="row3" style="text-align:center;">
-            <div style="background:var(--deck);padding:8px;border-radius:6px;border:1px solid var(--border-hi);">
-              <div style="font-size:9.5px;color:var(--muted);font-family:var(--mono);font-weight:800;">NO FOUL</div>
-              <div id="cntNo" class="tabular" style="font-size:17px;font-weight:900;color:var(--green-hi);">0</div>
+            <div class="stat-box" style="padding:7px;">
+              <div class="stat-k">No Foul</div>
+              <div id="cntNo" class="tabular" style="font-size:16px;font-weight:700;color:var(--green);">0</div>
             </div>
-            <div style="background:var(--deck);padding:8px;border-radius:6px;border:1px solid var(--border-hi);">
-              <div style="font-size:9.5px;color:var(--muted);font-family:var(--mono);font-weight:800;">DEF FOUL</div>
-              <div id="cntDef" class="tabular" style="font-size:17px;font-weight:900;color:var(--crimson);">0</div>
+            <div class="stat-box" style="padding:7px;">
+              <div class="stat-k">Defensive</div>
+              <div id="cntDef" class="tabular" style="font-size:16px;font-weight:700;color:var(--crimson);">0</div>
             </div>
-            <div style="background:var(--deck);padding:8px;border-radius:6px;border:1px solid var(--border-hi);">
-              <div style="font-size:9.5px;color:var(--muted);font-family:var(--mono);font-weight:800;">OFF CHARGE</div>
-              <div id="cntOff" class="tabular" style="font-size:17px;font-weight:900;color:var(--amber);">0</div>
+            <div class="stat-box" style="padding:7px;">
+              <div class="stat-k">Offensive</div>
+              <div id="cntOff" class="tabular" style="font-size:16px;font-weight:700;color:var(--amber);">0</div>
             </div>
           </div>
 
           <div class="dist-bar">
-            <div id="distNo" style="width:33.3%;background:var(--green-hi);"></div>
+            <div id="distNo" style="width:33.3%;background:var(--green);"></div>
             <div id="distDef" style="width:33.3%;background:var(--crimson);"></div>
             <div id="distOff" style="width:33.4%;background:var(--amber);"></div>
           </div>
 
-          <div class="tabular" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:11px;color:var(--muted);margin-bottom:10px;">
-            <span>ACTIVE CORPUS: <b id="cntTotal" style="color:#FFF;">0</b> TUBES (<span id="cntUniquePlays">0</span> PLAYS)</span>
-            <span style="color:var(--cyan-hi);">16-FRAME &times; 16-D POSE</span>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+            Total: <b id="cntTotal" style="color:#FFF;">0</b> tubes (<span id="cntUniquePlays">0</span> plays)
           </div>
 
-          <!-- Pinned Frame Review Queue Mirror -->
-          <div style="padding:9px 10px;border-radius:6px;background:var(--deck);border:1px solid var(--border-hi);margin-bottom:9px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-              <span style="font-family:var(--mono);font-size:10px;font-weight:800;letter-spacing:0.07em;color:#E2E8F0;">ACTIVE CONSOLE PINNED FRAMES</span>
-              <button type="button" class="mini-btn" style="flex:0;padding:2px 7px;" onclick="switchTab('review')">RETURN TO CONSOLE</button>
-            </div>
-            <div class="pin-chips-wrap" id="pinChipsTuneLab">
-              <span class="pin-chip pin-chip-muted">NO UNCOMMITTED FRAME PINS IN CONSOLE</span>
-            </div>
-          </div>
+          <div class="pin-chips-wrap" id="pinChipsTuneLab" style="margin-bottom:10px;display:none;"></div>
 
-          <div style="padding:10px;border-radius:6px;background:var(--deck);border:1px solid var(--border-hi);margin-bottom:8px;">
-            <div style="font-family:var(--mono);font-size:10.5px;font-weight:800;color:#E0F2FE;margin-bottom:4px;">
-              REAL NBA BASE CORPUS EXPANDER (ANTI-OVERFIT ANCHOR)
-            </div>
-            <div style="font-size:11px;color:var(--muted);margin-bottom:7px;">
-              Extracts balanced 3-class NBA action tubes from <code>onball_plays.csv</code> + <code>data/raw/</code> to anchor L2-SP Stage-3/4 updates while prioritizing Official Override tubes (2.5&times;).
-            </div>
-            <div class="row2" style="align-items:center;">
-              <select id="baseTargetClips">
-                <option value="240">240 Real NBA Clips (Fast)</option>
-                <option value="360" selected>360 Real NBA Clips (Balanced)</option>
-                <option value="600">600 Real NBA Clips (Full)</option>
-              </select>
-              <button type="button" class="btn-secondary" id="buildBaseBtn" onclick="buildBaseDataset()">&#128229; EXPAND BASE</button>
-            </div>
-            <div id="baseBuildStatus" class="tabular" style="display:none;font-size:11px;color:var(--cyan-hi);margin-top:7px;"></div>
+          <div class="row2" style="align-items:center;">
+            <select id="baseTargetClips">
+              <option value="240">240 NBA Clips</option>
+              <option value="360" selected>360 NBA Clips</option>
+              <option value="600">600 NBA Clips</option>
+            </select>
+            <button type="button" class="btn-secondary" id="buildBaseBtn" onclick="buildBaseDataset()">Expand Dataset</button>
           </div>
-
-          <button type="button" class="mini-btn" style="width:100%;padding:5px 8px;color:var(--muted);" onclick="seedDemoTubes()">OFFLINE DIAGNOSTIC: SEED 24 SYNTHETIC TUBES</button>
+          <div id="baseBuildStatus" style="display:none;font-size:11.5px;color:var(--cyan);margin-top:6px;"></div>
         </div>
 
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">LAB 02 // L2-SP STAGE-3/4 HYPERPARAMETERS</h2>
-          </div>
-          <label>Checkpoint Anchor Initialization</label>
-          <select id="tuneInit">
-            <option value="warm" selected>L2-SP Warm-Start from Active Checkpoint in weights/</option>
-            <option value="fresh">Fresh Kinetics-400 Pretrained Backbone</option>
-          </select>
-
-          <div class="row2">
-            <div>
-              <label>3D Spatiotemporal Backbone</label>
-              <select id="tuneArch">
-                <option value="swin3d_s" selected>Swin3D-S (49.8M)</option>
-                <option value="r2plus1d_18">R(2+1)D-18 (31.5M)</option>
-              </select>
-            </div>
-            <div>
-              <label>Stage-3 / Stage-4 Scope</label>
-              <select id="tuneMode">
-                <option value="frozen_cached" selected>Stage-3 Cached Head + Pose (~5s)</option>
-                <option value="partial_finetune">Stage-4 Partial Swin3D + Head</option>
-                <option value="full_finetune">Full End-to-End 3D Backbone</option>
-              </select>
-            </div>
+            <h2 class="sec-title">Train Model</h2>
           </div>
 
           <div class="row2">
             <div><label>Epochs</label><input type="number" id="tuneEpochs" value="14" min="1" max="50" /></div>
-            <div><label>Learning Rate</label><input type="number" id="tuneLr" value="0.00028" step="0.00002" /></div>
+            <div><label>Save Name</label><input type="text" id="tuneSaveName" value="tuned_ai_ref.pt" /></div>
           </div>
-          <div class="row2">
-            <div><label>Focal Loss Gamma</label><input type="number" id="tuneGamma" value="1.35" min="0.5" max="3.5" step="0.05" /></div>
-            <div><label>Classifier Dropout</label><input type="number" id="tuneDropout" value="0.40" min="0.05" max="0.65" step="0.05" /></div>
-          </div>
-          <label>Target Checkpoint Filename (weights/)</label>
-          <input type="text" id="tuneSaveName" value="tuned_ai_ref.pt" />
 
           <div style="margin-top:12px;">
             <button type="button" class="btn-primary" id="tuneBtn" onclick="startModelTuning()">
-              <span>&#9889; EXECUTE L2-SP FINE-TUNING &amp; HOT-RELOAD</span>
+              <span>Train Model</span>
             </button>
           </div>
+
+          <details class="drawer-card" style="margin-top:12px;padding:9px 12px;background:var(--surface);">
+            <summary style="font-size:12px;">Advanced Training Options</summary>
+            <div class="drawer-body">
+              <label>Initialization</label>
+              <select id="tuneInit">
+                <option value="warm" selected>Warm-Start from Current Model</option>
+                <option value="fresh">Fresh Pretrained Backbone</option>
+              </select>
+
+              <div class="row2">
+                <div>
+                  <label>Backbone</label>
+                  <select id="tuneArch">
+                    <option value="swin3d_s" selected>Swin3D-S</option>
+                    <option value="r2plus1d_18">R(2+1)D-18</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Mode</label>
+                  <select id="tuneMode">
+                    <option value="frozen_cached" selected>Fast Head (~5s)</option>
+                    <option value="partial_finetune">Partial 3D</option>
+                    <option value="full_finetune">Full 3D</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="row3">
+                <div><label>LR</label><input type="number" id="tuneLr" value="0.00028" step="0.00002" /></div>
+                <div><label>Gamma</label><input type="number" id="tuneGamma" value="1.35" min="0.5" max="3.5" step="0.05" /></div>
+                <div><label>Dropout</label><input type="number" id="tuneDropout" value="0.40" min="0.05" max="0.65" step="0.05" /></div>
+              </div>
+
+              <button type="button" class="mini-btn" style="width:100%;margin-top:10px;" onclick="seedDemoTubes()">Seed 24 Synthetic Tubes</button>
+            </div>
+          </details>
         </div>
       </div>
 
-      <!-- RIGHT CONVERGENCE & VALIDATION TERMINAL -->
+      <!-- RIGHT TRAINING RESULTS -->
       <div>
         <div class="card">
           <div class="card-hdr">
-            <h2 class="sec-title">SECAUCUS VALIDATION &amp; CONVERGENCE TELEMETRY</h2>
-            <span class="badge-mini" id="tuneEpochBadge">STANDBY</span>
+            <h2 class="sec-title">Training Progress</h2>
+            <span class="badge-mini" id="tuneEpochBadge">Idle</span>
           </div>
-          <div id="tuneStatus" class="tabular" style="font-size:12px;color:var(--text-sec);padding:10px 12px;border-radius:6px;background:var(--deck);border:1px solid var(--border-hi);">
-            Configure L2-SP Stage-3/4 parameters on the left and press <b>EXECUTE L2-SP FINE-TUNING</b>. Calibrated weights hot-reload directly into Console [01].
+          <div id="tuneStatus" style="font-size:12.5px;color:var(--text-sec);padding:9px 12px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
+            Ready to train. Saved models load automatically into Play Review.
           </div>
           <div class="prog-track" style="margin-top:9px;"><div class="prog-fill" id="tuneProgFill" style="width:0%;"></div></div>
 
-          <!-- 4 Validation Metric Summary Cards -->
           <div class="val-metrics-grid">
-            <div class="val-m-card">
-              <div class="val-m-lbl">VAL ACCURACY</div>
-              <div class="val-m-num" id="tuneMetricAcc" style="color:var(--green-hi);">--.-%</div>
+            <div class="kpi-tile">
+              <div class="kpi-lbl">Accuracy</div>
+              <div class="kpi-val" id="tuneMetricAcc" style="color:var(--green);">--</div>
             </div>
-            <div class="val-m-card">
-              <div class="val-m-lbl">VAL MACRO-F1</div>
-              <div class="val-m-num" id="tuneMetricF1" style="color:var(--cyan-hi);">-.---</div>
+            <div class="kpi-tile">
+              <div class="kpi-lbl">Macro F1</div>
+              <div class="kpi-val" id="tuneMetricF1" style="color:var(--cyan);">--</div>
             </div>
-            <div class="val-m-card">
-              <div class="val-m-lbl">BALANCED ACC</div>
-              <div class="val-m-num" id="tuneMetricBal" style="color:#C084FC;">--.-%</div>
+            <div class="kpi-tile">
+              <div class="kpi-lbl">Balanced Acc</div>
+              <div class="kpi-val" id="tuneMetricBal" style="color:#C084FC;">--</div>
             </div>
-            <div class="val-m-card">
-              <div class="val-m-lbl">CALIBRATED T*</div>
-              <div class="val-m-num" id="tuneMetricTemp" style="color:var(--amber);">1.000</div>
+            <div class="kpi-tile">
+              <div class="kpi-lbl">Temp T*</div>
+              <div class="kpi-val" id="tuneMetricTemp" style="color:var(--amber);">1.00</div>
             </div>
           </div>
 
           <div class="charts-row">
             <div class="chart-box">
-              <div class="chart-title">CLASS-BALANCED FOCAL + WHISTLE LOSS (TRAIN VS VAL)</div>
-              <canvas id="lossCanvas" class="train-canvas" width="460" height="168"></canvas>
+              <div class="chart-title">Loss</div>
+              <canvas id="lossCanvas" class="train-canvas" width="440" height="160"></canvas>
             </div>
             <div class="chart-box">
-              <div class="chart-title">VALIDATION MACRO-F1 &amp; BALANCED ACCURACY</div>
-              <canvas id="f1Canvas" class="train-canvas" width="460" height="168"></canvas>
+              <div class="chart-title">Validation F1 &amp; Accuracy</div>
+              <canvas id="f1Canvas" class="train-canvas" width="440" height="160"></canvas>
             </div>
           </div>
 
           <div class="row2" style="margin-top:12px;align-items:start;">
             <div class="chart-box">
-              <div class="chart-title">3-CLASS RULE 12 VALIDATION CONFUSION MATRIX</div>
-              <div id="cmContainer" style="font-size:11.5px;color:var(--muted);padding:14px 4px;text-align:center;font-family:var(--mono);">
-                CONFUSION MATRIX POPULATES UPON EPOCH 01 COMPLETION
+              <div class="chart-title">Confusion Matrix</div>
+              <div id="cmContainer" style="font-size:12px;color:var(--muted);padding:14px 4px;text-align:center;">
+                Appears after epoch 1
               </div>
             </div>
             <div class="chart-box">
-              <div class="chart-title">INSTALLED CHECKPOINT REGISTRY (weights/)</div>
+              <div class="chart-title">Saved Models</div>
               <div class="ckpt-list" id="ckptTable"></div>
             </div>
           </div>
 
-          <details class="telem-drawer" id="tuneJsonDrawer" style="display:none;margin-top:12px;">
-            <summary>INSPECT FULL TRAINING &amp; CALIBRATION METRICS JSON</summary>
+          <details class="drawer-card" id="tuneJsonDrawer" style="display:none;margin-top:12px;background:var(--surface);">
+            <summary style="font-size:12px;">Raw Training JSON</summary>
             <pre class="code-box" id="tuneJson"></pre>
           </details>
         </div>
@@ -2883,17 +2586,19 @@ _LOCAL_STUDIO_HTML = r"""<!DOCTYPE html>
 <script>
 const CLASS_COLORS = { 0: '#22C55E', 1: '#F43F5E', 2: '#F59E0B' };
 const CLASS_CALLS = {
-  0: 'NO FOUL — LEGAL VERTICALITY',
-  1: 'DEFENSIVE ON-BALL FOUL',
-  2: 'OFFENSIVE CHARGE / PUSH-OFF'
+  0: 'No Foul',
+  1: 'Defensive Foul',
+  2: 'Offensive Foul'
 };
 const CLASS_SHORT_CALLS = {
-  0: 'NO FOUL (VERTICALITY)',
-  1: 'DEFENSIVE FOUL',
-  2: 'OFFENSIVE CHARGE / PUSH-OFF'
+  0: 'No Foul',
+  1: 'Defensive Foul',
+  2: 'Offensive Foul'
 };
 
 let currentSource = { mode: null, file: null, clipId: null, sampleKey: null, label: '', localObjectUrl: null };
+let allSamplesCache = [];
+let activeClipFilter = 'all';
 let currentRuling = null;
 let currentCameraViews = [];
 let renderedSettingsSig = '';
@@ -2956,8 +2661,10 @@ function previewSourceUrl(url) {
   const srcVid = document.getElementById('srcVideo');
   srcVid.src = url;
   srcVid.onloadedmetadata = () => {
+    const durBadge = document.getElementById('clipDurBadge');
     if (isFinite(srcVid.duration) && srcVid.duration > 0) {
-      document.getElementById('clipDurBadge').innerText = `DUR ${srcVid.duration.toFixed(2)}s`;
+      durBadge.innerText = `${srcVid.duration.toFixed(1)}s`;
+      durBadge.style.display = 'inline-block';
     }
     syncFrameSliderBounds();
     updateTransportReadout();
@@ -2965,8 +2672,7 @@ function previewSourceUrl(url) {
   };
   if (!currentRuling) {
     setViewMode('src');
-    document.getElementById('frameScrubberBar').style.display = 'block';
-    document.getElementById('jumpWhistleBtn').innerHTML = '&#9889; JUMP TO WHISTLE IMPACT';
+    document.getElementById('jumpWhistleBtn').innerText = 'Jump to Whistle';
     renderCameraMatrix();
     drawTimeline();
   }
@@ -3001,7 +2707,7 @@ function onFileSelected(file) {
     label: file.name,
     localObjectUrl: objUrl
   };
-  document.querySelectorAll('#sampleChips .chip').forEach(c => c.classList.remove('selected'));
+  document.querySelectorAll('#sampleChips .clip-card').forEach(c => c.classList.remove('selected'));
   const mb = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
   updateActiveClipBar(file.name, mb);
   previewSourceUrl(objUrl);
@@ -3012,23 +2718,81 @@ function selectSampleClip(sample, chipEl) {
   currentRuling = null;
   currentCameraViews = [];
   resetPinnedFrames();
+  const displayTitle = sample.title || sample.label || sample.filename;
   currentSource = {
     mode: 'sample',
     file: null,
     clipId: null,
     sampleKey: sample.key,
-    label: sample.filename,
+    label: displayTitle,
     localObjectUrl: null
   };
-  document.querySelectorAll('#sampleChips .chip').forEach(c => c.classList.remove('selected'));
+  document.querySelectorAll('#sampleChips .clip-card').forEach(c => c.classList.remove('selected'));
   if (chipEl) chipEl.classList.add('selected');
-  updateActiveClipBar(sample.filename, `${sample.category.toUpperCase()} • ${sample.size_mb} MB`);
+  document.getElementById('activeClipBar').classList.remove('show');
   previewSourceUrl(sample.url);
+}
+
+function setClipFilter(filterVal, btnEl) {
+  activeClipFilter = String(filterVal);
+  document.querySelectorAll('#clipFilterBar .flt-btn').forEach(b => b.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  renderSampleClipsList();
+}
+
+function renderSampleClipsList() {
+  const sampleWrap = document.getElementById('sampleChips');
+  if (!sampleWrap) return;
+
+  const counts = { all: allSamplesCache.length, '0': 0, '1': 0, '2': 0 };
+  allSamplesCache.forEach(sp => {
+    if (sp.class_id === 0 || sp.class_id === 1 || sp.class_id === 2) {
+      counts[String(sp.class_id)] += 1;
+    }
+  });
+  const fltLabels = { all: 'All', '0': 'No Foul', '1': 'Def Foul', '2': 'Off Foul' };
+  document.querySelectorAll('#clipFilterBar .flt-btn').forEach(b => {
+    const f = b.dataset.filter || 'all';
+    const c = counts[f] ?? 0;
+    b.innerText = c > 0 ? `${fltLabels[f]} (${c})` : fltLabels[f];
+  });
+
+  const filtered = activeClipFilter === 'all'
+    ? allSamplesCache
+    : allSamplesCache.filter(sp => String(sp.class_id) === activeClipFilter);
+
+  if (!filtered.length) {
+    sampleWrap.innerHTML = '<span style="font-size:12px;color:var(--muted);padding:6px;">No clips in this filter.</span>';
+    return;
+  }
+
+  sampleWrap.innerHTML = '';
+  filtered.forEach(sp => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'clip-card' + (currentSource.sampleKey === sp.key ? ' selected' : '');
+    btn.dataset.sampleKey = sp.key;
+    const title = sp.title || sp.label || sp.filename;
+    const cTag = sp.class_tag || 'Demo';
+    const cCls = (sp.class_id === 0 || sp.class_id === 1 || sp.class_id === 2) ? `ctag-${sp.class_id}` : 'ctag-demo';
+    const sTag = (sp.source_tag && sp.source_tag !== 'Demo') ? `<span class="stag">${sp.source_tag}</span>` : '';
+    btn.innerHTML =
+      `<span class="clip-card-title">${title}</span>` +
+      `<span class="clip-card-tags">${sTag}<span class="ctag ${cCls}">${cTag}</span></span>`;
+    const resTag = (sp.resolution && sp.resolution !== 'unknown') ? `${sp.resolution} · ` : '';
+    btn.title = `${title} (${resTag}${sp.filename}) — Click to preview, double-click to analyze`;
+    btn.onclick = () => selectSampleClip(sp, btn);
+    btn.ondblclick = () => {
+      selectSampleClip(sp, btn);
+      triggerEvaluation(false);
+    };
+    sampleWrap.appendChild(btn);
+  });
 }
 
 async function fetchNbaDemoClip() {
   const btn = document.getElementById('fetchDemoBtn');
-  btn.disabled = true; btn.innerText = 'FETCHING...';
+  btn.disabled = true; btn.innerText = 'Fetching...';
   try {
     const r = await fetch('/api/fetch_demo_clip', { method: 'POST' });
     const d = await r.json();
@@ -3038,7 +2802,7 @@ async function fetchNbaDemoClip() {
       selectSampleClip(d.sample, chip);
     }
   } catch (e) {}
-  btn.disabled = false; btn.innerText = '+ FETCH NBA FEED';
+  btn.disabled = false; btn.innerText = '+ Fetch Clip';
 }
 
 function getActivePlayer() {
@@ -3106,23 +2870,9 @@ function updateBezelTelemetry() {
 
   document.getElementById('bezelTimecode').innerText = smpte.tc;
   document.getElementById('bezelSeconds').innerText = smpte.secStr;
-  document.getElementById('bezelFrameReadout').innerText = `FRM ${padDigits(curF, 4)} / ${padDigits(maxF, 4)}`;
-  document.getElementById('bezelFpsBadge').innerText = `${ctx.fps.toFixed(2)} FPS`;
+  document.getElementById('bezelFrameReadout').innerText = `Frame ${curF}`;
+  document.getElementById('bezelFpsBadge').innerText = `${ctx.fps.toFixed(1)} fps`;
 
-  const feedTag = document.getElementById('bezelFeedTag');
-  const led = document.getElementById('bezelTallyLed');
-  if (currentViewMode === 'dual') {
-    feedTag.innerText = 'PGM+ISO // SYNC';
-    led.className = 'led-dot cyan';
-  } else if (currentViewMode === 'src') {
-    feedTag.innerText = 'ISO // CLEAN';
-    led.className = 'led-dot amber';
-  } else {
-    feedTag.innerText = 'PGM // VARS';
-    led.className = currentRuling ? 'led-dot crimson' : 'led-dot';
-  }
-
-  // Highlight active camera matrix tile near current playhead
   if (currentCameraViews.length) {
     let bestIdx = -1;
     let bestDist = Infinity;
@@ -3133,7 +2883,7 @@ function updateBezelTelemetry() {
         bestIdx = idx;
       }
     });
-    document.querySelectorAll('#camMatrixGrid .cam-tile').forEach((el, idx) => {
+    document.querySelectorAll('#camMatrixGrid .cam-pill').forEach((el, idx) => {
       el.classList.toggle('active-cue', idx === bestIdx);
     });
   }
@@ -3220,32 +2970,32 @@ function renderPinChips() {
   if (pinnedFoulFrame !== null) {
     const sec = (pinnedFoulFrame / ctx.fps).toFixed(2);
     chips.push(
-      `<span class="pin-chip pin-chip-foul">&#9679; FOUL PIN @ FRM ${padDigits(pinnedFoulFrame, 4)} (${sec}s)` +
-      `<button type="button" class="pin-act" title="Cue frame" onclick="seekToSourceFrame(${pinnedFoulFrame})">&#8617;</button>` +
-      `<button type="button" class="pin-act" title="Clear foul pin" onclick="clearPinnedFrame('foul')">&times;</button></span>`
+      `<span class="pin-chip pin-chip-foul">Foul @ ${sec}s (f${pinnedFoulFrame})` +
+      `<button type="button" class="pin-act" title="Jump" onclick="seekToSourceFrame(${pinnedFoulFrame})">&#8617;</button>` +
+      `<button type="button" class="pin-act" title="Clear" onclick="clearPinnedFrame('foul')">&times;</button></span>`
     );
   }
   if (pinnedNoFoulFrame !== null) {
     const sec = (pinnedNoFoulFrame / ctx.fps).toFixed(2);
     chips.push(
-      `<span class="pin-chip pin-chip-nofoul">&#9679; CLEAN PIN @ FRM ${padDigits(pinnedNoFoulFrame, 4)} (${sec}s)` +
-      `<button type="button" class="pin-act" title="Cue frame" onclick="seekToSourceFrame(${pinnedNoFoulFrame})">&#8617;</button>` +
-      `<button type="button" class="pin-act" title="Clear clean pin" onclick="clearPinnedFrame('nofoul')">&times;</button></span>`
+      `<span class="pin-chip pin-chip-nofoul">Clean @ ${sec}s (f${pinnedNoFoulFrame})` +
+      `<button type="button" class="pin-act" title="Jump" onclick="seekToSourceFrame(${pinnedNoFoulFrame})">&#8617;</button>` +
+      `<button type="button" class="pin-act" title="Clear" onclick="clearPinnedFrame('nofoul')">&times;</button></span>`
     );
   }
   const htmlStage = chips.join('');
-  const htmlCard = chips.length
-    ? htmlStage
-    : '<span class="pin-chip pin-chip-muted">NO OVERRIDE FRAMES PINNED (AUTO PEAK IMPACT)</span>';
-  const htmlTune = chips.length
-    ? htmlStage
-    : '<span class="pin-chip pin-chip-muted">NO UNCOMMITTED FRAME PINS IN CONSOLE</span>';
   const cardEl = document.getElementById('pinChipsCard');
   const stageEl = document.getElementById('pinChipsStage');
   const tuneEl = document.getElementById('pinChipsTuneLab');
-  if (cardEl) cardEl.innerHTML = htmlCard;
+  if (cardEl) {
+    cardEl.innerHTML = htmlStage;
+    cardEl.style.display = chips.length ? 'flex' : 'none';
+  }
   if (stageEl) stageEl.innerHTML = htmlStage;
-  if (tuneEl) tuneEl.innerHTML = htmlTune;
+  if (tuneEl) {
+    tuneEl.innerHTML = htmlStage;
+    tuneEl.style.display = chips.length ? 'flex' : 'none';
+  }
 
   const autoRow = document.getElementById('autoNegWhistleRow');
   const clsVal = Number((document.getElementById('trueLabel') || {}).value || 1);
@@ -3260,8 +3010,7 @@ function renderPinChips() {
   ) {
     const oldF = currentRuling.whistle_frame_idx;
     const oldS = (oldF / ctx.fps).toFixed(2);
-    document.getElementById('autoNegWhistleLbl').innerText =
-      `Also log mistimed AI whistle @ FRM ${padDigits(oldF, 4)} (${oldS}s) as Clean Window`;
+    document.getElementById('autoNegWhistleLbl').innerText = `Also mark ${oldS}s as Clean`;
     autoRow.style.display = 'flex';
   } else if (autoRow) {
     autoRow.style.display = 'none';
@@ -3352,7 +3101,7 @@ function updatePlayPauseButtonState() {
   if (!btn) return;
   const playing = Boolean(v && !v.paused && !v.ended && v.readyState >= 2);
   btn.classList.toggle('playing', playing);
-  btn.innerHTML = playing ? '&#10074;&#10074; PAUSE' : '&#9654; PLAY / PAUSE';
+  btn.innerHTML = playing ? '&#10074;&#10074; Pause' : '&#9654; Play';
 }
 
 function startPlaybackTelemetryLoop() {
@@ -3693,56 +3442,26 @@ function buildCameraViewsModel(r) {
 }
 
 function renderCameraMatrix() {
+  const wrap = document.getElementById('camMatrixWrap');
   const grid = document.getElementById('camMatrixGrid');
-  if (!grid) return;
+  if (!grid || !wrap) return;
   if (!currentRuling) {
     currentCameraViews = [];
-    let standbyHtml = '';
-    for (let i = 1; i <= 5; i++) {
-      standbyHtml += `
-        <div class="cam-tile standby">
-          <div class="cam-top">
-            <span class="cam-id">CAM 0${i}</span>
-            <span class="cam-tag">STANDBY</span>
-          </div>
-          <div class="cam-tc"><span>--.--s</span><span class="cam-frm">F----</span></div>
-          <div class="cam-attn-track"><div class="cam-attn-fill" style="width:0%;"></div></div>
-          <div class="cam-metrics"><span>ATTN --%</span><span>CNT -.--</span></div>
-        </div>`;
-    }
-    grid.innerHTML = standbyHtml;
+    wrap.classList.remove('show');
+    grid.innerHTML = '';
     return;
   }
 
   currentCameraViews = buildCameraViewsModel(currentRuling);
-  const maxAttn = Math.max(0.01, ...currentCameraViews.map(v => v.attention_weight));
+  wrap.classList.add('show');
 
   grid.innerHTML = currentCameraViews.map(cam => {
-    const attnPct = (cam.attention_weight * 100).toFixed(1);
-    const barW = Math.max(4, Math.min(100, (cam.attention_weight / maxAttn) * 100)).toFixed(1);
-    const badgeHtml = cam.is_primary
-      ? '<span class="cam-tag primary" title="Primary Whistle Impact Camera Angle">PRIMARY IMPACT ANGLE</span>'
-      : (cam.is_aux ? '<span class="cam-tag">AUX ISO</span>' : '<span class="cam-tag">VARS LOCK</span>');
-    return `
-      <button type="button" class="cam-tile${cam.is_primary ? ' primary-impact' : ''}"
-              onclick="seekToSourceFrame(${cam.center_frame})"
-              title="${cam.cam_label} • Frame ${cam.center_frame} (${cam.timestamp_sec.toFixed(2)}s) • Click to cue frame">
-        <div class="cam-top">
-          <span class="cam-id">${cam.cam_label}</span>
-          ${badgeHtml}
-        </div>
-        <div class="cam-tc">
-          <span>${cam.timestamp_sec.toFixed(2)}s</span>
-          <span class="cam-frm">F${padDigits(cam.center_frame, 4)}</span>
-        </div>
-        <div class="cam-attn-track">
-          <div class="cam-attn-fill" style="width:${barW}%;"></div>
-        </div>
-        <div class="cam-metrics">
-          <span>ATTN ${attnPct}%</span>
-          <span>CNT ${cam.contact_score.toFixed(2)}</span>
-        </div>
-      </button>`;
+    const attnPct = Math.round(cam.attention_weight * 100);
+    const star = cam.is_primary ? ' &#9733;' : '';
+    const weightTxt = attnPct > 0 ? ` &middot; ${attnPct}%` : '';
+    return `<button type="button" class="cam-pill${cam.is_primary ? ' primary-impact' : ''}"
+      onclick="seekToSourceFrame(${cam.center_frame})"
+      title="Jump to Frame ${cam.center_frame} (${cam.timestamp_sec.toFixed(2)}s)">Angle ${cam.cam_id}${star} &middot; ${cam.timestamp_sec.toFixed(1)}s${weightTxt}</button>`;
   }).join('');
   updateBezelTelemetry();
 }
@@ -3907,7 +3626,6 @@ function resetCalibration() {
 function renderHeroCard(r, recalObj) {
   const predId = recalObj.predId;
   const probsArr = recalObj.probs;
-  const classConf = recalObj.confidence;
   const foulTotal = recalObj.foulTotal;
   const primaryConf = recalObj.primaryConfidence;
 
@@ -3915,22 +3633,17 @@ function renderHeroCard(r, recalObj) {
   const hero = document.getElementById('rulingHero');
   hero.style.borderLeftColor = col;
 
-  document.getElementById('heroMeta').innerHTML =
-    `&bull; <b>${r.profile_used.toUpperCase()}</b> (${r.device_used}) &bull; ` +
-    (r.checkpoint_loaded ? `CKPT: <b>${r.checkpoint_name}</b>` : `BASELINE ${r.backbone_arch.toUpperCase()}`);
-
-  // Review Confidence Grade Badge (>=58% CALL CONFIRMED, 46-58% CALL STANDS, <46% MARGINAL)
-  const gradeConf = primaryConf;
   const gradeEl = document.getElementById('reviewGradeBadge');
   gradeEl.classList.remove('confirmed', 'stands', 'marginal');
-  if (gradeConf >= 0.58) {
-    gradeEl.innerText = 'CALL CONFIRMED';
+  gradeEl.classList.add('show');
+  if (primaryConf >= 0.58) {
+    gradeEl.innerText = 'Confirmed';
     gradeEl.classList.add('confirmed');
-  } else if (gradeConf >= 0.46) {
-    gradeEl.innerText = 'CALL STANDS';
+  } else if (primaryConf >= 0.46) {
+    gradeEl.innerText = 'Call Stands';
     gradeEl.classList.add('stands');
   } else {
-    gradeEl.innerText = 'MARGINAL — FLOOR OFFICIAL REVIEW';
+    gradeEl.innerText = 'Close Call';
     gradeEl.classList.add('marginal');
   }
 
@@ -3938,53 +3651,30 @@ function renderHeroCard(r, recalObj) {
   callEl.innerText = CLASS_CALLS[predId];
   callEl.style.color = col;
 
-  // Prominent Primary Ruling Confidence / Total Foul Probability + Winning Call
-  const primaryBanner = document.getElementById('primaryProbBanner');
-  const primaryLbl = document.getElementById('primaryProbLabel');
   const confEl = document.getElementById('heroConf');
-  const winClassEl = document.getElementById('winClassConf');
-
+  const primaryBanner = document.getElementById('primaryProbBanner');
   if (predId === 0) {
-    primaryLbl.innerText = 'CLEAN CONTEST PROB';
-    primaryBanner.innerHTML =
-      `CLEAN CONTEST PROBABILITY: <b style="color:${col};">${(probsArr[0] * 100).toFixed(1)}%</b> &nbsp;|&nbsp; ` +
-      `CALL: <b style="color:#FFF;">${CLASS_SHORT_CALLS[0]}</b> &nbsp;|&nbsp; FOUL MASS: ${(foulTotal * 100).toFixed(1)}%`;
-    confEl.innerText = `${(probsArr[0] * 100).toFixed(1)}%`;
-    winClassEl.innerText = `FOUL THRESH: ${(recalObj.foulThresh * 100).toFixed(0)}%`;
+    confEl.innerText = `${Math.round(probsArr[0] * 100)}% Clean`;
   } else {
-    primaryLbl.innerText = 'FOUL PROBABILITY';
-    primaryBanner.innerHTML =
-      `FOUL PROBABILITY: <b style="color:${col};">${(foulTotal * 100).toFixed(1)}%</b> &nbsp;|&nbsp; ` +
-      `CALL: <b style="color:#FFF;">${CLASS_SHORT_CALLS[predId]}</b> (${(classConf * 100).toFixed(1)}%)`;
-    confEl.innerText = `${(primaryConf * 100).toFixed(1)}%`;
-    winClassEl.innerText = `CLASS CONF: ${(classConf * 100).toFixed(1)}%`;
+    confEl.innerText = `${Math.round(foulTotal * 100)}% Foul Prob`;
   }
   confEl.style.color = col;
+  primaryBanner.innerText = `Whistle @ ${r.whistle_timestamp_sec.toFixed(2)}s`;
 
   const [pNo, pDef, pOff] = probsArr.map(v => v * 100);
   document.getElementById('barNo').style.width = `${pNo.toFixed(1)}%`;
   document.getElementById('barDef').style.width = `${pDef.toFixed(1)}%`;
   document.getElementById('barOff').style.width = `${pOff.toFixed(1)}%`;
-  document.getElementById('pctNo').innerText = `${pNo.toFixed(1)}%`;
-  document.getElementById('pctDef').innerText = `${pDef.toFixed(1)}%`;
-  document.getElementById('pctOff').innerText = `${pOff.toFixed(1)}%`;
+  document.getElementById('pctNo').innerText = `${Math.round(pNo)}%`;
+  document.getElementById('pctDef').innerText = `${Math.round(pDef)}%`;
+  document.getElementById('pctOff').innerText = `${Math.round(pOff)}%`;
   [0, 1, 2].forEach(idx => {
     const row = document.getElementById('pbarRow' + idx);
     if (row) row.classList.toggle('winning', idx === predId);
   });
-
-  const vAttn = r.view_attention_weights || [];
-  const attnPills = vAttn.map((w, i) => `<span class="vpill">CAM 0${i + 1}: ${(w * 100).toFixed(0)}%</span>`).join('');
-  document.getElementById('heroFooter').innerHTML =
-    `<div class="vars-pills-left">` +
-    `<span class="vpill">BALL-BOX: ${r.ball_box_side}px</span>` +
-    `<span class="vpill">TEMP T*=${(r.calibrated_temperature || 1.0).toFixed(2)}</span>` +
-    `<span class="vpill">DETECTOR: ${r.detector_used}</span>` +
-    (attnPills ? `${attnPills}` : '') +
-    `</div>`;
 }
 
-/* ================= MULTI-TRACK HAWK-EYE TELEMETRY OSCILLOSCOPE ================= */
+/* ================= CONTACT & WHISTLE TIMELINE CANVAS ================= */
 const tlCanvas = document.getElementById('timelineCanvas');
 let isScrubbingTl = false;
 
@@ -4149,8 +3839,8 @@ function drawTimeline() {
 
   if (!currentRuling || !currentRuling.timeline || !(currentRuling.timeline.contact || []).length) {
     ctx.fillStyle = '#64748B';
-    ctx.font = '700 10.5px "JetBrains Mono", "SF Mono", ui-monospace, monospace';
-    ctx.fillText('HAWK-EYE OSCILLOSCOPE STANDBY // EXECUTE VARS REVIEW TO PLOT MULTI-TRACK TELEMETRY', 16, padT + plotH / 2 + 3);
+    ctx.font = '500 11.5px Inter, -apple-system, sans-serif';
+    ctx.fillText('Click Analyze Play to view contact & whistle timeline', 14, padT + plotH / 2 + 4);
     if (currentSource.mode && isFinite(srcVidEl.duration) && srcVidEl.duration > 0) {
       const px = Math.max(1, Math.min(cssW - 1, ((srcVidEl.currentTime || 0) / srcVidEl.duration) * cssW));
       ctx.strokeStyle = '#FFFFFF';
@@ -4329,12 +4019,9 @@ function drawTimeline() {
 function formatAcceleratorBadge(deviceLabel) {
   const raw = String(deviceLabel || 'CPU');
   const up = raw.toUpperCase();
-  if (up.includes('MPS')) return { text: 'MPS • APPLE SILICON', cls: 'led-dot' };
-  if (up.includes('CUDA')) {
-    const shortGpu = raw.split('(')[0].trim().toUpperCase();
-    return { text: `CUDA • ${shortGpu || 'GPU'}`, cls: 'led-dot' };
-  }
-  return { text: `CPU • ${raw.toUpperCase()}`, cls: 'led-dot amber' };
+  if (up.includes('MPS')) return { text: 'MPS Ready', cls: 'led-dot' };
+  if (up.includes('CUDA')) return { text: 'GPU Ready', cls: 'led-dot' };
+  return { text: 'CPU', cls: 'led-dot amber' };
 }
 
 async function refreshStatus(selectCkpt) {
@@ -4349,15 +4036,14 @@ async function refreshStatus(selectCkpt) {
     if (accelLed) accelLed.className = acc.cls;
 
     document.getElementById('statusPill').innerText =
-      s.checkpoint_loaded ? s.checkpoint_name : 'PRETRAINED BASELINE';
+      s.checkpoint_loaded ? s.checkpoint_name : 'Baseline';
     const modelLed = document.getElementById('modelLed');
     if (modelLed) modelLed.className = s.checkpoint_loaded ? 'led-dot cyan' : 'led-dot amber';
 
     if (s.tubes_stats) {
       const totTubes = s.tubes_stats.total_tubes || 0;
-      const usrTubes = s.tubes_stats.user_tubes || 0;
       const cpEl = document.getElementById('corpusPill');
-      if (cpEl) cpEl.innerText = usrTubes > 0 ? `${totTubes} TUBES (+${usrTubes} HITL)` : `${totTubes} TUBES`;
+      if (cpEl) cpEl.innerText = `${totTubes} tubes`;
     }
 
     const sel = document.getElementById('ckptSelect');
@@ -4366,29 +4052,14 @@ async function refreshStatus(selectCkpt) {
     (s.checkpoints || ['auto']).forEach(c => {
       const opt = document.createElement('option');
       opt.value = c;
-      opt.innerText = c === 'auto' ? 'auto (Best Available)' : c;
+      opt.innerText = c === 'auto' ? 'Auto (Best)' : c;
       if (c === prev) opt.selected = true;
       sel.appendChild(opt);
     });
 
-    // Render Sample Chips
-    const sampleWrap = document.getElementById('sampleChips');
-    const samples = s.samples || [];
-    if (samples.length) {
-      sampleWrap.innerHTML = '';
-      samples.forEach(sp => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'chip' + (currentSource.sampleKey === sp.key ? ' selected' : '');
-        btn.dataset.sampleKey = sp.key;
-        btn.innerText = sp.label;
-        btn.title = `${sp.filename} (${sp.size_mb} MB)`;
-        btn.onclick = () => selectSampleClip(sp, btn);
-        sampleWrap.appendChild(btn);
-      });
-    } else {
-      sampleWrap.innerHTML = '<span style="font-size:11px;color:var(--muted);">No local feeds yet — click <b>+ FETCH NBA FEED</b> or drop an MP4 above.</span>';
-    }
+    // Render Filtered Recommended Clips List
+    allSamplesCache = s.samples || [];
+    renderSampleClipsList();
 
     // Dataset stats in Tab 2
     if (s.tubes_stats) {
@@ -4424,23 +4095,23 @@ async function refreshStatus(selectCkpt) {
           document.getElementById('tuneMetricF1').innerText = activeCk.val_macro_f1.toFixed(3);
         }
         if (activeCk.temperature) {
-          document.getElementById('tuneMetricTemp').innerText = Number(activeCk.temperature).toFixed(3);
+          document.getElementById('tuneMetricTemp').innerText = Number(activeCk.temperature).toFixed(2);
         }
       }
       ckptTbl.innerHTML = details.map(ck => {
         const metricsTxt = ck.val_macro_f1 !== null
-          ? `F1: <b>${ck.val_macro_f1.toFixed(3)}</b> &bull; ACC: <b>${(ck.val_acc * 100).toFixed(1)}%</b>`
+          ? `F1 ${ck.val_macro_f1.toFixed(2)} &middot; ${(ck.val_acc * 100).toFixed(0)}%`
           : `T*=${ck.temperature}`;
         return `<div class="ckpt-item">
           <div>
-            <div class="tabular" style="font-weight:800;color:#F8FAFC;">${ck.name}</div>
-            <div class="tabular" style="font-size:10.5px;color:var(--muted);">${ck.backbone_arch.toUpperCase()} &bull; ${ck.size_mb} MB &bull; ${metricsTxt}</div>
+            <div style="font-weight:600;color:#F8FAFC;">${ck.name}</div>
+            <div style="font-size:11px;color:var(--muted);">${ck.size_mb} MB &middot; ${metricsTxt}</div>
           </div>
-          <button type="button" class="mini-btn" style="flex:0;white-space:nowrap;padding:5px 9px;" onclick="activateCheckpoint('${ck.name}')">LOAD IN VARS</button>
+          <button type="button" class="mini-btn" onclick="activateCheckpoint('${ck.name}')">Use</button>
         </div>`;
       }).join('');
     } else {
-      ckptTbl.innerHTML = '<div style="font-size:11.5px;color:var(--muted);font-family:var(--mono);">NO TRAINED .PT CHECKPOINTS IN weights/</div>';
+      ckptTbl.innerHTML = '<div style="font-size:12px;color:var(--muted);">No saved models yet.</div>';
     }
   } catch (e) {}
 }
@@ -4454,7 +4125,7 @@ function activateCheckpoint(name) {
 /* ================= EVALUATION SUBMISSION & PROGRESS POLLING ================= */
 function updateProgressUI(frac, msg, elapsedSec) {
   document.getElementById('progFill').style.width = `${Math.max(6, Math.round(frac * 100))}%`;
-  document.getElementById('progMsg').innerText = (msg || 'PROCESSING...').toUpperCase();
+  document.getElementById('progMsg').innerText = msg || 'Analyzing...';
   if (typeof elapsedSec === 'number') {
     document.getElementById('progElapsed').innerText = `${elapsedSec.toFixed(1)}s`;
   }
@@ -4475,7 +4146,7 @@ document.getElementById('refForm').addEventListener('submit', e => {
 
 async function triggerEvaluation(reuseCachedOnly) {
   if (!currentSource.mode) {
-    document.getElementById('heroCall').innerText = 'SELECT A TEST FEED OR DROP AN MP4 CLIP FIRST';
+    document.getElementById('heroCall').innerText = 'Choose a clip on the left first';
     return;
   }
   const btn = document.getElementById('submitBtn');
@@ -4485,11 +4156,7 @@ async function triggerEvaluation(reuseCachedOnly) {
   btn.disabled = true;
   document.getElementById('rerenderBtn').classList.remove('show');
   progCard.classList.add('show');
-  updateProgressUI(
-    0.08,
-    reuseCachedOnly ? 'RE-RENDERING VARS BROADCAST HUD FROM CACHED TRAJECTORY...' : 'LOCKING BALL-BOX & INITIALIZING VARS PIPELINE...',
-    0.0
-  );
+  updateProgressUI(0.08, reuseCachedOnly ? 'Re-rendering video...' : 'Analyzing play...', 0.0);
 
   const fd = new FormData();
   fd.append('job_id', jobId);
@@ -4526,14 +4193,14 @@ async function triggerEvaluation(reuseCachedOnly) {
     const resp = await fetch('/api/evaluate', { method: 'POST', body: fd });
     const data = await resp.json();
     if (!resp.ok || data.error) {
-      document.getElementById('heroCall').innerText = 'VARS ERROR: ' + (data.error || resp.statusText);
+      document.getElementById('heroCall').innerText = 'Error: ' + (data.error || resp.statusText);
       document.getElementById('heroCall').style.color = '#F43F5E';
     } else {
       if (data.clip_id) currentSource.clipId = data.clip_id;
       applyEvaluationResult(data, currentSource.label || data.clip_label || 'Clip');
     }
   } catch (err) {
-    document.getElementById('heroCall').innerText = 'REQUEST FAILED: ' + err;
+    document.getElementById('heroCall').innerText = 'Request failed: ' + err;
   } finally {
     clearInterval(pollId);
     progCard.classList.remove('show');
@@ -4555,16 +4222,17 @@ function applyEvaluationResult(data, clipLabel, skipHistory) {
   const recal = computeRecalibratedDecision(r, sens, bias, temp);
   renderHeroCard(r, recal);
 
-  // Topbar Decision Latency LED Pill
   const decSec = (typeof r.decision_latency_sec === 'number' && r.decision_latency_sec > 0)
     ? r.decision_latency_sec
     : r.latency_sec;
   const latPill = document.getElementById('latencyPill');
   const latLed = document.getElementById('latencyLed');
-  if (latPill) latPill.innerText = `DECISION LATENCY: ${decSec.toFixed(1)}s | TARGET <15s`;
+  const latWrap = document.getElementById('latencyChipWrap');
+  if (latPill) latPill.innerText = `${decSec.toFixed(1)}s`;
   if (latLed) latLed.className = (decSec < 15.0) ? 'led-dot' : 'led-dot amber';
+  if (latWrap) latWrap.style.display = 'inline-flex';
 
-  // Load Annotated Broadcast HUD Video
+  // Load Annotated Video
   document.getElementById('emptyStage').style.display = 'none';
   document.getElementById('hudVidTag').style.display = 'block';
   const vUrl = data.video_url + '?t=' + Date.now();
@@ -4581,25 +4249,21 @@ function applyEvaluationResult(data, clipLabel, skipHistory) {
   dl.style.display = 'inline-block';
 
   document.getElementById('transportBar').style.display = 'flex';
-  document.getElementById('frameScrubberBar').style.display = 'block';
-  document.getElementById('jumpWhistleBtn').innerHTML =
-    `&#9889; JUMP TO WHISTLE IMPACT &bull; ${r.whistle_timestamp_sec.toFixed(2)}s [F${padDigits(r.whistle_frame_idx, 4)}]`;
+  document.getElementById('jumpWhistleBtn').innerText = `Whistle @ ${r.whistle_timestamp_sec.toFixed(1)}s`;
 
   renderCameraMatrix();
   syncFrameSliderBounds();
   renderPinChips();
 
-  // KPIs
+  // KPIs inside bottom drawer
   document.getElementById('kpiWhistle').innerText = `${r.whistle_timestamp_sec.toFixed(2)}s`;
-  document.getElementById('kpiWhistleSub').innerText =
-    `FRM ${padDigits(r.whistle_frame_idx, 4)} / ${padDigits(r.total_frames || 0, 4)}`;
+  document.getElementById('kpiWhistleSub').innerText = `Frame ${r.whistle_frame_idx}`;
   document.getElementById('kpiContact').innerText = r.peak_contact_score.toFixed(2);
-  document.getElementById('kpiBodies').innerText = `${r.bodies_in_ball_box} bodies inside Ball-Box`;
+  document.getElementById('kpiBodies').innerText = `${r.bodies_in_ball_box} players`;
   document.getElementById('kpiLock').innerText = `${Math.round(r.ball_detection_rate * 100)}%`;
-  document.getElementById('kpiBoxSide').innerText = `Single ${r.ball_box_side}px Kalman lock`;
-  document.getElementById('kpiLatency').innerText = `${decSec.toFixed(2)}s`;
-  document.getElementById('kpiWindows').innerText =
-    `Total w/ HUD: ${r.latency_sec.toFixed(1)}s • ${r.inference_windows_evaluated} VARS views`;
+  document.getElementById('kpiBoxSide').innerText = `${r.ball_box_side}px box`;
+  document.getElementById('kpiLatency').innerText = `${decSec.toFixed(1)}s`;
+  document.getElementById('kpiWindows').innerText = `${r.inference_windows_evaluated} angles`;
 
   // Multi-track Hawk-Eye Timeline & Raw JSON
   document.getElementById('timelineWrap').style.display = 'block';
@@ -4619,7 +4283,7 @@ function renderHistoryStrip() {
   const wrap = document.getElementById('historyChips');
   if (!sessionHistory.length) { card.style.display = 'none'; return; }
   card.style.display = 'block';
-  document.getElementById('historyCount').innerText = `${sessionHistory.length} PLAYS`;
+  document.getElementById('historyCount').innerText = `${sessionHistory.length}`;
   wrap.innerHTML = '';
   sessionHistory.forEach((item) => {
     const r = item.data.ruling;
@@ -4627,9 +4291,9 @@ function renderHistoryStrip() {
     const col = CLASS_COLORS[recal.predId] || '#38BDF8';
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'chip tabular';
+    b.className = 'mini-btn';
     b.style.borderLeft = `3px solid ${col}`;
-    b.innerText = `${item.label} • ${(recal.primaryConfidence * 100).toFixed(0)}%`;
+    b.innerText = `${item.label} · ${Math.round(recal.primaryConfidence * 100)}%`;
     b.onclick = () => applyEvaluationResult(item.data, item.label, true);
     wrap.appendChild(b);
   });
@@ -4637,8 +4301,8 @@ function renderHistoryStrip() {
 
 async function addClipToTuning() {
   const msg = document.getElementById('teachMsg');
-  if (!currentSource.mode) { msg.innerText = 'SELECT OR INGEST A REPLAY CLIP FIRST.'; return; }
-  msg.innerText = 'EXTRACTING BALL-BOX TUBE, 16-D POSE & WHISTLE SUPERVISION TO data/tubes/...';
+  if (!currentSource.mode) { msg.innerText = 'Select a clip first.'; return; }
+  msg.innerText = 'Saving...';
   const fd = new FormData();
   if (currentSource.clipId) fd.append('clip_id', currentSource.clipId);
   else if (currentSource.mode === 'sample' && currentSource.sampleKey) fd.append('sample_key', currentSource.sampleKey);
@@ -4678,19 +4342,11 @@ async function addClipToTuning() {
       msg.innerText = 'ERROR: ' + d.error;
     } else {
       const nSaved = (typeof d.saved_tubes === 'number') ? d.saved_tubes : ((d.saved_tubes || []).length || 1);
-      const wTxt = (d.foul_frame_idx !== null && d.foul_frame_idx !== undefined)
-        ? ` | FOUL @ FRM ${padDigits(d.foul_frame_idx, 4)}`
-        : '';
-      const nfTxt = (d.no_foul_frame_idx !== null && d.no_foul_frame_idx !== undefined)
-        ? ` + CLEAN @ FRM ${padDigits(d.no_foul_frame_idx, 4)}`
-        : '';
-      msg.innerText =
-        `LOGGED ${d.play_id} (${d.class_name.toUpperCase()}, +${nSaved} TUBE${nSaved > 1 ? 'S' : ''}${wTxt}${nfTxt}) • ` +
-        `CORPUS: ${d.stats.total_tubes} (${d.stats.real_base_tubes || 0} BASE + ${d.stats.user_tubes || 0} OVERRIDE)`;
+      msg.innerText = `Saved (+${nSaved} tube${nSaved > 1 ? 's' : ''}) · Dataset: ${d.stats.total_tubes} tubes`;
     }
     refreshStatus();
   } catch (err) {
-    msg.innerText = 'FAILED: ' + err;
+    msg.innerText = 'Failed: ' + err;
   }
 }
 
@@ -4708,7 +4364,7 @@ async function buildBaseDataset() {
     const r = await fetch('/api/build_base_dataset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_clips: targetClips, replay_quality: 'sd' })
+      body: JSON.stringify({ target_clips: targetClips, replay_quality: 'hd' })
     });
     const d = await r.json();
     if (d.error) {
@@ -4739,10 +4395,10 @@ async function buildBaseDataset() {
 }
 
 async function seedDemoTubes() {
-  document.getElementById('tuneStatus').innerText = 'GENERATING 24 SYNTHETIC 3-CLASS DIAGNOSTIC TUBES...';
+  document.getElementById('tuneStatus').innerText = 'Generating 24 synthetic tubes...';
   await fetch('/api/seed_demo', { method: 'POST' });
   await refreshStatus();
-  document.getElementById('tuneStatus').innerText = 'SYNTHETIC 3-CLASS TUBES READY — PRESS EXECUTE L2-SP FINE-TUNING.';
+  document.getElementById('tuneStatus').innerText = 'Ready — click Train Model.';
 }
 
 function drawLineChart(canvasId, seriesList, yMinFixed, yMaxFixed) {
@@ -4767,8 +4423,8 @@ function drawLineChart(canvasId, seriesList, yMinFixed, yMaxFixed) {
   const ptsCount = Math.max(...seriesList.map(s => s.values.length), 0);
   if (ptsCount === 0) {
     ctx.fillStyle = '#64748B';
-    ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText('AWAITING L2-SP EPOCH TELEMETRY...', 18, h / 2 + 3);
+    ctx.font = '500 11.5px Inter, -apple-system, sans-serif';
+    ctx.fillText('Curves appear during training', 18, h / 2 + 4);
     ctx.restore();
     return;
   }
@@ -4870,7 +4526,7 @@ async function startModelTuning() {
       document.getElementById('tuneStatus').innerText = st.message;
       const totEp = Math.max(1, st.total_epochs || payload.epochs);
       const curEp = st.current_epoch || 0;
-      document.getElementById('tuneEpochBadge').innerText = st.running ? `EPOCH ${padDigits(curEp, 2)}/${padDigits(totEp, 2)}` : 'CALIBRATED';
+      document.getElementById('tuneEpochBadge').innerText = st.running ? `Epoch ${curEp}/${totEp}` : 'Done';
       document.getElementById('tuneProgFill').style.width = `${Math.round((curEp / totEp) * 100)}%`;
 
       const hist = st.history || [];
@@ -5188,7 +4844,7 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
                     return
                 body_params = json.loads(self.request.body.decode("utf-8") or "{}")
                 target_clips = int(body_params.get("target_clips") or 360)
-                replay_quality = str(body_params.get("replay_quality") or "sd")
+                replay_quality = str(body_params.get("replay_quality") or "hd")
                 _BASE_DATA_STATE["running"] = True
                 _BASE_DATA_STATE["progress"] = 0.03
                 _BASE_DATA_STATE["error"] = None
@@ -5289,6 +4945,7 @@ def _build_tornado_studio_application(default_checkpoint: Optional[str] = None) 
                             prepare_base_tuning_dataset(
                                 profile=prof,
                                 target_clips=180,
+                                replay_quality="hd",
                                 tubes_dir=TUBES_DIR,
                                 raw_dir=RAW_DIR,
                                 download_missing=False,

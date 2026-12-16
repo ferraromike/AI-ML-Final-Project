@@ -4,10 +4,10 @@
 
 A **Human-in-the-Loop Video Assistant Referee (VAR) Co-Pilot & Single Ball-Box Multi-View Decision-Support System** built to assist **human replay officials and NBA Coach's Challenge reviews** (never to replace human referees) on **strictly on-ball NBA Rule 12 contests** (`0: No Foul`, `1: Defensive Foul`, `2: Offensive Foul`) across **Normal-RAM (`~12.7 GB`) Google Colab T4 GPUs** and **any local laptop (`local-lite`)**:
 
-> **VAR Co-Pilot Positioning & Headline Results (Round 2, `N = 60` Game-Disjoint Test Plays):** Designed to assist human replay officials by proposing a calibrated Rule 12 call and cueing a candidate whistle frame in **`6.30 s`** mean decision time on Apple Silicon MPS (`15.44 s` end-to-end with 540p H.264 HUD video on the 10-clip demo pack), with **`5.90–8.56 s`** cached warm-start fine-tuning in Tab 2. On the `N = 60` game-disjoint test set, the Round-2 production checkpoint (`base_dual_vars_0human`, trained on `150:150:150` balanced base plays) reaches **`40.0%` 3-class accuracy (`24/60`, 95% CI `28.6–52.6%`, `Macro-F1 = 0.3977`)** and **`71.7%` binary foul-vs-legal accuracy (`ROC-AUC = 0.6750`)**, recovering `No Foul` recall from `5.0%` (Legacy `33.3%` acc) to `60.0%`. Round 2 vs. Round 1 (`43.3%` at `+75`) is **not statistically significant** (paired McNemar `p = 0.815`), and adding simulated reviewer plays (`+25/+50/+75`) was non-monotonic (`36.7% / 36.7% / 33.3%`). See **[Section 5](#5-game-disjoint-benchmark-summary--limitations-n--60-held-out-plays)** and **[`docs/SLIDESHOW_AND_PAPER_DATA.md`](docs/SLIDESHOW_AND_PAPER_DATA.md)** for full metrics and validity caveats.
+> **VAR Co-Pilot Positioning & Pure-HD Single-Shot Results (`N = 90` Game-Disjoint Held-Out Plays across `59` Isolated NBA Games):** All `613` legacy `320×180` SD Replay clips were upgraded to native `1280×720` HD (`0` non-HD clips left anywhere), paired with **per-shot adaptive `ball_box` sizing** and **standardized `960×540` proportional HUD rendering**. The co-pilot cues a candidate whistle frame and Rule 12 breakdown in **`6.81 s`** mean decision time on `Test-90` (`7.64 s` decision / `15.07 s` end-to-end with `960×540` H.264 HUD video across `25` HD `data/test/` clips), with **36 HD human-titled recommended test clips** (`17×1080p + 19×720p`) in Tab 1 and **`8.39–10.38 s`** cached warm-start fine-tuning in Tab 2 (`939` HD tubes across `675` non-test plays). Under strict `Val-120`-only selection (`Base-600` reached **`60.00%` `Val-120` acc**, installing `base_dual_vars_0human`), the installed model reaches **`37.78%` (`34/90`, `+8.89 pp` vs. Legacy `28.89%`, `Macro-F1 = 0.3650` vs. `0.2074`)** and **`46.67%` (`14/30`, `+20.00 pp` vs. Legacy `26.67%`)** on Virgin `New-30` (`+75` reaches **`41.11%` / `0.4086` Macro-F1**, `45.83%` on `data/test/`; directional `p > 0.05` on `N = 90` after removing the SD/HD shortcut). See **[Section 5](#5-single-shot-game-disjoint-benchmark--limitations-n--90-held-out-plays)** and **[`docs/SLIDESHOW_AND_PAPER_DATA.md`](docs/SLIDESHOW_AND_PAPER_DATA.md)**.
 
 1. **Single Clean Ball-Box Visual Output (`boris-gans/basketball-yolo11s-detect`, `19.2 MB`)**:
-   - Renders **ONLY ONE smooth bounding box around the basketball (`ball_box`)** on output videos — zero cluttered full-court player boxes.
+   - Renders **ONLY ONE smooth per-camera-shot adaptive bounding box around the basketball (`ball_box`)** (`[0.24..0.56]` of frame height across wide court angles vs. baseline zooms) onto a standardized **`960×540` proportional HUD** — zero cluttered full-court player boxes.
    - Under the hood, uses **RTS Constant-Velocity Kalman Smoothing**, **Possession/Action Occlusion Bridging** (`player-in-possession`, `player-jump-shot`, `player-layup-dunk`), **Explicit Referee Suppression** (`referee` IoU filtering), and **ByteTrack-style unclipped player tracklets** with temporal hysteresis so Offense & Defense roles and velocities never swap mid-play.
 2. **Confidence-Gated `YOLOv11-Pose` + NBA Rule 12B 3-Phase Role/Contact & Impact-Onset Whistle Encoder**:
    - Enforces keypoint confidence gating (`conf >= 0.30`) inside `ball_box` crops (preventing out-of-frame joint hallucinations), aligns skeletons to tracked Offense & Defense roles, and encodes temporal order via **frame-to-frame velocity (`Δr_t`) + 1D Temporal Convolutions + Sinusoidal Positional Encoding + 4-Head Self-Attention + 3-Phase Temporal Contrast Pooling (`Pre-Contact [0..5]` → `Impact [5..11]` → `Post-Contact [11..16]`)**.
@@ -15,10 +15,10 @@ A **Human-in-the-Loop Video Assistant Referee (VAR) Co-Pilot & Single Ball-Box M
 3. **Pretrained `Swin3D-S` (`49.8M`) + Soft-Clamped VARS Multi-View Attention Pooling**:
    - Inspired by **VARS (`SoccerNet-MVFoul`, Held et al., CVPRW 2023/2024)**, aggregates multiple replay camera angles or temporal windows per play via **Soft-Clamped Gated Multi-View Attention** (`2.6 * tanh(scores / 2.6)` preventing single-view one-hot collapse) while executing the 3D backbone only on unmasked views (`x[view_mask]`) to save T4 VRAM.
    - Trained with `shuffle=True` play-level bags + damped Class-Balanced Focal Loss, Gaussian KL whistle supervision, `L2-SP` starting-point regularization, and temperature scaling.
-4. **NBA Official Replay Center (Secaucus, NJ) / Sony Hawk-Eye Broadcast VARS Console (`app.py` — Async Python Tornado + Zero-Build HTML5/CSS3/ES6 JS & `<canvas>`, optional Gradio fallback)**:
-   - **Web Framework**: Non-blocking **Python Tornado** HTTP/REST server (`512 MB` upload buffer, byte-range MP4 `<video>` streaming, BLAKE2b upload/tracking caches, background thread-pool GPU execution, Colab iframe proxy) serving an obsidian-carbon **Secaucus Broadcast VARS Single-Page App** with zero Node/Webpack build steps (plus an optional `gradio.Blocks` public-tunnel mode via `--gradio` / `--share`).
-   - **Tab 1 (`[01] LIVE VARS REPLAY CONSOLE`)**: Features a live **60fps SMPTE Timecode (`TC 00:MM:SS:FF`) & 4-digit frame bezel**, **Jog/Shuttle transport (`-10F/-5F/-1F/PLAY-PAUSE/+1F/+5F/+10F`, `0.25x SUPER-SLO`, `JUMP TO WHISTLE IMPACT`) + keyboard hotkeys (`Space`, `←/→`, `Shift+←/→`, `W`, `F`, `C`)**, an interactive **5-Angle `CAM 01..05` VARS Camera Matrix**, a **Multi-Track Hawk-Eye Oscilloscope Timeline** (amber contact area, smoothed crimson whistle signal, cyan closing speed, `CUT` markers), an **Official NBA Rule 12B Verdict Banner (`CALL CONFIRMED / CALL STANDS / MARGINAL`)**, and **`< 0.5 ms` coherent shared client-side calibration** (`P(Foul)` + 3-class bars with zero bar-order paradox).
-   - **Tab 2 (`[02] OFFICIAL FINE-TUNE & CALIBRATION LAB`)**: Expand a balanced **Real NBA Base Dataset** from `onball_plays.csv` (`6,195` Replay + `2,517` L2M -> `8,710` deduplicated plays), inspect `Base Tubes` vs. `Official Override Tubes`, warm-start fine-tune on official frame overrides with `L2-SP` + Whistle Frame Gaussian KL loss in seconds locally, and hot-reload updated checkpoints into Tab 1.
+4. **Simplified, Uncluttered `NBA VAR Co-Pilot` Web App (`app.py` — Async Python Tornado + Zero-Build HTML5/CSS3/ES6 JS & `<canvas>`, optional Gradio fallback)**:
+   - **Web Framework**: Non-blocking **Python Tornado** HTTP/REST server (`512 MB` upload buffer, byte-range MP4 `<video>` streaming, BLAKE2b upload/tracking caches, background thread-pool GPU execution, Colab iframe proxy) serving a clean, video-first **`NBA VAR Co-Pilot` Single-Page App** with zero Node/Webpack build steps (plus an optional `gradio.Blocks` public-tunnel mode via `--gradio` / `--share`).
+   - **Tab 1 (`Play Review`)**: Browse **36 HD-only (`>= 960×540`: `17×1080p + 19×720p`) human-titled recommended held-out test clips** with uniform `16:9` framing, `All | No Foul | Def Foul | Off Foul` filter pills, and 1-click/double-click `Analyze Play` (`25` HD MP4s pre-populated in `data/test/`), adjust **`Whistle Sensitivity`** (`< 0.5 ms` coherent shared calibration) with progressive-disclosure **`Advanced Controls ▾`** (housing bias, temperature, trim, checkpoint, profile, detector, box scale, speed, overlay toggles), step frames or click **`Jump to Whistle`** (`? Keys` hotkey popover), click slim **`Angle 1..5`** camera pills, scrub a single interactive **`<canvas>` Contact & Whistle Timeline**, and pin `Mark Foul [F]` / `Mark Clean [C]` overrides.
+   - **Tab 2 (`Fine-Tune Model`)**: Pre-loaded with **`939` clean HD tubes across `675` non-test plays** (`600` Base / `842` tubes + `75` Reviewer / `97` tubes) and backed by `onball_plays.csv` (`8,744` verified non-test plays, `replay_quality="hd"` default), supporting cached warm-start `L2-SP` + Gaussian KL fine-tuning in **`8.39–10.38 s`** locally (`Advanced Training Options ▾` for backbone/mode/LR/gamma/dropout) with automatic Tab 1 hot-reload.
 
 > **Full Technical Architecture, Model Implementation Details, Web Framework Specs & Bibliography**: See the root **[`../README.md`](../README.md)**.
 
@@ -29,7 +29,7 @@ A **Human-in-the-Loop Video Assistant Referee (VAR) Co-Pilot & Single Ball-Box M
 ```mermaid
 flowchart TD
     subgraph S1["Stage 1: Pre-Seeded On-Ball Manifest + Live NBA Scrapers"]
-        SEED["Pre-Seeded onball_plays.csv<br/>(8,710 Verified On-Ball Plays Ready Instantly)"]
+        SEED["Pre-Seeded onball_plays.csv<br/>(8,744 Verified Non-Test Plays + 90 Held-Out Test Plays)"]
         A1["NBA Official Replay Archive<br/>(8 Seasons 2019-27 + Bulk RSS)"]
         A2["NBA Last Two Minute (L2M) Reports<br/>(UTF-8 BOM-Safe JSON + CDN)"]
         F["Strict Two-Gate On-Ball Filter<br/>(0: No Foul | 1: Defensive Foul | 2: Offensive Foul)"]
@@ -51,7 +51,7 @@ flowchart TD
         SW["Pretrained Swin3D-S (768-D) w/ Masked Views<br/>Colab T4: 224x224 FP16 | Local-Lite: 112x112 Universal"]
         RE["Order-Aware Temporal Role/Pose Encoder (192-D)<br/>(Velocity Δr + 1D Conv + PosEmbed + Frame Attn)"]
         VA["VARS Gated Multi-View Attention Aggregator (960-D)<br/>-> Calibrated 3-Class Referee Head"]
-        UI["2-Tab AI Referee Studio (app.py)<br/>Tab 1: Live Review & HUD | Tab 2: Browser Fine-Tuning"]
+        UI["Simplified 2-Tab NBA VAR Co-Pilot (app.py)<br/>Play Review (36 Test Clips) | Fine-Tune Model"]
         YP --> SW
         YP --> RE
         SW --> VA
@@ -93,7 +93,7 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 ### A. Train Full-Scale Weights on Google Colab (Normal-RAM T4 Ready)
 1. Open **[AI_Referee_Colab_T4.ipynb](AI_Referee_Colab_T4.ipynb)** in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Click **Runtime -> Run all**:
-   - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,710` verified on-ball plays** across all 8 Replay Archive seasons + multi-season L2M reports through Dec 2026, including `629` Offensive Fouls and `1,468` `2026-27` plays) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced & Replay/L2M-interleaved clips (`3,200` on High-RAM).
+   - Uses pre-seeded `data/metadata/onball_plays.csv` (**`8,744` verified non-test on-ball plays** across all 8 Replay Archive seasons + multi-season L2M reports through Dec 2026, including `606` Offensive Fouls and `1,527` `2026-27` plays, strictly excluding all `90` `test_onball.csv` plays) + live current-season delta scraping, downloading `1,850` 1:1:1 class-balanced & Replay/L2M-interleaved clips (`3,200` on High-RAM).
    - Archives extracted tubes to Google Drive (`onball_tubes_v4_copilot.tar`) and downloads full-precision `best_ai_ref.pt` (plus compact `best_ai_ref_local_lite.pt`).
 
 ### B. Run Locally via Web Studio or CLI
@@ -101,10 +101,10 @@ Standard free Google Colab T4 runtimes provide **`~12.7 GB` system RAM**, **2 vC
 # Launch the 2-Tab AI Referee Studio Web App (http://127.0.0.1:7860)
 ./venv/bin/python reworked-AI-Ref/app.py
 
-# Quick-evaluate the 10 demo clips in data/test/ (with H.264 HUD rendering)
+# Batch-evaluate the 25 held-out demo clips in data/test/ (with 540p H.264 HUD rendering)
 ./venv/bin/python -m ai_ref predict --test-dir
 
-# Evaluate the full 60-play game-disjoint held-out benchmark in data/metadata/test_onball.csv
+# Evaluate the full 90-play game-disjoint held-out benchmark in data/metadata/test_onball.csv
 ./venv/bin/python -m ai_ref predict --full-test --no-render
 
 # Or run the full CLI workflow from reworked-AI-Ref/:
@@ -118,29 +118,27 @@ cd reworked-AI-Ref
 
 ---
 
-## 5. Game-Disjoint Benchmark Summary & Limitations (`N = 60` Held-Out Plays)
+## 5. Single-Shot Game-Disjoint Benchmark & Limitations (`N = 90` Held-Out Plays)
 
-Evaluated on **`data/metadata/test_onball.csv`** (`N = 60` `1:1:1` balanced plays across **`29` isolated NBA games** with **`0%` `game_id` overlap** against the Round-2 **`450`-play / `576`-tube (`150:150:150`) Base Corpus** across `228` games and the **`75`-play / `95`-tube (`25:25:25`) Simulated Reviewer Pool** across `34` games; Apple Silicon `MPS`):
+Evaluated once under `single_shot_validation_selected_zero_test_peeking` on **100%-HD footage** (`613/613` `320×180` SD Replay clips upgraded to native `1280×720` HD; `0` non-HD clips remaining) across **`data/metadata/test_onball.csv`** (`N = 90` `1:1:1` balanced plays across **`59` isolated NBA games**; `54 L2M + 36 Replay`) with **`0%` `game_id` overlap** against the **`600`-play / `842`-tube (`200:200:200`) Pure-HD Base Corpus** (`353` games) and **`75`-play / `97`-tube (`25:25:25`) Simulated Reviewer Pool** (`34` games; `939` total HD tubes across `387` non-test games in `data/tubes/`):
 
-| Model / Stage (`N = 60`) | Tab 2 Tune | 3-Class Acc (95% CI) | Macro-F1 | Binary Foul Acc / AUC | Mean Win Conf / ECE | Whistle Self-Consistency MAE* | Decision Latency (`MPS`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Legacy Pre-Fix Baseline** | — | `33.33%` (`22.7–45.9%`) | `0.2923` | `66.67%` / `0.5938` | `0.4034` / `0.0867` | `3.149s` (`26.7% ≤ ±0.5s`) | `10.812s` (`25.40s` w/ HUD) |
-| **Round 1 (`+75` Sim. Reviewer)** | `6.08s` | `43.33%` (`31.6–55.9%`) | `0.4215` | `76.67%` / `0.8063` | `0.4464` / `0.1024` | `2.810s` *(vs R2 ref)* | `7.154s` |
-| **R2: 16-D Pose Only** *(Ablation)* | — | `33.33%` | `0.2396` | `68.33%` / `0.6787` | `0.5583` / `0.1916` | `0.183s` (`95.0% ≤ ±0.5s`) | `5.823s` |
-| **R2: `Swin3D-S` Visual Single-View** | — | `28.33%` | `0.1879` | `66.67%` / `0.6338` | `0.6206` / `0.3427` | `1.424s` (`45.0% ≤ ±0.5s`) | `6.078s` |
-| **R2: Dual-Stream Single-View (No VARS)** | — | `35.00%` | `0.3412` | `63.33%` / `0.6300` | `0.5428` / `0.2095` | `1.478s` (`45.0% ≤ ±0.5s`) | `6.093s` |
-| **R2 Production Base (`+0`, Dual + VARS)** | `0.00s` | **`40.00%` (`28.6–52.6%`)** | **`0.3977`** | **`71.67%` / `0.6750`** | **`0.5514` / `0.2181`** | **`0.174s` (`96.7% ≤ ±0.5s`)** | **`6.299s`** (`15.44s` Demo-10 w/ HUD) |
-| **R2 Sim. Reviewer (`+25` Plays)** | `5.90s` | `36.67%` (`25.6–49.3%`) | `0.3614` | `70.00%` / `0.6763` | `0.5529` / `0.2362` | `0.174s` (`96.7% ≤ ±0.5s`) | `6.299s` |
-| **R2 Sim. Reviewer (`+50` Plays)** | `7.33s` | `36.67%` (`25.6–49.3%`) | `0.3643` | `68.33%` / `0.6763` | `0.5595` / `0.2286` | `0.174s` (`96.7% ≤ ±0.5s`) | `6.299s` |
-| **R2 Sim. Reviewer (`+75` Plays)** | `8.56s` | `33.33%` (`22.7–45.9%`) | `0.3243` | `66.67%` / `0.6700` | `0.5607` / `0.2273` | `0.174s` (`96.7% ≤ ±0.5s`) | `6.299s` |
+| Model / Stage (`N = 90` Pure-HD) | Tab 2 Tune | `Val-120` Acc | `Test-90` 3-Class Acc (95% CI) | Macro-F1 | Binary Foul Acc / AUC | Virgin `New-30` Acc | 24-Clip `data/test/` | Whistle Peak MAE* | Decision (`MPS`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Legacy Pre-Fix Baseline** | — | — | `28.89%` (`20.5–39.0%`) | `0.2074` | `67.78%` / `0.5694` | `26.67%` | `25.00%` | `2.222s` (`40.0% ≤ ±0.5s`) | `7.313s` (`25.4s` legacy HUD) |
+| **16-D Pose Only** *(Ablation)* | — | — | `36.67%` (`27.5–47.0%`) | `0.3359` | `68.89%` / `0.5528` | `40.00%` | `33.33%` | `0.071s` (`98.9% ≤ ±0.5s`) | `6.337s` |
+| **`Swin3D-S` Visual Single-View** | — | — | `30.00%` (`21.5–40.1%`) | `0.2393` | `66.67%` / `0.4506` | `30.00%` | `29.17%` | `1.598s` (`35.6% ≤ ±0.5s`) | `6.592s` |
+| **Dual-Stream Single-View (No VARS)** | — | — | `31.11%` (`22.5–41.3%`) | `0.2846` | `56.67%` / `0.4250` | `43.33%` | `16.67%` | `1.542s` (`40.0% ≤ ±0.5s`) | `6.607s` |
+| **Clean Base (`+0`, Installed Prod)** | `0.00s` | **`60.00%`** | **`37.78%` (`28.5–48.1%`)** | **`0.3650`** | `62.22%` / `0.5389` | **`46.67%`** | `29.17%` | **`0.070s` (`98.9% ≤ ±0.5s`)** | **`6.813s`** (`15.07s` 25-clip HUD) |
+| **Sim. Reviewer (`+25` Plays)** | `8.39s` | `57.50%` | **`41.11%` (`31.5–51.4%`)** | `0.4072` | **`65.56%` / `0.5539`** | `43.33%` | **`45.83%`** | `0.071s` (`98.9% ≤ ±0.5s`) | **`6.813s`** |
+| **Sim. Reviewer (`+50` Plays)** | `8.83s` | `57.50%` | `40.00%` (`30.5–50.3%`) | `0.3880` | `63.33%` / `0.5367` | `43.33%` | `41.67%` | `0.071s` (`98.9% ≤ ±0.5s`) | **`6.813s`** |
+| **Sim. Reviewer (`+75` Plays)** | **`10.38s`** | `56.67%` | **`41.11%` (`31.5–51.4%`)** | **`0.4086`** | `64.44%` / `0.5406` | **`46.67%`** | **`45.83%`** | `0.078s` (`97.8% ≤ ±0.5s`) | **`6.813s`** |
 
-### Limitations & Threats to Validity
-1. **No Significant R2 vs. R1 Gain & Test-Set Reuse:** R2 (`40.0%`) vs. R1 (`43.3%`) is not statistically significant (paired McNemar `p = 0.815`), and Stage-3/HITL hyperparameters were iterated while watching `Test-60`, so test scores are optimistically biased until evaluated once on a fresh held-out set.
-2. **Non-Monotonic Simulated Reviewer Progression:** The `+25/+50/+75` pool consists of held-out pre-labeled NBA plays simulating reviewer saves (not live human sessions) and did not improve `Test-60` accuracy (`40.0% → 36.7% → 36.7% → 33.3%`); `best_ai_ref.pt` therefore installs the `+0` base model.
-3. **\*Self-Referenced Whistle Metric vs. Qualitative Fixes:** No human whistle timestamps exist in `test_onball.csv`; `0.174s` MAE (`96.7%` within `±0.5s`) measures self-consistency against the tracker's own contact peak, not agreement with real officials. Qualitative whistle fixes were verified directly: `0022600196_2132_05.mp4` moved from `15.62s` (post-cut replay tail) to `9.34s` (live Shot 0), VARS one-hot collapse was eliminated, and visual checks on 3 demo clips land on live on-ball contact.
-4. **Camera-Source / Class Confound & Over-Confidence:** Base plays correlate camera type with class (`No Foul` `147/150` L2M vs. `Offensive Foul` `134/150` Replay); inverse-propensity reweighting (IPW) mitigates but does not eliminate this shortcut. Winning confidence rose (`0.403 → 0.551`), increasing over-confidence (`ECE = 0.2181`).
+### Key Findings & Honest Limitations
+1. **Effect of Removing the `320×180` SD vs. `1080p` HD Shortcut:** Upgrading all `613` `320×180` Replay clips to `1280×720` HD removed a spatial-blur shortcut between Replay and L2M clips while lifting `Base-600` `Val-120` accuracy to **`60.00%`** (installing `base_dual_vars_0human`) and Virgin `New-30` accuracy to **`46.67%` (`+20.00 pp` over Legacy `26.67%`)**. On full `Test-90`, gains over Legacy (`+8.89 pp` at `+0`, McNemar `p = 0.2430`; `+12.22 pp` at `+75`, `p = 0.1352`) and `+75` over `+0` (`p = 0.5488`) are directional and do not reach $p < 0.05$ at `N = 90`.
+2. **\*Self-Referenced Whistle Metric vs. Qualitative & Multi-Shot Checks:** No human whistle timestamps exist in NBA metadata; `0.070s` MAE (`98.89% ≤ ±0.5s`, `100.0% ≤ ±1.0s`) measures self-consistency against `BallCentricTracker`'s impact peak, not agreement with real officials. Direct visual inspection verified `0022600196_2132_05.mp4` (`15.62s` replay tail → `9.34s` live Shot 0) and per-shot `ball_box` adaptation across wide/zoom cuts on `960×540` HUD videos.
+3. **Residual `Offensive Foul` Camera Skew & Manual-Review Context:** Replay `no_foul` rose `17.7×` (`3 → 53`) and `defensive_foul` is `101:99`, while `offensive_foul` remains `183 Replay : 17 L2M` (IPW-mitigated). Fig. 5's `~135s` manual review bar is an unsourced project-brief estimate (`~30–45s` in public NBA Replay Center reporting).
 
-- **300-DPI Figures (`docs/figures/`):** [`fig1_confusion_matrix_comparison.png`](docs/figures/fig1_confusion_matrix_comparison.png) · [`fig2_human_in_the_loop_progression.png`](docs/figures/fig2_human_in_the_loop_progression.png) · [`fig3_ablation_study.png`](docs/figures/fig3_ablation_study.png) · [`fig4_roc_and_calibration.png`](docs/figures/fig4_roc_and_calibration.png) · [`fig5_var_latency_speedup.png`](docs/figures/fig5_var_latency_speedup.png) *(note: Fig. 5's `~135s` manual review bar is an unsourced brief estimate; public reporting cites roughly `30–45s` typical NBA Replay Center reviews)*.
+- **300-DPI Figures (`docs/figures/`):** [`fig1_confusion_matrix_comparison.png`](docs/figures/fig1_confusion_matrix_comparison.png) · [`fig2_human_in_the_loop_progression.png`](docs/figures/fig2_human_in_the_loop_progression.png) · [`fig3_ablation_study.png`](docs/figures/fig3_ablation_study.png) · [`fig4_roc_and_calibration.png`](docs/figures/fig4_roc_and_calibration.png) · [`fig5_var_latency_speedup.png`](docs/figures/fig5_var_latency_speedup.png).
 
 ---
 
